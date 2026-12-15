@@ -1,0 +1,288 @@
+import CloudKit
+import XCTest
+@testable import Diary
+
+private actor TestCredentials: CredentialStorage {
+    var stored: LockCredential?
+    var failure = false
+    func load() throws -> LockCredential? {
+        if failure { throw LockIssue.unavailable }
+        return stored
+    }
+    func set(_ credential: LockCredential?) { stored = credential }
+    func breakAccess() { failure = true }
+}
+
+final class PrivacyTests: XCTestCase {
+    func testArchiveStreamsEveryDayAndLateMediaOnce() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+        let source = MediaVault(directory: root.appending(path: "library"))
+        let stage = MediaVault(directory: root.appending(path: "restore"))
+        let archive = root.appending(path: "test.backup")
+        defer { try? fm.removeItem(at: root) }
+        let password = "独立备份密码 01"
+        let image = MediaFile(name: "../../模拟.jpg")
+        let audio = MediaFile(name: "录音.m4a", duration: 10)
+        let title = "只保留在加密文件里的文字"
+        let text = DiaryBlock(text: title, rtf: Data(repeating: 1, count: 820_000))
+        let photos = DiaryBlock(kind: .photo, assets: [image])
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let first = JournalEntry(day: Day(start), passages: [Passage(beganAt: start, blocks: [text, photos])])
+        let tomorrow = start.addingTimeInterval(86_400)
+        let second = JournalEntry(day: Day(tomorrow),
+                                  passages: [Passage(beganAt: tomorrow, blocks: [photos])], sealedAt: tomorrow,
+                                  late: [Passage(beganAt: tomorrow.addingTimeInterval(5),
+                                                 blocks: [DiaryBlock(kind: .audio, assets: [audio])])])
+        let original = Data(repeating: 7, count: (2 << 20) + 17)
+        try source.save(original, as: image)
+        try source.save(Data([1, 2, 3]), as: audio)
+        try DiaryBackup.write(entries: [first, second], media: source, password: password, to: archive)
+        let bytes = try Data(contentsOf: archive)
+        XCTAssertNil(bytes.range(of: Data(title.utf8)))
+        XCTAssertLessThan(bytes.count, 4 << 20)
+        let result = try DiaryBackup.read(from: archive, password: password, staging: stage)
+        XCTAssertEqual(result, [first, second])
+        XCTAssertEqual(try stage.load(image), original)
+        XCTAssertEqual(try stage.load(audio), Data([1, 2, 3]))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: stage.directory.path).count, 2)
+        // Never overwrite previously staged files, or a good archive on a failed replacement.
+        try stage.save(Data([99]), as: image)
+        XCTAssertThrowsError(try DiaryBackup.read(from: archive, password: password, staging: stage))
+        XCTAssertEqual(try stage.load(image), Data([99]))
+        try fm.removeItem(at: source.url(for: audio))
+        XCTAssertThrowsError(try DiaryBackup.write(entries: [first, second], media: source, password: password, to: archive))
+        XCTAssertEqual(try Data(contentsOf: archive), bytes)
+        XCTAssertFalse(try fm.contentsOfDirectory(atPath: root.path).contains { $0.hasSuffix(".partial") })
+    }
+
+    func testArchiveRejectsReorderedChunksAndRollsBackOnFailure() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+        let source = MediaVault(directory: root.appending(path: "library"))
+        let stage = MediaVault(directory: root.appending(path: "restore"))
+        let archive = root.appending(path: "test.backup")
+        defer { try? fm.removeItem(at: root) }
+        let file = MediaFile(name: "照片.jpg")
+        let part = Passage(beganAt: .now, blocks: [DiaryBlock(kind: .photo, assets: [file])])
+        let day = JournalEntry(day: Day(.now), passages: [part])
+        let chunk = 1 << 20
+        let password = "临时备份 02"
+        try source.save(Data(repeating: 7, count: 2 * chunk + 17), as: file)
+        try DiaryBackup.write(entries: [day], media: source, password: password, to: archive)
+        XCTAssertThrowsError(try DiaryBackup.read(from: archive, password: "错误", staging: stage))
+        let bytes = try Data(contentsOf: archive)
+        // Format 1 adds 12 bytes of nonce and 16 bytes of tag per encrypted frame.
+        let frame = chunk + 28
+        let start = bytes.count - (8 + 28) - (17 + 28) - 2 * frame
+        let mid = start + frame
+        var reordered = bytes
+        reordered.replaceSubrange(start..<mid, with: bytes[mid..<(mid + frame)])
+        reordered.replaceSubrange(mid..<(mid + frame), with: bytes[start..<mid])
+        var corrupted = bytes
+        corrupted[mid + 1] ^= 1
+        for broken in [reordered, corrupted, Data(bytes.dropLast()), bytes + [42]] {
+            try broken.write(to: archive)
+            XCTAssertThrowsError(try DiaryBackup.read(from: archive, password: password, staging: stage))
+            XCTAssertFalse(fm.fileExists(atPath: stage.url(for: file).path))
+        }
+    }
+
+    func testEncryptedEnvelopeRejectsCorruptData() throws {
+        let content = Data("测试文字，2026".utf8)
+        let password = "暂存🌙－á"
+        let sealed = try BackupCipher.seal(content, password: password)
+        XCTAssertNotEqual(sealed, try BackupCipher.seal(content, password: password))
+        XCTAssertNil(sealed.range(of: content))
+        XCTAssertEqual(try BackupCipher.open(sealed, password: password.precomposedStringWithCanonicalMapping), content)
+        XCTAssertThrowsError(try BackupCipher.seal(content, password: ""))
+        XCTAssertThrowsError(try BackupCipher.open(sealed, password: "错误的密码"))
+        XCTAssertThrowsError(try BackupCipher.open(Data(sealed.prefix(43)), password: password))
+        for offset in [0, 10, sealed.count - 1] {
+            var changed = sealed
+            changed[offset] ^= 1
+            XCTAssertThrowsError(try BackupCipher.open(changed, password: password))
+        }
+    }
+
+    func testPasswordTypesAndRecoveryCode() throws {
+        XCTAssertFalse(PasswordKind.sixDigits.accepts("abc123"))
+        XCTAssertFalse(PasswordKind.sixDigits.accepts("12345"))
+        XCTAssertTrue(PasswordKind.sixDigits.accepts("010101"))
+        XCTAssertTrue(PasswordKind.digits.accepts("000000000000"))
+        XCTAssertFalse(PasswordKind.digits.accepts("5.3"))
+        XCTAssertFalse(PasswordKind.phrase.accepts("     "))
+        let code = RecoveryCode()
+        let phrase = "星海 2087🌒!"
+        let lock = try LockCredential(password: phrase, kind: .phrase, recovery: code)
+        XCTAssertTrue(try lock.accepts(password: phrase))
+        XCTAssertFalse(try lock.accepts(password: " " + phrase))
+        XCTAssertTrue(lock.accepts(recovery: code.groups.joined(separator: "-").lowercased()))
+        XCTAssertFalse(lock.accepts(recovery: "0000"))
+        let bytes = try JSONEncoder().encode(lock)
+        XCTAssertNil(bytes.range(of: Data(phrase.utf8)))
+        XCTAssertNil(bytes.range(of: Data(code.groups.joined().utf8)))
+    }
+
+    @MainActor
+    func testBothFactorsRecoveryAndLockTiming() async throws {
+        final class Face { var matches = true }
+        let face = Face()
+        let storage = TestCredentials()
+        let gate = PrivacyLock(storage: storage, verifyFace: { face.matches })
+        await gate.start()
+        XCTAssertFalse(gate.enabled)
+        XCTAssertEqual(gate.status, .open)
+        gate.settingUp = true
+        gate.deactivate()
+        XCTAssertTrue(gate.covered)
+        gate.activate(protectedData: true)
+        let first = try await gate.prepare(.firstSetup, password: "012345", kind: .sixDigits)
+        do {
+            try await gate.confirm("----")
+            XCTFail("未核对密钥就已开启")
+        } catch LockIssue.wrongGroup {}
+        XCTAssertFalse(gate.enabled)
+        try await gate.confirm(first.groups[first.challenge])
+        XCTAssertTrue(gate.enabled)
+        gate.settingUp = false
+        let time = ContinuousClock.Instant.now
+        gate.deactivate()
+        XCTAssertTrue(gate.covered)
+        gate.leave(at: time)
+        gate.activate(at: time.advanced(by: .seconds(59)), protectedData: true)
+        XCTAssertFalse(gate.covered)
+        gate.leave(at: time)
+        gate.activate(at: time.advanced(by: .seconds(60)), protectedData: true)
+        XCTAssertEqual(gate.status, .locked)
+        XCTAssertTrue(gate.mounted)
+        face.matches = false
+        do {
+            try await gate.unlock(password: "012345")
+            XCTFail("未通过面容就已解锁")
+        } catch LockIssue.faceFailed {}
+        XCTAssertEqual(gate.status, .locked)
+        face.matches = true
+        do {
+            try await gate.unlock(password: "111111")
+            XCTFail("没有核对日记密码")
+        } catch LockIssue.invalidPassword {}
+        XCTAssertEqual(gate.status, .locked)
+        try await gate.unlock(password: "012345")
+        gate.activate(protectedData: false)
+        XCTAssertEqual(gate.status, .locked)
+        let restarted = PrivacyLock(storage: storage, verifyFace: { true })
+        await restarted.start()
+        XCTAssertFalse(restarted.mounted)
+        XCTAssertEqual(restarted.status, .locked)
+        do {
+            _ = try await restarted.prepare(.recovery("wrong"), password: "222222", kind: .digits)
+            XCTFail("未核对原恢复密钥")
+        } catch LockIssue.invalidKey {}
+        let next = try await restarted.prepare(
+            .recovery(first.groups.joined()), password: "测试 + 12", kind: .phrase
+        )
+        try await restarted.confirm(next.groups[next.challenge])
+        XCTAssertTrue(restarted.mounted)
+        let credential = try await storage.load()
+        XCTAssertFalse(try XCTUnwrap(credential).accepts(recovery: first.groups.joined()))
+        try await restarted.disable(password: "测试 + 12")
+        XCTAssertFalse(restarted.enabled)
+    }
+
+    @MainActor
+    func testProtectedDataTransitionRevokesShortBackgroundSession() async throws {
+        let storage = TestCredentials()
+        let item = try LockCredential(password: "123456", kind: .sixDigits, recovery: RecoveryCode())
+        await storage.set(item)
+        let gate = PrivacyLock(storage: storage, verifyFace: { true })
+        await gate.start()
+        try await gate.unlock(password: "123456")
+        let start = ContinuousClock.Instant.now
+        let back = start.advanced(by: .seconds(30))
+        gate.leave(at: start)
+        gate.checkReturn(at: back, protectedData: true)
+        XCTAssertTrue(gate.covered)
+        gate.activate(at: back, protectedData: true)
+        XCTAssertFalse(gate.covered)
+
+        // Only the return notification survived suspension.
+        gate.leave(at: start)
+        gate.protectedDataReturned(active: false)
+        gate.activate(at: back, protectedData: true)
+        XCTAssertEqual(gate.status, .locked)
+        XCTAssertTrue(gate.mounted)
+        try await gate.unlock(password: "123456")
+
+        // File access was still unavailable when UIKit began bringing the scene forward.
+        gate.leave(at: start)
+        gate.checkReturn(at: back, protectedData: false)
+        gate.activate(at: back, protectedData: true)
+        XCTAssertEqual(gate.status, .locked)
+        try await gate.unlock(password: "123456")
+
+        gate.leave(at: start, protectedData: false)
+        XCTAssertEqual(gate.status, .locked)
+        gate.activate(at: back, protectedData: false)
+        XCTAssertTrue(gate.concealed)
+        gate.protectedDataReturned(active: true)
+        XCTAssertFalse(gate.concealed)
+        XCTAssertEqual(gate.status, .locked)
+    }
+
+    @MainActor
+    func testKeychainReadFailureDoesNotOpenTheDiary() async {
+        let storage = TestCredentials()
+        await storage.breakAccess()
+        let gate = PrivacyLock(storage: storage, verifyFace: { true })
+        await gate.start()
+        XCTAssertEqual(gate.status, .unavailable)
+        XCTAssertTrue(gate.covered)
+        XCTAssertFalse(gate.mounted)
+    }
+
+    @MainActor
+    func testInterruptedAuthenticationCannotUnlock() async throws {
+        final class Interrupt { weak var gate: PrivacyLock? }
+        let storage = TestCredentials()
+        let interrupted = Interrupt()
+        let item = try LockCredential(password: "123456", kind: .sixDigits, recovery: RecoveryCode())
+        await storage.set(item)
+        let gate = PrivacyLock(storage: storage) {
+            interrupted.gate?.lockNow()
+            return true
+        }
+        interrupted.gate = gate
+        await gate.start()
+        do {
+            try await gate.unlock(password: "123456")
+            XCTFail("已中断的面容认证不能继续用于解锁")
+        } catch LockIssue.expired {}
+        XCTAssertFalse(gate.mounted)
+        XCTAssertEqual(gate.status, .locked)
+    }
+
+    func testUnconfiguredCloudIsOffline() async throws {
+        let cloud = CloudVault(containerID: nil)
+        let available = await cloud.available()
+        XCTAssertFalse(available)
+        do {
+            _ = try await cloud.changes(since: nil)
+            XCTFail("未签名时不应声称同步成功")
+        } catch CloudVault.Failure.unavailable {}
+        do {
+            _ = try await cloud.fetch(id: "media-../../bad")
+            XCTFail("拒绝异常对象标识")
+        } catch CloudVault.Failure.invalidObject {}
+        do {
+            try await cloud.put(Data([1]), id: "media-" + UUID().uuidString)
+            XCTFail("未配置账号时禁止上传")
+        } catch CloudVault.Failure.unavailable {}
+        let record = CKRecord(recordType: "DiaryObject")
+        XCTAssertThrowsError(try CloudVault.bytes(of: record))
+        record.encryptedValues["payload"] = Data([0, 1, 2, 3]) as NSData
+        XCTAssertEqual(try CloudVault.bytes(of: record), Data([1, 2, 3]))
+        record.encryptedValues["payload"] = Data([1]) as NSData
+        XCTAssertThrowsError(try CloudVault.bytes(of: record))
+    }
+}

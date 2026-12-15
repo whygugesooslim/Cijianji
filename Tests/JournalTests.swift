@@ -1,0 +1,298 @@
+import XCTest
+@testable import Diary
+
+enum Sample {
+    static let utc = TimeZone.gmt
+    static let midday = Date(timeIntervalSince1970: 1_781_611_200) // 2026-06-16 12:00 UTC
+    static func time(_ value: String) -> Date {
+        ISO8601DateFormatter().date(from: value)!
+    }
+    static func root() -> URL {
+        URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    }
+    static func note(_ text: String, at time: Date = midday) -> Passage {
+        Passage(beganAt: time, modifiedAt: time, blocks: [DiaryBlock(text: text)])
+    }
+    @discardableResult
+    static func write(_ store: JournalStore, _ notes: [Passage], at date: Date = midday,
+                      mode: SaveMode = .finish) async throws -> JournalEntry {
+        let ticket = try await store.begin(Day(date, zone: utc), at: date, zone: utc)
+        return try await store.save(notes, in: ticket, revision: 1, mode: mode, at: date, zone: utc)
+    }
+}
+
+@MainActor
+final class JournalTests: XCTestCase {
+    func testCivilDateAndMorningBoundary() throws {
+        let shanghai = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        let midnight = Sample.time("2026-12-14T00:00:00+08:00")
+        for (second, expected) in [(0, "2026-12-13"), (17_999, "2026-12-13"), (18_000, "2026-12-14")] {
+            let window = WritingWindow(now: midnight.addingTimeInterval(Double(second)), zone: shanghai)
+            XCTAssertEqual(window.preferred.description, expected)
+            XCTAssertEqual(window.today.description, "2026-12-14")
+            XCTAssertEqual(window.yesterday.description, "2026-12-13")
+        }
+        let newYork = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let spring = WritingWindow(now: Sample.time("2026-03-09T00:10:00-04:00"), zone: newYork)
+        XCTAssertEqual(spring.yesterday.description, "2026-03-08")
+        let autumn = WritingWindow(now: Sample.time("2026-11-01T23:50:00-05:00"), zone: newYork)
+        XCTAssertEqual(autumn.yesterday.description, "2026-10-31")
+        XCTAssertNil(Day("2026-02-29"))
+        XCTAssertNil(Day("../2028-12-02"))
+        XCTAssertNotNil(Day("2028-02-29"))
+    }
+
+    func testDateOnlyImportKeepsLocalDayAndLeavesRealNoonVisible() throws {
+        let noon = Sample.note("正午")
+        let legacy = try JSONEncoder().encode(noon)
+        XCTAssertFalse(String(decoding: legacy, as: UTF8.self).contains("dateOnly"))
+        XCTAssertEqual(try JSONDecoder().decode(Passage.self, from: legacy).signature, "6 月 16 日　12:00")
+
+        var imported = Sample.note("旧页", at: Sample.time("2026-06-16T18:00:00Z"))
+        imported.offsetSeconds = 8 * 3600
+        imported.dateOnly = true
+        let saved = try JSONDecoder().decode(Passage.self, from: JSONEncoder().encode(imported))
+        XCTAssertEqual(saved.signature, "6 月 17 日")
+        XCTAssertEqual(saved.beganAt, imported.beganAt)
+        XCTAssertEqual(saved.modifiedAt, imported.modifiedAt)
+    }
+
+    func testActualTimeSurvivesEditingTravelAndRestart() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let zone = try XCTUnwrap(TimeZone(identifier: "Africa/Johannesburg"))
+        let opening = Sample.time("2026-12-15T00:33:00+02:00")
+        let ink = opening.addingTimeInterval(600)
+        let ticket = try await store.begin(at: opening, zone: zone)
+        XCTAssertEqual(ticket.day.description, "2026-12-14")
+        let blank = try await store.save([Passage()], in: ticket, revision: 0, mode: .draft, at: opening, zone: zone)
+        XCTAssertTrue(blank.isEmpty)
+        let days = try await store.days()
+        XCTAssertTrue(days.isEmpty)
+
+        let memo = Passage(city: "开普敦", place: "码头", blocks: [DiaryBlock(text: "晚风")])
+        let first = try await store.save([memo], in: ticket, revision: 1, mode: .draft, at: ink, zone: zone)
+        var changed = first.passages[0]
+        changed.beganAt = opening
+        changed.offsetSeconds = 0
+        changed.blocks[0].text += "吹过"
+        changed.modifiedAt = ink.addingTimeInterval(180)
+        let done = try await store.save([changed], in: ticket, revision: 2, mode: .finish, at: ink, zone: zone)
+        XCTAssertEqual(done.passages[0].signature, "12 月 15 日　00:43　开普敦")
+        let reopened = try JournalStore(folder: root)
+        let entry = try await reopened.entry(ticket.day)
+        XCTAssertEqual(entry, done)
+        let hits = try await reopened.matches("风吹")
+        XCTAssertEqual(hits.map(\.id), [ticket.day])
+        XCTAssertTrue(hits[0].excerpt.contains("风吹"))
+        XCTAssertFalse(hits[0].late)
+    }
+
+    func testAutomaticAndEarlySealsCannotBeReopened() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let am = Sample.time("2026-12-14T02:40:00Z")
+        let first = try await store.begin(at: am, zone: .gmt)
+        do {
+            _ = try await store.save([], in: first, revision: 1, mode: .seal, at: am, zone: .gmt)
+            XCTFail("空白被封存")
+        } catch JournalFailure.empty { }
+        let sealed = try await store.save([Sample.note("一", at: am)], in: first, revision: 2,
+                                          mode: .seal, at: am, zone: .gmt)
+        XCTAssertNotNil(sealed.sealedAt)
+        do { try await store.remove(first, at: am, zone: .gmt); XCTFail() } catch JournalFailure.expired { }
+        do { _ = try await store.begin(first.day, at: am, zone: .gmt); XCTFail() } catch JournalFailure.sealed { }
+        let second = try await store.begin(at: am, zone: .gmt)
+        XCTAssertEqual(second.day.description, "2026-12-14")
+        _ = try await store.save([Sample.note("二", at: am)], in: second, revision: 1, mode: .finish, at: am, zone: .gmt)
+        try await store.settle(at: am.addingTimeInterval(172_800), zone: .gmt)
+        let reopened = try JournalStore(folder: root)
+        do { _ = try await reopened.begin(second.day, at: am, zone: .gmt); XCTFail() } catch JournalFailure.sealed { }
+        let original = try await reopened.entry(first.day)
+        XCTAssertEqual(original, sealed)
+    }
+
+    func testYesterdayAcrossMidnightOnlyLiveSessionMayFinish() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let now = Sample.time("2026-12-14T23:59:30Z")
+        let later = now.addingTimeInterval(1000)
+        let day = try XCTUnwrap(Day("2026-12-13"))
+        let ticket = try await store.begin(day, at: now, zone: .gmt)
+        let part = Sample.note("凌晨", at: now)
+        _ = try await store.save([part], in: ticket, revision: 1, mode: .draft, at: now, zone: .gmt)
+        try await store.settle(at: later, zone: .gmt)
+        let draft = try await store.entry(day)
+        XCTAssertNil(draft?.sealedAt)
+        do { try await store.remove(ticket, at: later, zone: .gmt); XCTFail() } catch JournalFailure.sealed { }
+        let result = try await store.save([part, Sample.note("仍在写", at: later)], in: ticket,
+                                          revision: 2, mode: .finish, at: later, zone: .gmt)
+        XCTAssertNotNil(result.sealedAt)
+        XCTAssertEqual(result.passages.count, 2)
+        do { _ = try await store.begin(day, at: later, zone: .gmt); XCTFail() } catch JournalFailure.sealed { }
+        let untouched = try XCTUnwrap(Day("2026-12-12"))
+        do { _ = try await store.begin(untouched, at: later, zone: .gmt); XCTFail() } catch JournalFailure.sealed { }
+    }
+
+    func testInterruptedDraftSealsOnNextProcess() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Sample.time("2026-12-14T23:50:30Z")
+        let day = try XCTUnwrap(Day("2026-12-13"))
+        do {
+            let first = try JournalStore(folder: root)
+            let session = try await first.begin(day, at: now, zone: .gmt)
+            _ = try await first.save([Sample.note("保存草稿", at: now)], in: session, revision: 1, mode: .draft, at: now, zone: .gmt)
+        }
+        let second = try JournalStore(folder: root)
+        try await second.settle(at: now.addingTimeInterval(900), zone: .gmt)
+        let recovered = try await second.entry(day)
+        XCTAssertNotNil(recovered?.sealedAt)
+        XCTAssertEqual(recovered?.passages.first?.plainText, "保存草稿")
+    }
+
+    func testCrossingMidnightCannotBlankPriorEntryOrReopenWhenTravellingWest() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        let last = Sample.time("2026-12-14T23:59:00+08:00")
+        let after = last + 120
+        let day = try XCTUnwrap(Day("2026-12-13"))
+        let part = Sample.note("还没有写完", at: last)
+        do {
+            let store = try JournalStore(folder: root)
+            let ticket = try await store.begin(day, at: last, zone: zone)
+            _ = try await store.save([part], in: ticket, revision: 1, mode: .draft, at: last, zone: zone)
+            let draft = try await store.save([], in: ticket, revision: 2, mode: .draft, at: after, zone: zone)
+            XCTAssertEqual(draft.passages, [part])
+            XCTAssertNil(draft.sealedAt)
+        }
+        let restarted = try JournalStore(folder: root)
+        XCTAssertTrue(WritingWindow(now: after, zone: .gmt).includes(day))
+        do { _ = try await restarted.begin(day, at: after, zone: .gmt); XCTFail() } catch JournalFailure.sealed {}
+        let kept = try await restarted.entry(day)
+        XCTAssertEqual(kept?.passages, [part])
+        XCTAssertNotNil(kept?.sealedAt)
+    }
+
+    func testMoveRejectsReplayAndDeleteAllowsNewEntry() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let now = Sample.midday
+        let window = WritingWindow(now: now, zone: .gmt)
+        let ticket = try await store.begin(window.today, at: now, zone: .gmt)
+        let note = Sample.note("海鸥")
+        _ = try await store.save([note], in: ticket, revision: 3, mode: .draft, at: now, zone: .gmt)
+        let left = try await store.move(note.id, in: ticket, at: now.addingTimeInterval(1), zone: .gmt)
+        XCTAssertTrue(left.isEmpty)
+        for number in [2, 3] {
+            do {
+                _ = try await store.save([note], in: ticket, revision: number, mode: .draft, at: now, zone: .gmt)
+                XCTFail("过期草稿覆盖移动结果")
+            } catch JournalFailure.expired { }
+        }
+        _ = try await store.save([], in: ticket, revision: 4, mode: .finish, at: now, zone: .gmt)
+        let target = try await store.begin(window.yesterday, at: now, zone: .gmt)
+        XCTAssertEqual(target.entry.passages.first?.beganAt, note.beganAt)
+        try await store.remove(target, at: now.addingTimeInterval(10), zone: .gmt)
+        let empty = try await store.days()
+        XCTAssertEqual(empty, [])
+        let next = try await store.begin(window.yesterday, at: now, zone: .gmt)
+        XCTAssertTrue(next.entry.isEmpty)
+    }
+
+    func testDebouncedSaveAndPageRelease() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        var book: Notebook? = Notebook(store: store, locate: false)
+        weak var reference: Notebook?
+        reference = book
+        try await book?.load()
+        try await book?.start()
+        let day = try XCTUnwrap(book?.session?.day)
+        var text = try XCTUnwrap(book?.passages)
+        XCTAssertNil(text.first?.beganAt)
+        for number in 1...40 {
+            text[0].blocks[0].text = "记到 \(number)"
+            book?.replace(text)
+        }
+        for _ in 0..<20 {
+            if try await store.entry(day) != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let stored = try await store.entry(day)
+        XCTAssertEqual(stored?.passages.first?.plainText, "记到 40")
+        XCTAssertNotNil(stored?.passages.first?.beganAt)
+        try await book?.finish()
+        book = nil
+        XCTAssertNil(reference)
+    }
+
+    func testBackgroundDraftKeepsLateRecordingAndRemainsEditable() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let book = Notebook(store: store, locate: false)
+        try await book.load()
+        try await book.start()
+        let day = try XCTUnwrap(book.session?.day)
+        var parts = book.passages
+        parts[0].blocks[0].text = "街边"
+        book.replace(parts)
+        book.preserveDraft()
+        await Task.yield()
+        let audio = MediaFile(name: "声音.m4a", duration: 3)
+        parts = book.passages
+        parts[0].blocks.append(DiaryBlock(kind: .audio, assets: [audio]))
+        book.replace(parts)
+        book.preserveDraft()
+        book.preserveDraft()
+        for _ in 0..<20 {
+            if try await store.entry(day)?.media == [audio] { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let draft = try await store.entry(day)
+        XCTAssertEqual(draft?.passages.first?.plainText, "街边")
+        XCTAssertEqual(draft?.media, [audio])
+        XCTAssertTrue(book.writing)
+        XCTAssertNil(book.notice)
+        parts[0].blocks[0].text += "的风"
+        book.replace(parts)
+        try await book.finish()
+        XCTAssertEqual(book.page?.passages.first?.plainText, "街边的风")
+        XCTAssertEqual(book.page?.media, [audio])
+    }
+
+    func testLongMediaKeepsStartingOffsetAndCancelledStrokeLeavesNoStamp() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let book = Notebook(store: store, locate: false)
+        try await book.load()
+        try await book.start()
+        var parts = book.passages
+        let id = try XCTUnwrap(parts.first?.id)
+        let start = Sample.time("2026-12-13T09:36:00+02:00")
+        book.markStart(id, at: start - 500, zone: .gmt)
+        book.discardMark()
+        XCTAssertNil(book.passages[0].beganAt)
+        XCTAssertFalse(book.hasContent)
+        let zone = try XCTUnwrap(TimeZone(identifier: "Africa/Johannesburg"))
+        book.markStart(id, at: start, zone: zone)
+        let audio = MediaFile(name: "声音.m4a", duration: 600)
+        parts[0].blocks = [DiaryBlock(kind: .audio, assets: [audio])]
+        parts[0].beganAt = start
+        book.replace(parts)
+        book.discardMark()
+        try await book.finish()
+        let record = try XCTUnwrap(book.page?.passages.first)
+        XCTAssertEqual(record.signature, "12 月 13 日　09:36")
+        XCTAssertEqual(record.offsetSeconds, 7200)
+        XCTAssertEqual(record.beganAt, start)
+    }
+}

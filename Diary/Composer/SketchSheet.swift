@@ -1,0 +1,163 @@
+import SwiftUI
+import PencilKit
+
+private final class DrawingCanvas: PKCanvasView {
+    private let history = UndoManager()
+    override var undoManager: UndoManager? { history }
+}
+
+struct SketchSheet: View {
+    let vault: MediaVault
+    let began: (Date) -> Void
+    let insert: (MediaFile, Date) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var canvas = DrawingCanvas()
+    @State private var beganAt: Date?
+    @State private var canSave = false
+    @State private var canUndo = false
+    @State private var tone = InkTone.ivory
+    @State private var erasing = false
+    @State private var width: CGFloat = 3
+    @State private var saving = false
+    @State private var failed = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                control("取消手绘", "xmark") { dismiss() }
+                    .accessibilityIdentifier("sketch.cancel")
+                Spacer()
+                control("撤销", "arrow.uturn.backward") {
+                    canvas.undoManager?.undo()
+                    canUndo = canvas.undoManager?.canUndo == true
+                }
+                .disabled(!canUndo)
+                .accessibilityIdentifier("sketch.undo")
+                control("插入手绘", "checkmark") { save() }
+                    .disabled(!canSave)
+                    .accessibilityIdentifier("sketch.save")
+            }
+            HandwritingCanvas(canvas: canvas, beganAt: $beganAt, canSave: $canSave, canUndo: $canUndo,
+                              erasing: erasing, width: width, tone: tone)
+                .colorMultiply(WritingInk.strokes)
+                .accessibilityIdentifier("sketch.canvas")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 4) {
+                HStack(spacing: 8) {
+                    control("画笔", "pencil.tip", selected: !erasing) { erasing = false }
+                    Slider(value: $width, in: 1...12).accessibilityLabel("笔迹粗细")
+                        .tint(Color(uiColor: tone.color))
+                    control("橡皮", "eraser", selected: erasing) { erasing = true }
+                }
+                InkColorPicker(selected: erasing ? nil : tone, drawing: true) { color in
+                    tone = color
+                    erasing = false
+                }
+            }
+            .padding(.vertical, 6).padding(.horizontal, 12)
+            .glassEffect(in: RoundedRectangle(cornerRadius: 29, style: .continuous))
+            .padding(.horizontal, 8)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 14).padding(.bottom, 8)
+        .background(WritingInk.paper.ignoresSafeArea())
+        .onChange(of: beganAt) { _, start in if let start { began(start) } }
+        .disabled(saving)
+        .alert("手绘保存未完成，请重试", isPresented: $failed) { Button("好") {} }
+    }
+
+    private func control(_ name: String, _ icon: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .foregroundStyle(selected ? Color(uiColor: InkTone.gold.color) : Color.primary.opacity(0.8))
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .accessibilityLabel(name)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func save() {
+        guard !canvas.drawing.strokes.isEmpty, !canvas.bounds.isEmpty else { return }
+        let time = beganAt ?? Date()
+        // Preserve intentional white space by rendering the entire sheet, not the stroke bounds.
+        let scale = min(3, 2400 / max(canvas.bounds.width, canvas.bounds.height))
+        var bytes: Data?
+        canvas.traitCollection.performAsCurrent {
+            bytes = canvas.drawing.image(from: canvas.bounds, scale: scale).pngData()
+        }
+        guard let bytes else { failed = true; return }
+        saving = true
+        Task {
+            do {
+                let file = try await DiaryImages.store(bytes, in: vault, drawing: true)
+                insert(file, time)
+                dismiss()
+            } catch {
+                failed = true
+                saving = false
+            }
+        }
+    }
+}
+
+private struct HandwritingCanvas: UIViewRepresentable {
+    let canvas: PKCanvasView
+    @Binding var beganAt: Date?
+    @Binding var canSave: Bool
+    @Binding var canUndo: Bool
+    let erasing: Bool
+    let width: CGFloat
+    let tone: InkTone
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> PKCanvasView {
+        canvas.drawingPolicy = .anyInput
+        // Keep PencilKit from inverting the stored strokes. Only their on-screen composite changes.
+        canvas.overrideUserInterfaceStyle = .light
+        canvas.backgroundColor = .clear
+        canvas.isOpaque = false
+        canvas.bounces = false
+        canvas.undoManager?.levelsOfUndo = 48
+        canvas.accessibilityIdentifier = "sketch.canvas"
+        canvas.isAccessibilityElement = true
+        canvas.accessibilityLabel = "手绘画布"
+        canvas.accessibilityTraits = .allowsDirectInteraction
+        canvas.delegate = context.coordinator
+        return canvas
+    }
+
+    static func dismantleUIView(_ view: PKCanvasView, coordinator: Coordinator) {
+        view.delegate = nil
+        view.undoManager?.removeAllActions()
+    }
+
+    func updateUIView(_ view: PKCanvasView, context: Context) {
+        let previous = context.coordinator.owner
+        if !context.coordinator.initialized || previous.erasing != erasing || previous.width != width || previous.tone != tone {
+            if erasing { view.tool = PKEraserTool(.bitmap) }
+            else { view.tool = PKInkingTool(.pen, color: tone.storedColor, width: width) }
+            context.coordinator.initialized = true
+        }
+        context.coordinator.owner = self
+    }
+
+    final class Coordinator: NSObject, PKCanvasViewDelegate {
+        var owner: HandwritingCanvas
+        var initialized = false
+
+        init(_ owner: HandwritingCanvas) { self.owner = owner }
+
+        func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+            if owner.beganAt == nil && !owner.erasing { owner.beganAt = Date() }
+        }
+
+        func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+            owner.canSave = !canvasView.drawing.strokes.isEmpty
+            Task { @MainActor [weak self, weak canvasView] in
+                self?.owner.canUndo = canvasView?.undoManager?.canUndo == true
+            }
+        }
+    }
+}

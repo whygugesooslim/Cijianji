@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key><string>此间集</string>
+    <key>CFBundleName</key><string>此间集</string>
+    <key>CFBundleDevelopmentRegion</key><string>$(DEVELOPMENT_LANGUAGE)</string>
+    <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+    <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>LSRequiresIPhoneOS</key><true/>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key><true/>
+        <key>UISceneConfigurations</key><dict/>
+    </dict>
+    <key>UILaunchScreen</key><dict/>
+    <key>CADisableMinimumFrameDurationOnPhone</key><true/>
+    <key>NSFaceIDUsageDescription</key><string>与独立日记密码一起解锁「此间集」。</string>
+    <key>NSLocationWhenInUseUsageDescription</key><string>只在落笔时获取所在城市，显示在日期和时间旁。你也可以手动填写。</string>
+    <key>NSMicrophoneUsageDescription</key><string>录制并保存你放进日记的声音。</string>
+    <key>NSPhotoLibraryUsageDescription</key><string>将你选择的照片原件保存到日记。</string>
+    <key>DiaryCloudContainer</key><string>$(DIARY_CLOUD_CONTAINER)</string>
+    <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER).backup</string>
+            <key>UTTypeDescription</key><string>此间集加密备份</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.content</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>diary</string></array></dict>
+        </dict>
+    </array>
+    <key>UIFileSharingEnabled</key><false/>
+    <key>LSSupportsOpeningDocumentsInPlace</key><false/>
+</dict>
+</plist>

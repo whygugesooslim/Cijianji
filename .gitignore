@@ -1,0 +1,17 @@
+/.build/
+/build/
+/DerivedData/
+xcuserdata/
+.DS_Store
+*.xcuserstate
+*.xcresult
+*.xcarchive
+*.ipa
+*.mobileprovision
+*.p8
+*.p12
+*.pem
+*.key
+*.diary
+*.sqlite*
+*.db

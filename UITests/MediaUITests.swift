@@ -1,0 +1,77 @@
+import XCTest
+
+final class MediaUITests: XCTestCase {
+    @MainActor func testWriteFormatDrawAndReopen() throws {
+        #if targetEnvironment(simulator)
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-DiaryUI", "-DiaryLibrary", UUID().uuidString]
+        app.launch()
+
+        func element(_ identifier: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+        }
+        func find(_ identifier: String, line: UInt = #line) -> XCUIElement {
+            let match = element(identifier)
+            XCTAssertTrue(match.waitForExistence(timeout: 9), identifier, line: line)
+            return match
+        }
+
+        find("sky.surface").pinch(withScale: 2.1, velocity: 2)
+        let body = find("editor.text")
+        body.tap()
+        body.typeText("241207")
+        find("editor.format").tap()
+        let underline = find("format.underline")
+        underline.tap()
+        XCTAssertTrue(underline.wait(for: \.isSelected, toEqual: true, timeout: 4))
+        find("ink.gold").tap()
+        find("editor.add").tap()
+        XCTAssertTrue(find("editor.photo").isEnabled)
+
+        // A denied or unavailable microphone must still allow returning to the same text.
+        // Do not open the photo library and never approve a microphone request in this test.
+        find("editor.audio").tap()
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let deny = springboard.alerts.buttons.matching(NSPredicate(
+            format: "label IN %@", ["不允许", "Don’t Allow", "Don't Allow", "不允許"])).firstMatch
+        if deny.waitForExistence(timeout: 2) { deny.tap() }
+        find("record.cancel").tap()
+        XCTAssertFalse(element("audio.play").exists)
+
+        find("editor.add").tap()
+        find("editor.sketch").tap()
+        let sheet = find("sketch.canvas")
+        let save = find("sketch.save")
+        XCTAssertFalse(save.isEnabled)
+        let origin = sheet.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.36))
+        let end = sheet.coordinate(withNormalizedOffset: CGVector(dx: 0.68, dy: 0.58))
+        origin.press(forDuration: 0.09, thenDragTo: end)
+        XCTAssertTrue(save.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        save.tap()
+        _ = find("media.drawing")
+        find("entry.finish").tap()
+        _ = find("reader.text")
+        app.terminate()
+
+        app.launch()
+        let day = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH 'sky.day.'")).firstMatch
+        XCTAssertTrue(day.waitForExistence(timeout: 12))
+        day.tap()
+        let text = find("reader.text")
+        XCTAssertTrue(text.label.contains("241207") || (text.value as? String)?.contains("241207") == true)
+        XCTAssertFalse(element("audio.play").exists)
+        XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "reader.stamp").count, 1)
+        let drawing = find("media.drawing")
+        drawing.dragWithinContent()
+        XCTAssertFalse(element("media.close").exists)
+        drawing.tap()
+        find("media.close").tap()
+        find("reader.close").tap()
+        _ = find("sky.surface")
+        #else
+        throw XCTSkip("媒体回放只在独立测试库运行。")
+        #endif
+    }
+}

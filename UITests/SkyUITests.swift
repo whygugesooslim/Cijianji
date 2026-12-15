@@ -1,0 +1,387 @@
+import XCTest
+
+@MainActor
+final class SkyUITests: XCTestCase {
+    private func launch(firstVisit: Bool = false) throws -> XCUIApplication {
+        #if targetEnvironment(simulator)
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-DiaryUI", "-DiaryLibrary", UUID().uuidString]
+        if firstVisit { app.launchArguments.append("-DiaryFirst") }
+        app.launch()
+        return app
+        #else
+        throw XCTSkip("仅在模拟器独立测试库运行。")
+        #endif
+    }
+
+    @discardableResult
+    private func wait(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        XCTAssertTrue(element.waitForExistence(timeout: 8), "\(element)", file: file, line: line)
+        return element
+    }
+
+    private func select(_ name: String, in app: XCUIApplication, first: Bool = false) {
+        let river = name == "mist" || name == "glass"
+        let button = wait(app.buttons["theme." + (river ? "river" : name)])
+        XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 4))
+        button.tap()
+        XCTAssertTrue(button.wait(for: \.isSelected, toEqual: true, timeout: 4))
+        if river {
+            let finish = wait(app.segmentedControls.buttons[name == "mist" ? "水纹" : "琉璃"])
+            if !finish.isSelected { finish.tap() }
+            XCTAssertTrue(finish.isSelected)
+        }
+        if !first { XCTAssertFalse(app.buttons["theme.confirm"].exists) }
+        wait(app.buttons[first ? "theme.confirm" : "theme.close"]).tap()
+        XCTAssertTrue(button.waitForNonExistence(timeout: 4))
+    }
+
+    // Sample the actual paper behind the text, independent of the simulator's appearance.
+    private func checkPaper(_ field: XCUIElement, light: Bool) throws {
+        let image = try XCTUnwrap(field.screenshot().image.cgImage)
+        var pixels = [UInt8](repeating: 0, count: 64)
+        try pixels.withUnsafeMutableBytes { bytes in
+            let gray = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: 8, height: 8,
+                bitsPerComponent: 8, bytesPerRow: 8, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+            gray.draw(image, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+        let level = pixels.reduce(0) { $0 + Int($1) } / 64
+        if light { XCTAssertGreaterThan(level, 170) }
+        else { XCTAssertLessThan(level, 100) }
+    }
+
+    func testFirstWheelSnapsAndRemembersTheRiver() throws {
+        let app = try launch(firstVisit: true)
+        let sky = app.descendants(matching: .any)["sky.surface"]
+        let top = wait(app.buttons["theme.whiteNebula"])
+        XCTAssertTrue(top.isSelected)
+        XCTAssertFalse(sky.exists)
+        app.terminate()
+        app.launch()
+        wait(top)
+        let next = wait(app.buttons["theme.river"])
+        let horizon = next.frame
+        func drag(_ item: XCUIElement, to target: XCUIElement) {
+            let center = CGVector(dx: 0.5, dy: 0.5)
+            item.coordinate(withNormalizedOffset: center).press(forDuration: 0.08,
+                thenDragTo: target.coordinate(withNormalizedOffset: center), withVelocity: .slow, thenHoldForDuration: 0.15)
+            XCTAssertTrue(item.wait(for: \.isSelected, toEqual: true, timeout: 4))
+        }
+        let anchor = top.frame
+        let cloud = wait(app.buttons["theme.cloudDream"])
+        let left = cloud.frame
+        XCTAssertEqual(left.midY, horizon.midY, accuracy: 2)
+        XCTAssertEqual((left.midX + horizon.midX) / 2, anchor.midX, accuracy: 2)
+        XCTAssertLessThan(anchor.midY, left.midY)
+        XCTAssertGreaterThan(wait(app.buttons["theme.galaxy"]).frame.midY, left.midY)
+        let opposite = wait(app.buttons["theme.fragments"])
+        // Return across the last-to-first seam before reversing into the river.
+        for item in [opposite, cloud, top] {
+            item.tap()
+            XCTAssertTrue(item.wait(for: \.isSelected, toEqual: true, timeout: 4))
+            XCTAssertEqual(item.frame.midX, anchor.midX, accuracy: 2)
+            XCTAssertEqual(item.frame.midY, anchor.midY, accuracy: 2)
+            XCTAssertEqual(wait(app.staticTexts["theme.name"]).label, item.label)
+        }
+        drag(next, to: top)
+        XCTAssertEqual(next.frame.midX, anchor.midX, accuracy: 2)
+        XCTAssertEqual(next.frame.midY, anchor.midY, accuracy: 2)
+        let water = wait(app.segmentedControls.buttons["水纹"])
+        XCTAssertTrue(water.isSelected)
+        let title = wait(app.staticTexts["theme.name"]).frame
+        XCTAssertEqual(title.midX, anchor.midX, accuracy: 3)
+        XCTAssertLessThan(title.maxY, water.frame.minY)
+        XCTAssertLessThan(water.frame.maxY, app.buttons["theme.confirm"].frame.minY)
+        select("glass", in: app, first: true)
+        wait(sky)
+        app.terminate()
+        app.launch()
+        let blank = wait(sky).coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.46))
+        blank.tap()
+        wait(app.buttons["sky.theme"]).tap()
+        XCTAssertTrue(wait(next).isSelected)
+        XCTAssertEqual(next.frame.midX, anchor.midX, accuracy: 2)
+        XCTAssertLessThan(next.frame.midY, wait(top).frame.midY)
+        XCTAssertEqual(top.frame.midY, wait(app.buttons["theme.nebula"]).frame.midY, accuracy: 2)
+        XCTAssertTrue(wait(app.segmentedControls.buttons["琉璃"]).isSelected)
+        app.segmentedControls.buttons["水纹"].tap()
+        wait(app.buttons["theme.close"]).tap()
+        XCTAssertTrue(next.waitForNonExistence(timeout: 4))
+        blank.tap()
+        wait(app.buttons["sky.theme"]).tap()
+        XCTAssertTrue(wait(app.segmentedControls.buttons["水纹"]).isSelected)
+        let home = next.frame
+        drag(top, to: next)
+        // The snap saves even if the drawer never closes.
+        app.terminate()
+        app.launch()
+        wait(sky)
+        blank.tap()
+        wait(app.buttons["sky.theme"]).tap()
+        XCTAssertTrue(wait(top).isSelected)
+        XCTAssertEqual(top.frame.midX, home.midX, accuracy: 2)
+        XCTAssertEqual(top.frame.midY, home.midY, accuracy: 2)
+    }
+
+    func testSystemAppearanceUpdatesOpenWheelAndKeepsRiverTexture() throws {
+        let app = try launch()
+        let device = XCUIDevice.shared
+        let before = device.appearance
+        defer { device.appearance = before }
+        let sky = wait(app.descendants(matching: .any)["sky.surface"])
+        device.appearance = .dark
+        sky.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.45)).tap()
+        wait(app.buttons["sky.theme"]).tap()
+        let night = wait(app.buttons["theme.nebula"])
+        let top = night.frame
+        let river = wait(app.buttons["theme.river"])
+        river.tap()
+        wait(app.segmentedControls.buttons["琉璃"]).tap()
+        // A manual light choice on a dark system must survive the switcher's
+        // two snapshots. Only a real system change should move the dial.
+        device.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
+        app.activate()
+        XCTAssertTrue(wait(river).isSelected)
+        XCTAssertTrue(wait(app.segmentedControls.buttons["琉璃"]).isSelected)
+        device.appearance = .light
+        device.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
+        device.appearance = .dark
+        app.activate()
+        XCTAssertTrue(night.wait(for: \.isSelected, toEqual: true, timeout: 4))
+        wait(app.buttons["theme.settings"]).tap()
+        func toggle(_ id: String) -> XCUIElement {
+            wait(app.descendants(matching: .any).matching(identifier: "settings." + id).firstMatch)
+        }
+        let follows = toggle("followTheme"), shuffle = toggle("shuffleThemes")
+        XCTAssertEqual(follows.value as? String, "1")
+        XCTAssertEqual(shuffle.value as? String, "0")
+        let button = follows.coordinate(withNormalizedOffset: CGVector(dx: 0.89, dy: 0.5))
+        button.tap()
+        XCTAssertFalse(shuffle.isEnabled)
+        device.appearance = .light
+        button.tap()
+        wait(app.buttons["settings.back"]).tap()
+        XCTAssertTrue(wait(river).isSelected)
+        XCTAssertTrue(wait(app.segmentedControls.buttons["琉璃"]).isSelected)
+        XCTAssertEqual(river.frame.midY, top.midY, accuracy: 2)
+        device.appearance = .dark
+        XCTAssertTrue(night.wait(for: \.isSelected, toEqual: true, timeout: 4))
+
+        wait(app.buttons["theme.close"]).tap()
+        wait(sky).pinch(withScale: 2, velocity: 1.5)
+        let field = wait(app.textViews["editor.text"].firstMatch)
+        field.tap()
+        field.typeText("23")
+        for light in [true, false] {
+            device.appearance = light ? .light : .dark
+            field.typeText("1")
+            try checkPaper(field, light: light)
+            try checkPaper(wait(app.keyboards.firstMatch), light: light)
+        }
+        XCTAssertTrue((field.value as? String ?? "").contains("2311"))
+    }
+
+    func testBlankTapAndThemeChoices() throws {
+        let app = try launch()
+        let sky = wait(app.descendants(matching: .any)["sky.surface"])
+        let blank = sky.coordinate(withNormalizedOffset: CGVector(dx: 0.89, dy: 0.47))
+        let themes = app.buttons["sky.theme"]
+        blank.tap()
+        wait(themes)
+        wait(app.buttons["sky.search"])
+        wait(app.buttons["sky.random"])
+        blank.tap()
+        XCTAssertTrue(themes.waitForNonExistence(timeout: 3))
+        blank.press(forDuration: 0.2, thenDragTo: sky.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.71)))
+        XCTAssertFalse(themes.exists)
+
+        var previous: String?
+        // The daylight cases below exercise their own selection with a real entry.
+        for name in ["galaxy", "fragments", "nebula"] {
+            blank.tap()
+            wait(themes).tap()
+            if let previous { XCTAssertTrue(wait(app.buttons["theme." + previous]).isSelected) }
+            select(name, in: app)
+            wait(sky)
+            previous = name
+        }
+    }
+
+    func testDaylightPressAndCalendarReturnToTheSameEntry() throws {
+        let app = try launch()
+        let all = app.descendants(matching: .any)
+        let sky = wait(all["sky.surface"])
+        sky.pinch(withScale: 2, velocity: 1.5)
+        let field = wait(app.textViews["editor.text"].firstMatch)
+        field.tap()
+        field.typeText("7142")
+        try checkPaper(field, light: false)
+        wait(app.buttons["entry.finish"]).tap()
+        let close = wait(app.buttons["reader.close"])
+        close.tap()
+        let day = wait(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sky.day.'")).firstMatch)
+        let date = String(day.identifier.dropFirst("sky.day.".count))
+        let blank = sky.coordinate(withNormalizedOffset: CGVector(dx: 0.10, dy: 0.26))
+        let end = sky.coordinate(withNormalizedOffset: CGVector(dx: 0.10, dy: 0.40))
+        var previous: String?
+        for name in ["mist", "glass", "whiteNebula", "cloudDream"] {
+            blank.tap()
+            wait(app.buttons["sky.theme"]).tap()
+            if let previous { XCTAssertTrue(wait(app.buttons["theme." + previous]).isSelected) }
+            select(name, in: app)
+            previous = name == "mist" || name == "glass" ? "river" : name
+            let mark = wait(app.buttons["sky.day." + date])
+            blank.press(forDuration: 0.9)
+            let start = mark.frame.midY
+            blank.press(forDuration: 0.04, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.28)
+            XCTAssertGreaterThan(mark.frame.midY, start + 22, name)
+            XCTAssertFalse(close.exists)
+            XCTAssertFalse(app.buttons["sky.theme"].exists)
+            sky.pinch(withScale: 0.5, velocity: -1.5)
+            wait(all["sky.month"])
+            if name != "cloudDream" {
+                sky.pinch(withScale: 0.5, velocity: -1.5)
+                wait(all["sky.year"])
+            }
+            if name == "glass" || name == "cloudDream" {
+                wait(app.buttons["sky.overview.back"]).tap()
+            } else {
+                wait(app.buttons["sky.period." + String(date.prefix(7))]).tap()
+                wait(app.buttons["sky.locate." + date]).tap()
+                wait(mark).tap()
+                wait(close).tap()
+            }
+            wait(mark)
+            XCTAssertFalse(app.buttons["sky.overview.back"].exists)
+        }
+    }
+
+    func testBottomDrawersReturnDismissAndFocusSearch() throws {
+        let app = try launch()
+        let sky = wait(app.descendants(matching: .any)["sky.surface"])
+        let blank = sky.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.47))
+        blank.tap()
+        wait(app.buttons["sky.theme"]).tap()
+        let gear = wait(app.buttons["theme.settings"])
+        let initial = gear.frame.midY
+        let galaxy = wait(app.buttons["theme.galaxy"])
+        let selected = wait(app.buttons["theme.nebula"])
+        XCTAssertTrue(selected.isSelected)
+        let position = selected.frame
+        galaxy.tap()
+        XCTAssertTrue(galaxy.wait(for: \.isSelected, toEqual: true, timeout: 3))
+        XCTAssertEqual(galaxy.frame.midX, position.midX, accuracy: 1)
+        XCTAssertEqual(galaxy.frame.midY, position.midY, accuracy: 1)
+        XCTAssertEqual(wait(app.staticTexts["theme.name"]).label, "银汉无声")
+        gear.tap()
+        wait(app.descendants(matching: .any).matching(identifier: "settings.fingerGlow").firstMatch)
+        XCTAssertTrue(galaxy.waitForNonExistence(timeout: 2))
+        // Pop the shortest form back to the full list. Its last row must be laid out again.
+        let export = wait(app.buttons["settings.export"])
+        let bottom = export.frame.maxY
+        export.tap()
+        wait(app.navigationBars["导出日记"].buttons.firstMatch).tap()
+        XCTAssertTrue(export.wait(for: \.isHittable, toEqual: true, timeout: 4))
+        XCTAssertEqual(export.frame.maxY, bottom, accuracy: 4)
+        wait(app.buttons["settings.back"]).tap()
+        XCTAssertEqual(wait(gear).frame.midY, initial, accuracy: 4)
+        XCTAssertTrue(wait(galaxy).isSelected)
+        XCTAssertTrue(app.buttons["settings.back"].waitForNonExistence(timeout: 2))
+        XCTAssertFalse(app.buttons["settings.fonts"].exists)
+
+        let handle = app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: app.frame.midX, dy: gear.frame.midY - 16))
+        handle.press(forDuration: 0.08, thenDragTo: handle.withOffset(CGVector(dx: 0, dy: 135)))
+        XCTAssertTrue(gear.waitForNonExistence(timeout: 4))
+        wait(sky)
+        blank.tap()
+        wait(app.buttons["sky.search"]).tap()
+        let field = wait(app.searchFields.firstMatch)
+        let keyboard = app.keyboards.firstMatch
+        if keyboard.exists && keyboard.frame.height > 100 {
+            let gap = keyboard.frame.minY - field.frame.maxY
+            XCTAssertGreaterThanOrEqual(gap, -3)
+            XCTAssertLessThan(gap, 90)
+        }
+        // Direct typing exercises autofocus. The separate diary test opens a real hit.
+        field.typeText("741902")
+        let notice = wait(app.staticTexts["没有找到"])
+        XCTAssertGreaterThan(notice.frame.minY, field.frame.maxY)
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6))
+        XCTAssertTrue(notice.waitForNonExistence(timeout: 3))
+        field.typeText("58")
+        XCTAssertGreaterThan(wait(notice).frame.minY, field.frame.maxY)
+        wait(app.buttons["search.close"]).tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 4))
+        wait(sky)
+    }
+
+    func testThumbCanTapBesideTheLightSeekAndScrollWithoutOpening() throws {
+        let app = try launch()
+        let sky = wait(app.descendants(matching: .any)["sky.surface"])
+        sky.pinch(withScale: 2, velocity: 1.5)
+        let field = wait(app.textViews["editor.text"].firstMatch)
+        field.tap()
+        field.typeText("1967")
+        wait(app.buttons["entry.finish"]).tap()
+        let close = app.buttons["reader.close"]
+        wait(close).tap()
+        let day = wait(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sky.day.'")).firstMatch)
+        let center = day.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let inward: CGFloat = day.frame.midX < sky.frame.midX ? 1 : -1
+        center.withOffset(CGVector(dx: inward * sky.frame.width * 0.174, dy: 0)).tap()
+        wait(close).tap()
+        wait(day)
+        let above = center.withOffset(CGVector(dx: 0, dy: -125))
+        above.press(forDuration: 2.55)
+        XCTAssertFalse(close.exists)
+        XCTAssertFalse(app.buttons["sky.theme"].exists)
+        above.press(forDuration: 0.32, thenDragTo: center, withVelocity: .slow, thenHoldForDuration: 0.28)
+        wait(close).tap()
+        wait(day)
+        let away = center.withOffset(CGVector(dx: inward * 140, dy: -12))
+        center.press(forDuration: 0.28, thenDragTo: away, withVelocity: .slow, thenHoldForDuration: 0.18)
+        XCTAssertFalse(close.exists)
+        XCTAssertFalse(app.buttons["sky.theme"].exists)
+        center.press(forDuration: 0.04, thenDragTo: above, withVelocity: .fast, thenHoldForDuration: 0)
+        wait(sky)
+        XCTAssertFalse(close.exists)
+        XCTAssertFalse(app.buttons["sky.theme"].exists)
+    }
+
+    func testPinchFromHomeWritesAndOverviewReturnsToReading() throws {
+        let app = try launch(firstVisit: true)
+        wait(app.buttons["theme.confirm"]).tap()
+        let all = app.descendants(matching: .any)
+        let sky = wait(all["sky.surface"])
+        sky.pinch(withScale: 2, velocity: 1.5)
+        let editor = wait(app.textViews["editor.text"].firstMatch)
+        editor.tap()
+        editor.typeText("230422")
+        try checkPaper(editor, light: true)
+        wait(app.buttons["entry.finish"]).tap()
+        wait(app.buttons["reader.close"]).tap()
+
+        let day = wait(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sky.day.'")).firstMatch)
+        let date = String(day.identifier.dropFirst("sky.day.".count))
+        let period = String(date.prefix(7))
+        wait(sky).pinch(withScale: 0.5, velocity: -1.5)
+        wait(all["sky.month"])
+        wait(app.buttons["sky.locate." + date])
+        sky.pinch(withScale: 0.5, velocity: -1.5)
+        wait(all["sky.year"])
+        wait(app.buttons["sky.period." + period]).tap()
+        wait(all["sky.month"])
+        sky.pinch(withScale: 2.8, velocity: 2)
+        wait(day)
+        XCTAssertFalse(app.buttons["entry.finish"].exists)
+        day.tap()
+        wait(all["reader.date"])
+        XCTAssertFalse(all["sky.month"].exists)
+        XCTAssertFalse(all["sky.year"].exists)
+        XCTAssertFalse(app.buttons["sky.overview.back"].exists)
+    }
+}

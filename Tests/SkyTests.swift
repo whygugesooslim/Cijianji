@@ -1,0 +1,879 @@
+import UIKit
+import XCTest
+@testable import Diary
+
+final class SkyTests: XCTestCase {
+    private let calendar = Calendar(identifier: .gregorian)
+
+    private func timeline(_ offsets: [Int]) throws -> SkyTimeline {
+        let end = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 12)))
+        return SkyTimeline(offsets.compactMap { calendar.date(byAdding: .day, value: -$0, to: end) }, calendar: calendar)
+    }
+
+    func testOffCenterCaptureAndForgivingRelease() {
+        let spot = SkySpot(index: 4, center: CGPoint(x: 120, y: 305), radius: 64)
+        var finger = SkyContact(at: CGPoint(x: 46, y: 305), time: 1, scroll: 0)
+        finger.resolve([spot])
+        XCTAssertEqual(finger.target, 4)
+        finger.move(to: CGPoint(x: 36, y: 305), time: 1.06, home: true)
+        finger.resolve([spot])
+        XCTAssertEqual(finger.release, .read(4))
+        finger.move(to: CGPoint(x: 12, y: 305), time: 1.36, home: true)
+        finger.resolve([spot])
+        XCTAssertEqual(finger.release, .none)
+        XCTAssertNil(finger.target)
+    }
+
+    func testSeekKeepsWorldStillAndRequiresClearChangeOfTarget() {
+        let spots = [SkySpot(index: 1, center: CGPoint(x: 140, y: 270), radius: 60),
+                     SkySpot(index: 2, center: CGPoint(x: 140, y: 390), radius: 60)]
+        var finger = SkyContact(at: CGPoint(x: 140, y: 160), time: 1, scroll: 3)
+        finger.resolve(spots)
+        XCTAssertEqual(finger.release, .menu)
+        for (y, t, index) in [(174, 1.23, nil), (251, 1.49, 1), (334, 1.88, 1), (342, 1.96, 2)] {
+            finger.move(to: CGPoint(x: 140, y: y), time: t, home: true)
+            finger.resolve(spots)
+            XCTAssertEqual(finger.target, index)
+            XCTAssertEqual(finger.offset, 0)
+        }
+        XCTAssertEqual(finger.release, .read(2))
+        finger.move(to: CGPoint(x: 140, y: 372), time: 1.99, home: true)
+        finger.resolve(spots)
+        XCTAssertEqual(finger.mode, .pan)
+        XCTAssertEqual(finger.release, .none)
+    }
+
+    func testFastSwipeAndLongEmptyPressStayOnSky() {
+        let spot = SkySpot(index: 1, center: CGPoint(x: 90, y: 290), radius: 46)
+        for origin in [CGPoint(x: 90, y: 240), CGPoint(x: 200, y: 290)] {
+            var swipe = SkyContact(at: origin, time: 10, scroll: 0)
+            swipe.resolve([spot])
+            swipe.move(to: spot.center, time: 10.08, home: true)
+            swipe.resolve([spot])
+            XCTAssertNil(swipe.target)
+            XCTAssertEqual(swipe.release, .none)
+        }
+        var empty = SkyContact(at: .zero, time: 3, scroll: 0)
+        empty.move(to: .zero, time: 3.34, home: true)
+        XCTAssertEqual(empty.release, .none)
+        empty.move(to: .zero, time: 3.56, home: true)
+        empty.resolve([spot])
+        XCTAssertEqual(empty.release, .none)
+    }
+
+    func testDustLandsOnceAndNeverStartsWhileDragging() {
+        var hold = SkyContact(at: CGPoint(x: 46, y: 310), time: 0, scroll: 0)
+        hold.move(to: CGPoint(x: 49, y: 313), time: 0.18, home: true)
+        XCTAssertEqual(hold.dustPhase(after: 0.2), 0)
+        XCTAssertEqual(hold.dustPhase(after: 1.06), 0.5, accuracy: 0.001)
+        for time in [1.9, 4.5, 10.2] { XCTAssertEqual(hold.dustPhase(after: time), 1) }
+        for elapsed in [0.05, 0.28] {
+            var drag = hold
+            drag.move(to: CGPoint(x: 46, y: 335), time: elapsed, home: true)
+            XCTAssertEqual(drag.mode, elapsed < 0.1 ? .pan : .seek)
+            XCTAssertEqual(drag.dustPhase(after: 0.7), 0)
+            drag.move(to: drag.origin, time: 0.55, home: true)
+            XCTAssertEqual(drag.dustPhase(after: 0.9), 0)
+        }
+        hold.move(to: CGPoint(x: 55, y: 310), time: 0.25, home: true)
+        XCTAssertEqual(hold.dustPhase(after: 1.9), 1)
+        XCTAssertEqual(hold.innerLight(after: 4), 1)
+        hold.move(to: CGPoint(x: 59, y: 310), time: 4.1, home: true)
+        XCTAssertEqual(hold.dustPhase(after: 4.1), 0)
+        XCTAssertEqual(hold.innerLight(after: 4.1), 0)
+    }
+
+    func testBlankShardHoldSurvivesLiftJitterUntilIntentionalMovement() {
+        var hold = SkyContact(at: .zero, time: 10, scroll: 0, holdsEmptySpace: true)
+        hold.move(to: CGPoint(x: 9, y: 5), time: 12, home: true)
+        let shard = SkySpot(index: 1, center: CGPoint(x: 56, y: 10), radius: 44)
+        hold.resolve([shard])
+        XCTAssertEqual(hold.release, .none)
+        XCTAssertEqual(hold.dustPhase(after: 2), 1)
+        hold.move(to: CGPoint(x: 18, y: 5), time: 12.13, home: true)
+        hold.resolve([shard])
+        XCTAssertEqual(hold.dustPhase(after: 2.13), 0)
+        XCTAssertEqual(hold.release, .read(1))
+    }
+
+    func testThermalBudgetPrefersTouchOverDrift() {
+        for limited in [false, true] {
+            XCTAssertEqual(SkyFrame.rate(peak: 120, constrained: limited, interacting: false, zoom: false), limited ? 15 : 30)
+            XCTAssertEqual(SkyFrame.rate(peak: 120, constrained: limited, interacting: true, zoom: false), 60)
+            XCTAssertEqual(SkyFrame.rate(peak: 120, constrained: limited, interacting: true, zoom: true), limited ? 60 : 120)
+            XCTAssertEqual(SkyFrame.rate(peak: 60, constrained: limited, interacting: false, zoom: true), 60)
+        }
+    }
+
+    @MainActor func testHomeNeverPrintsDatesAndKeepsSpokenName() throws {
+        let book = try timeline([0])
+        let controls = SkyControls()
+        controls.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        for level: SkyLevel in [.home, .month, .year, .home] {
+            var frame = SkyFrame(size: controls.bounds.size, time: 1, timeline: book, scroll: 0,
+                                 level: level, zoom: level.zoom, focus: 0, touched: 0, swipe: 0)
+            frame.finger = CGPoint(x: 236, y: 477)
+            frame.reveal = 1
+            controls.update(frame, spots: [frame.spot(0, theme: .nebula).spot])
+            let labels = controls.subviews.compactMap { $0 as? UILabel }.filter { !$0.isHidden && $0.alpha > 0 }
+            XCTAssertEqual(labels.compactMap(\.text), level == .home ? [] : level == .month ? ["2026", "十二月"] : ["2026"])
+            let (id, spoken) = switch level {
+            case .home: ("sky.day.2026-12-31", "阅读" + book.entries[0].spoken)
+            case .month: ("sky.locate.2026-12-31", "定位到" + book.entries[0].spoken)
+            case .year: ("sky.period.2026-12", "查看12月")
+            }
+            let action = controls.accessibilityElements?.compactMap { $0 as? UIAccessibilityElement }
+                .first { $0.accessibilityIdentifier == id }
+            XCTAssertEqual(action?.accessibilityLabel, spoken)
+        }
+    }
+
+    @MainActor func testOverviewLettersShareTargetsAndDissolveOnPinch() throws {
+        let book = try timeline(Array(0..<365))
+        var characters = Array(SkyTimeline.monthMarks.joined().utf16)
+        var glyphs = [CGGlyph](repeating: 0, count: characters.count)
+        XCTAssertTrue(CTFontGetGlyphsForCharacters(JournalFace.kai.font(20), &characters, &glyphs, glyphs.count))
+        for theme in SkyTheme.allCases {
+            try autoreleasepool {
+                let art = try XCTUnwrap(SkyArt(theme: theme, at: -book.last))
+                XCTAssertEqual(art.marks.count, 43)
+                try checkCalendar(art, book)
+            }
+        }
+    }
+
+    @MainActor private func checkCalendar(_ art: SkyArt, _ book: SkyTimeline) throws {
+        let renderer = SkyRenderer(art: art)
+        let ink = try XCTUnwrap(renderer.layer.sublayers?.flatMap { $0.sublayers ?? [] }
+            .first { $0.name == "sky.calendar" })
+        func letters() -> [CALayer] { ink.sublayers?.filter { !$0.isHidden } ?? [] }
+        for size in [CGSize(width: 375, height: 667), CGSize(width: 402, height: 874)] {
+            for level: SkyLevel in [.year, .month] {
+                var frame = SkyFrame(size: size, time: 1, timeline: book, scroll: 0,
+                                     level: level, zoom: level.zoom, focus: 0, swipe: 0)
+                let spots = renderer.draw(frame)
+                let stamps = letters()
+                XCTAssertEqual(stamps.count, level == .year ? 12 : 31)
+                XCTAssertEqual(stamps.count, spots.count)
+                for spot in spots {
+                    let entry = book.entries[spot.index]
+                    let expected = level == .year ? SkyTimeline.monthMarks[entry.month - 1] : String(entry.day)
+                    let stamp = try XCTUnwrap(stamps.first { $0.name == expected })
+                    XCTAssertEqual(stamp.position, spot.center)
+                    XCTAssertGreaterThan(stamp.opacity, 0.7)
+                    XCTAssertNotNil(stamp.contents)
+                    XCTAssertFalse(stamps.contains { $0 !== stamp && $0.frame.intersects(stamp.frame) })
+                }
+                let selected = try XCTUnwrap(stamps.first)
+                let resting = selected.opacity
+                let position = selected.position
+                frame.touched = spots.first?.index
+                _ = renderer.draw(frame)
+                XCTAssertGreaterThan(selected.opacity, resting)
+                XCTAssertEqual(selected.position, position)
+            }
+            for z: CGFloat in [1.105, 1.4, 2, 1.4, 1.105, 0.5, 0.25] {
+                let transition = SkyFrame(size: size, time: 2, timeline: book, scroll: 0,
+                                          level: .month, zoom: z, focus: 0, swipe: 0)
+                _ = renderer.draw(transition)
+                if z >= 1.4 || z == 0.5 { XCTAssertTrue(letters().isEmpty) }
+                else {
+                    XCTAssertFalse(letters().isEmpty)
+                    XCTAssertTrue(letters().allSatisfy { $0.opacity > 0 && $0.opacity < 0.8 })
+                }
+            }
+            XCTAssertEqual(ink.sublayers?.count, 31)
+        }
+    }
+
+    @MainActor func testFirstVisitGuideGivesWayToTheSkyAndOnlyReplaysOnEmptyMenu() {
+        let sky = SkyControls()
+        sky.frame = CGRect(x: 0, y: 0, width: 320, height: 568)
+        sky.layoutIfNeeded()
+        let center = CGPoint(x: sky.bounds.midX, y: sky.bounds.height * 0.55)
+        sky.guide(visit: 1, elapsed: 2, motion: true, empty: true)
+        XCTAssertTrue(sky.guiding)
+        XCTAssertNil(sky.hitTest(center, with: nil))
+        let count = sky.layer.sublayers?.count
+        for t in [3.36, 5.2, 9.6, 17.2] {
+            sky.guide(visit: 1, elapsed: t, motion: true, empty: true)
+            XCTAssertFalse(sky.guiding)
+        }
+        for visit in [0, 2, 3] {
+            sky.guide(visit: visit, elapsed: 2, motion: true, empty: true)
+            XCTAssertFalse(sky.guiding)
+        }
+        sky.setMenu(true, motion: false)
+        // Learned users must never see a replay, including after an empty draft.
+        sky.guide(visit: 0, elapsed: 2, motion: true, empty: true)
+        XCTAssertFalse(sky.guiding)
+        sky.guide(visit: 3, elapsed: 2, motion: true, empty: false)
+        XCTAssertFalse(sky.guiding)
+        sky.guide(visit: 3, elapsed: 2, motion: true, empty: true)
+        XCTAssertTrue(sky.guiding)
+        XCTAssertNil(sky.hitTest(center, with: nil))
+        sky.guide(visit: 3, elapsed: 8, motion: true, empty: true)
+        XCTAssertFalse(sky.guiding)
+        XCTAssertEqual(sky.layer.sublayers?.count, count)
+    }
+
+    @MainActor func testReducedMotionGuideHoldsTheCompleteDrawing() throws {
+        var guide = SkyGestureGuide(daylight: false)
+        func snapshot(_ time: CGFloat, motion: Bool) throws -> Data {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            guide.show(at: .zero, elapsed: time, motion: motion, empty: true)
+            CATransaction.commit()
+            let bounds = guide.layer.bounds
+            let image = UIGraphicsImageRenderer(size: bounds.size).image { context in
+                context.cgContext.translateBy(x: -bounds.minX, y: -bounds.minY)
+                guide.layer.render(in: context.cgContext)
+            }
+            return try XCTUnwrap(image.pngData())
+        }
+        let complete = try snapshot(2, motion: true)
+        XCTAssertNotEqual(try snapshot(0.45, motion: true), complete)
+        XCTAssertNotEqual(try snapshot(1.65, motion: true), complete)
+        XCTAssertTrue(try snapshot(0, motion: false) == complete)
+        XCTAssertTrue(try snapshot(5, motion: false) == complete)
+        guide = SkyGestureGuide(daylight: true)
+        let light = try snapshot(2, motion: true)
+        XCTAssertNotEqual(light, complete)
+        XCTAssertEqual(try snapshot(0, motion: false), light)
+    }
+
+    @MainActor func testFloatingControlsKeepTheirHitAreasWithoutCoveringTheGaps() throws {
+        let sky = SkyControls()
+        for width: CGFloat in [320, 402, 440] {
+            sky.frame = CGRect(x: 0, y: 0, width: width, height: 852)
+            sky.setMenu(true, motion: false)
+            sky.layoutIfNeeded()
+            let frame = SkyFrame(size: sky.bounds.size, time: 0, timeline: SkyTimeline([]),
+                                 scroll: 0, level: .home, zoom: 2, focus: nil, touched: nil, swipe: 0)
+            sky.update(frame, spots: [])
+            let keys = try XCTUnwrap(sky.accessibilityElements?.compactMap { $0 as? UIButton })
+            XCTAssertEqual(keys.map { $0.accessibilityIdentifier }, ["sky.theme", "sky.search", "sky.random"])
+            for button in keys {
+                let area = button.convert(button.bounds, to: sky)
+                XCTAssertGreaterThanOrEqual(area.width, 68)
+                XCTAssertGreaterThanOrEqual(area.height, 56)
+                XCTAssertTrue(sky.hitTest(CGPoint(x: area.midX - 27, y: area.midY + 22), with: nil) === button)
+            }
+            let first = try XCTUnwrap(keys.first)
+            let center = first.convert(CGPoint(x: first.bounds.midX, y: first.bounds.midY), to: sky)
+            XCTAssertNil(sky.hitTest(CGPoint(x: (center.x + sky.bounds.midX) / 2, y: center.y), with: nil))
+            sky.setMenu(false, motion: false)
+            XCTAssertNil(sky.hitTest(center, with: nil))
+        }
+    }
+
+    @MainActor func testDaylightShelfLeavesTheSkyVisibleBetweenItsIcons() throws {
+        let controls = SkyControls()
+        controls.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        controls.setMenu(true, motion: false)
+        controls.layoutIfNeeded()
+        let shelf = try XCTUnwrap(controls.subviews.compactMap { $0 as? SkyShelf }.first)
+        func marks() throws -> [Data] {
+            try shelf.buttons.map { button in
+                let view = try XCTUnwrap(button.subviews.compactMap { $0 as? UIImageView }.first { $0.image != nil })
+                return try XCTUnwrap(view.image?.cgImage?.dataProvider?.data) as Data
+            }
+        }
+        let night = try marks()
+        for theme in [SkyTheme.nebula, .cloudDream, .whiteNebula, .glass, .mist, .galaxy, .fragments] {
+            controls.setTheme(theme)
+            for (mark, original) in zip(try marks(), night) {
+                XCTAssertEqual(mark != original, theme.isDaylight, theme.title)
+            }
+            let area = CGRect(x: 0, y: 0, width: 402, height: 160)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let image = UIGraphicsImageRenderer(size: area.size, format: format).image { view in
+                view.cgContext.translateBy(x: area.midX - shelf.bounds.midX, y: area.midY - shelf.bounds.midY)
+                shelf.layer.render(in: view.cgContext)
+            }
+            let rgba = try XCTUnwrap(image.cgImage.flatMap(Daylight.decode))
+            let raw = try XCTUnwrap(rgba.data?.assumingMemoryBound(to: UInt8.self))
+            func alpha(_ x: Int, _ y: Int) -> Int { Int(raw[(y * rgba.width + x) * 4 + 3]) }
+            if theme.isDaylight {
+                // Sample the gap and the area just above each icon where both shades used to overlap.
+                XCTAssertEqual(alpha(160, 80), 0)
+                for x in [119, 201, 283] {
+                    XCTAssertEqual(alpha(x, 54), 0)
+                    let opaque = (66...94).flatMap { row in (x-14...x+14).map { alpha($0, row) } }
+                    XCTAssertTrue(opaque.contains { $0 > 200 })
+                }
+            } else {
+                XCTAssertGreaterThan(alpha(160, 80), 80)
+            }
+        }
+    }
+
+    func testOnlySpreadFromHomeWrites() {
+        for level in [SkyLevel.year, .month, .home] {
+            XCTAssertEqual(level.release(at: level.magnify(1.08)), .level(level))
+            XCTAssertEqual(level.release(at: level.magnify(9), cancelled: true), .level(level))
+        }
+        XCTAssertEqual(SkyLevel.home.release(at: SkyLevel.home.magnify(0.5)), .level(.month))
+        XCTAssertEqual(SkyLevel.home.release(at: SkyLevel.home.magnify(0.21)), .level(.year))
+        XCTAssertEqual(SkyLevel.month.release(at: SkyLevel.month.magnify(0.5)), .level(.year))
+        XCTAssertEqual(SkyLevel.year.release(at: SkyLevel.year.magnify(12)), .level(.home))
+        XCTAssertEqual(SkyLevel.month.release(at: SkyLevel.month.magnify(12)), .level(.home))
+        XCTAssertEqual(SkyLevel.home.release(at: SkyLevel.home.magnify(1.55)), .write)
+    }
+
+    func testTakingOverAnUnfinishedZoomIsContinuousAndCannotStartWriting() {
+        var zoom = SkyZoom()
+        zoom.begin()
+        zoom.change(0.64)
+        XCTAssertEqual(zoom.release(cancelled: false), .level(.month))
+        zoom.settle(.month, motion: true, velocity: -0.95)
+        XCTAssertFalse(zoom.advance(0.08))
+        let displayed = zoom.value
+        XCTAssertTrue((1...1.45).contains(displayed))
+        zoom.begin()
+        zoom.change(1)
+        XCTAssertEqual(zoom.value, displayed, accuracy: 0.00001)
+        XCTAssertFalse(zoom.advance(0.60))
+        zoom.change(0.91)
+        XCTAssertFalse(zoom.advance(1 / 120))
+        XCTAssertLessThan(zoom.value, displayed)
+        XCTAssertGreaterThanOrEqual(zoom.value, SkyLevel.month.magnify(0.91, from: displayed))
+        zoom.change(1)
+        XCTAssertEqual(zoom.value, displayed, accuracy: 0.00001)
+        zoom.change(6)
+        XCTAssertEqual(zoom.release(cancelled: false), .level(.home))
+        zoom.settle(.home, motion: true)
+        XCTAssertEqual(zoom.value, zoom.level.zoom)
+        XCTAssertFalse(zoom.moving)
+        zoom.change(0.45)
+        XCTAssertNil(zoom.release(cancelled: false))
+        XCTAssertEqual(zoom.value, 2)
+        zoom.begin()
+        zoom.change(1.7)
+        XCTAssertEqual(zoom.release(cancelled: false), .write)
+    }
+
+    func testContinuingInTheSameDirectionCannotReverseAnUnfinishedLanding() {
+        for (start, stop) in [(SkyLevel.home, SkyLevel.month), (.month, .year), (.year, .month), (.month, .home)] {
+            var zoom = SkyZoom()
+            zoom.settle(start, motion: false)
+            zoom.settle(stop, motion: true)
+            _ = zoom.advance(0.13)
+            zoom.begin()
+            zoom.change(stop.zoom > start.zoom ? 1.08 : 0.92)
+            XCTAssertEqual(zoom.release(cancelled: false), .level(stop))
+        }
+    }
+
+    func testSparsePinchSamplesMoveBetweenUpdatesWithoutChangingIntent() {
+        var zoom = SkyZoom()
+        zoom.begin()
+        zoom.change(0.87)
+        let start = zoom.value
+        _ = zoom.advance(0.1)
+        zoom.change(0.81)
+        let requested = SkyLevel.home.magnify(0.81)
+        XCTAssertEqual(zoom.value, start)
+        for _ in 0..<6 {
+            let prior = zoom.value
+            _ = zoom.advance(1 / 120)
+            XCTAssertLessThan(zoom.value, prior)
+            XCTAssertGreaterThan(zoom.value, requested)
+        }
+        let last = zoom.value
+        zoom.change(0.8)
+        _ = zoom.advance(1 / 120)
+        XCTAssertLessThan(zoom.value, last)
+        XCTAssertGreaterThan(zoom.value, SkyLevel.home.magnify(0.8))
+        XCTAssertEqual(zoom.release(cancelled: false), .level(.month))
+        zoom.settle(.month, motion: false)
+        zoom.begin()
+        _ = zoom.advance(0.1)
+        zoom.change(1.08, motion: false)
+        XCTAssertEqual(zoom.value, SkyLevel.month.magnify(1.08))
+    }
+
+    func testZoomDeceleratesAndSettlesExactlyAtBothFrameRates() {
+        for fps: CGFloat in [60, 120] {
+            for speed: CGFloat in [-16, -1.8, 0, 2.7, 30] {
+                var zoom = SkyZoom()
+                for stop in [SkyLevel.month, .year, .month, .home] {
+                    zoom.settle(stop, motion: true, velocity: speed)
+                    var arrived = 0
+                    var lastStep: CGFloat = 0
+                    for _ in 0..<Int(fps) {
+                        let old = zoom.value
+                        if zoom.advance(1 / fps) {
+                            arrived += 1
+                            lastStep = abs(old - zoom.value)
+                        }
+                        XCTAssertLessThanOrEqual(abs(stop.zoom - zoom.value), abs(stop.zoom - old))
+                    }
+                    XCTAssertEqual(arrived, 1)
+                    XCTAssertLessThan(lastStep, 0.005)
+                    XCTAssertEqual(zoom.value, stop.zoom)
+                    XCTAssertFalse(zoom.moving)
+                }
+                zoom.begin()
+                zoom.change(0.36)
+                XCTAssertEqual(zoom.release(cancelled: true), .level(.home))
+                zoom.settle(.home, motion: false)
+                XCTAssertEqual(zoom.value, 2)
+                XCTAssertFalse(zoom.moving)
+            }
+        }
+    }
+
+    func testCalendarAndHomeShareOnePathThroughAFullMonth() throws {
+        let book = try timeline(Array(0..<75))
+        let size = CGSize(width: 393, height: 852)
+        for theme in SkyTheme.allCases {
+            for i in [0, 16, 30] {
+                let start = SkyTimeline.dayPoint(month: 12, index: 30 - i, total: 31)
+                var last = CGPoint(x: start.x * size.width, y: start.y * size.height)
+                for n in 0...120 {
+                    let f = SkyFrame(size: size, time: 13, timeline: book, scroll: book.entries[i].distance,
+                                     level: .month, zoom: 1 + CGFloat(n) / 120, focus: i, touched: nil, swipe: 0)
+                    let point = f.dayCenter(i, theme: theme)
+                    XCTAssertEqual(point, f.dayCenter(i, theme: theme, slot: 30 - i))
+                    XCTAssertLessThan(hypot(point.x - last.x, point.y - last.y), 6)
+                    if n == 120 { XCTAssertEqual(point, f.spot(i, theme: theme).spot.center) }
+                    last = point
+                }
+            }
+        }
+
+        var writing = SkyFrame(size: size, time: 4, timeline: book, scroll: 0,
+                               level: .home, zoom: 2.7, focus: 0, touched: nil, swipe: 0)
+        writing.pivot = CGPoint(x: 0.2, y: 0.8)
+        let pivot = writing.point(0.2, 0.8)
+        XCTAssertEqual(pivot.x, 0.2 * size.width, accuracy: 0.001)
+        XCTAssertEqual(pivot.y, 0.8 * size.height, accuracy: 0.001)
+        XCTAssertGreaterThan(writing.scale, 1.30)
+        XCTAssertLessThan(writing.scale, 1.43)
+    }
+
+    func testZoomCoversAllEdgesWhileWaitingForMoreRows() throws {
+        let timeline = SkyTimeline([])
+        let field = try XCTUnwrap(SkyTexture(width: 120, height: 413, span: 100, firstRow: -103) { _ in })
+        for size in [CGSize(width: 320, height: 568), CGSize(width: 402, height: 874), CGSize(width: 440, height: 956)] {
+            for n in 0...60 {
+                var frame = SkyFrame(size: size, time: 0, timeline: timeline, scroll: 0,
+                                     level: .home, zoom: CGFloat(n) / 20, focus: nil, touched: nil, swipe: 0)
+                for point in [CGPoint.zero, CGPoint(x: 1, y: 1), CGPoint(x: 0.27, y: 0.82)] {
+                    frame.pivot = point
+                    for phase: CGFloat in [-1200, -0.385, -0.0001, 0, 0.385, 0.6, 345.9] {
+                        let origin = frame.fieldOrigin(field, at: phase)
+                        XCTAssertLessThanOrEqual(origin.x, 0)
+                        XCTAssertLessThanOrEqual(origin.y, 0)
+                        XCTAssertGreaterThanOrEqual(origin.x + size.width * frame.scale * SkyArt.coverage, size.width)
+                        XCTAssertGreaterThanOrEqual(origin.y + size.height * frame.scale * field.length, size.height)
+                    }
+                }
+            }
+        }
+    }
+
+    func testReachabilityGapsAndEmptySkyAfterLastPage() throws {
+        let empty = SkyTimeline([])
+        XCTAssertTrue(empty.visible(at: 0).isEmpty)
+        XCTAssertNil(empty.centered(at: 1))
+        let sparse = try timeline([0, 1, 2, 2, 3099])
+        XCTAssertEqual(sparse.entries.count, 4)
+        let gap = sparse.last - sparse.entries[2].distance
+        XCTAssertGreaterThan(gap, sparse.entries[1].distance)
+        XCTAssertLessThan(gap, 0.34)
+        let dense = try timeline(Array(0..<3660))
+        for (i, entry) in dense.entries.enumerated() {
+            XCTAssertEqual(dense.centered(at: entry.distance), i)
+            let points = dense.visible(at: entry.distance)
+            XCTAssertTrue(points.contains(i))
+            XCTAssertLessThanOrEqual(points.count, 7)
+        }
+        XCTAssertTrue(dense.visible(at: dense.last + 0.8).isEmpty)
+    }
+
+    func testCalendarSkipsEmptyMonthsAndKeepsDayTargetsSeparate() throws {
+        let book = try timeline([0, 1, 92, 800])
+        XCTAssertEqual(book.adjacent(to: 0, level: .month, older: true), 2)
+        XCTAssertEqual(book.adjacent(to: 0, level: .year, older: true), 3)
+        XCTAssertEqual(book.adjacent(to: 3, level: .year, older: false), 0)
+        XCTAssertNil(book.adjacent(to: 0, level: .year, older: false))
+        for month in 0...12 {
+            for total in 1...(month == 0 ? 9 : 31) {
+                let points = (0..<total).map { SkyTimeline.dayPoint(month: month, index: $0, total: total) }
+                checkSeparation(points)
+            }
+        }
+        let autumn = try timeline([0, 31, 62, 92])
+        let points = autumn.periods.map(autumn.monthPoint)
+        XCTAssertEqual(points.count, 4)
+        XCTAssertEqual(points.filter { $0.y < 0.5 }.count, 2)
+        checkSeparation(points)
+
+        func checkSeparation(_ points: [CGPoint]) {
+            for (index, point) in points.enumerated() {
+                XCTAssertTrue((0.08...0.92).contains(point.x) && (0.13...0.92).contains(point.y))
+                for other in points.dropFirst(index + 1) {
+                    XCTAssertGreaterThan(hypot((point.x - other.x) * 320, (point.y - other.y) * 568), 42)
+                }
+            }
+        }
+    }
+
+    @MainActor func testDustFollowsWrittenDaysOnlyAndReleasesItsSurface() throws {
+        let book = try timeline([0])
+        let art = try XCTUnwrap(SkyArt(theme: .fragments))
+        let renderer = SkyRenderer(art: art)
+        let dust = try XCTUnwrap(renderer.layer.sublayers?.first { $0.zPosition > 0 })
+        let size = CGSize(width: 393, height: 852)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        func sample(_ t: CGFloat, phase: CGFloat, finger: CGPoint, scroll: CGFloat = 0,
+                    drag: Bool = false, limited: Bool = false) -> SkyFrame {
+            var frame = SkyFrame(size: size, time: t, timeline: book, scroll: scroll,
+                                 level: .home, zoom: 2, focus: 0, swipe: 0)
+            frame.finger = finger
+            frame.dragging = drag
+            frame.dustPhase = phase
+            frame.constrained = limited
+            frame.touched = frame.targets(for: .fragments).first { $0.distance(to: finger) < 80 }?.index
+            _ = renderer.draw(frame)
+            return frame
+        }
+        func spread(_ frame: SkyFrame, checkScreen: Bool = false) throws -> (radius: CGFloat, aspect: CGFloat) {
+            let image = try XCTUnwrap(dust.contents as! CGImage?)
+            let bytes = try XCTUnwrap(image.dataProvider?.data)
+            defer { withExtendedLifetime(bytes) {} }
+            let p = try XCTUnwrap(CFDataGetBytePtr(bytes))
+            let spot = try XCTUnwrap(frame.targets(for: .fragments).first)
+            let scale = frame.width / CGFloat(image.width)
+            var sum: CGFloat = 0
+            var weight: CGFloat = 0
+            var mx: CGFloat = 0, my: CGFloat = 0, xx: CGFloat = 0, yy: CGFloat = 0
+            var tiles = [Int](repeating: 0, count: 32)
+            for y in stride(from: 0, to: image.height, by: 3) {
+                for x in stride(from: 0, to: image.width, by: 3) {
+                    let alpha = CGFloat(p[y * image.bytesPerRow + 4 * x + 3])
+                    if alpha == 0 { continue }
+                    if alpha > 24 { tiles[(y * 8 / image.height) * 4 + x * 4 / image.width] += 1 }
+                    let point = CGPoint(x: CGFloat(x) * scale, y: CGFloat(y) * scale)
+                    sum += alpha * spot.distance(to: point)
+                    mx += alpha * point.x
+                    my += alpha * point.y
+                    xx += alpha * point.x * point.x
+                    yy += alpha * point.y * point.y
+                    weight += alpha
+                }
+            }
+            XCTAssertGreaterThan(weight, 0)
+            if checkScreen {
+                // Include both remote corners and the tile directly over the day.
+                XCTAssertTrue(tiles.allSatisfy { $0 > 6 }, "Early light per screen tile: \(tiles)")
+            }
+            let total = max(1, weight)
+            let width = xx - mx * mx / total
+            let height = yy - my * my / total
+            return (sum / total, sqrt(max(0, height) / max(1, width)))
+        }
+        let emptySpace = CGPoint(x: 32, y: 714)
+        _ = sample(1, phase: 0.5, finger: emptySpace, scroll: 1.3)
+        XCTAssertNil(dust.contents)
+        _ = sample(2, phase: 0.5, finger: emptySpace, drag: true)
+        XCTAssertNil(dust.contents)
+        let early = try spread(sample(3, phase: 0.19, finger: emptySpace), checkScreen: true)
+        XCTAssertGreaterThan(early.radius, size.height * 0.23)
+        // A scaled copy of the viewport shrinks in radius but keeps the same
+        // height-to-width ratio. Test the shape before the final light hides it.
+        let middle = try spread(sample(3.5, phase: 0.54, finger: emptySpace))
+        XCTAssertLessThan(middle.aspect, early.aspect * 0.83)
+        let late = try spread(sample(4, phase: 0.65, finger: emptySpace))
+        XCTAssertLessThan(late.aspect, early.aspect * 0.72)
+        XCTAssertLessThan(late.radius, early.radius * 0.56)
+        XCTAssertLessThan(late.radius, 74)
+        let limited = try spread(sample(5, phase: 0.65, finger: .zero, limited: true))
+        XCTAssertLessThan(limited.radius, 75)
+        XCTAssertLessThan(limited.aspect, early.aspect * 0.72)
+        _ = sample(6, phase: 1, finger: emptySpace)
+        XCTAssertNil(dust.contents)
+    }
+
+    @MainActor func testDustLightsOnlyTheDaysThatReceivedIt() throws {
+        let book = try timeline(Array(0..<8))
+        let art = try XCTUnwrap(SkyArt(theme: .nebula, seed: 17, at: 0.15 - book.last))
+        let renderer = SkyRenderer(art: art)
+        let dust = try XCTUnwrap(renderer.layer.sublayers?.first { $0.zPosition > 0 })
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        func lit(_ time: CGFloat, _ phase: CGFloat, scroll: CGFloat, drag: Bool = false,
+                 motion: Bool = true) -> [CGPoint] {
+            var frame = SkyFrame(size: CGSize(width: 402, height: 874), time: time, timeline: book,
+                                 scroll: scroll, level: .home, zoom: 2, focus: 0, swipe: 0)
+            frame.dustPhase = phase
+            frame.dragging = drag
+            frame.motion = motion
+            let targets = renderer.draw(frame)
+            return targets.compactMap { spot in
+                let day = renderer.layer.sublayers?.first { $0.position == spot.center }
+                guard let haze = day?.sublayers?.first(where: { $0.name == "sky.afterglow" }),
+                      !haze.isHidden, haze.opacity > 0.1 else { return nil }
+                return spot.center
+            }
+        }
+        XCTAssertTrue(lit(0.5, 0.2, scroll: 0.13).isEmpty)
+        let next = try XCTUnwrap(SkyArt(theme: .nebula, seed: art.seed, at: 0.33 - book.last, sharing: art))
+        renderer.replaceWindow(next, fade: false)
+        let received = lit(1.5, 0.76, scroll: 0.13)
+        XCTAssertEqual(received.count, 4)
+        XCTAssertEqual(lit(5, 1, scroll: 0.13), received)
+        XCTAssertNil(dust.contents)
+        // Another day drifts in after release. It wasn't part of the flight.
+        XCTAssertEqual(lit(30, 1, scroll: 0.29).count, 4)
+        XCTAssertTrue(lit(31, 0, scroll: 0.29, drag: true).isEmpty)
+        XCTAssertTrue(lit(32, 0.8, scroll: 0.29, motion: false).isEmpty)
+        XCTAssertNil(dust.contents)
+    }
+
+    @MainActor func testThemeCacheEvictsOldSkiesAndReleasesIdleArt() throws {
+        SkyCache.trim(background: true)
+        defer { SkyCache.trim(background: true) }
+        weak var oldest: SkyArt?
+        weak var current: SkyArt?
+        try autoreleasepool {
+            let first = try XCTUnwrap(SkyArt(theme: .nebula))
+            oldest = first
+            SkyCache.keep(first)
+            SkyCache.keep(try XCTUnwrap(SkyArt(theme: .galaxy, sharing: first)))
+            let last = try XCTUnwrap(SkyArt(theme: .fragments, sharing: first))
+            XCTAssertTrue(first.marks["貳"] === last.marks["貳"])
+            XCTAssertTrue(first.stars.first === last.stars.first)
+            current = last
+            SkyCache.keep(last)
+            let kept = SkyTheme.allCases.compactMap { SkyCache.ready($0) }
+            XCTAssertEqual(kept.count, 2)
+            let shared = (last.stars + last.marks.values).reduce(0) { $0 + $1.bytesPerRow * $1.height }
+            XCTAssertEqual(last.sharedCost, shared)
+            XCTAssertLessThanOrEqual(kept.reduce(shared) { $0 + $1.themeCost }, 26 * 1024 * 1024)
+            XCTAssertTrue(SkyCache.ready(.fragments) === last)
+        }
+        XCTAssertNil(oldest)
+        XCTAssertNotNil(current)
+        SkyCache.trim(background: false)
+        XCTAssertNil(current)
+        let stopped = Progress(totalUnitCount: 1)
+        stopped.cancel()
+        XCTAssertNil(SkyArt(theme: .nebula, progress: stopped))
+    }
+
+    @MainActor func testThemeDrawerDecodesEachBundledCover() async throws {
+        for theme in SkyTheme.allCases {
+            let cover = try XCTUnwrap(SkyThumbnail.load(theme)?.cgImage)
+            // The captured, illuminated fragment cover is exactly 2:1.
+            XCTAssertEqual(cover.width, theme == .fragments ? 760 : 768)
+            XCTAssertEqual(cover.height, 380)
+            let image = await ThemeSelector.previewImage(theme)
+            let portrait = try XCTUnwrap(image)
+            XCTAssertGreaterThan(portrait.size.height, portrait.size.width)
+            let preview = try XCTUnwrap(portrait.cgImage)
+            if theme == .cloudDream || theme == .whiteNebula {
+                XCTAssertGreaterThan(preview.height, preview.width * 2)
+                XCTAssertLessThanOrEqual(preview.height, 1800)
+                XCTAssertLessThanOrEqual(preview.width, 320)
+            } else {
+                XCTAssertEqual(preview.width, cover.width)
+                XCTAssertEqual(preview.height, cover.height)
+            }
+        }
+    }
+
+    @MainActor func testAllThemesReuseLayersAndReleaseRenderer() throws {
+        let book = try timeline(Array(0..<365))
+        for theme in SkyTheme.allCases {
+            weak var live: SkyRenderer?
+            try autoreleasepool {
+                let art = try XCTUnwrap(SkyArt(theme: theme, seed: 101))
+                let artwork = art.themeCost + art.sharedCost
+                XCTAssertLessThanOrEqual(artwork, (theme.isDaylight ? 26 : 14) * 1_024 * 1_024)
+                try checkSeam(art)
+                let renderer = SkyRenderer(art: art)
+                if !theme.isDaylight { try checkLanding(renderer) }
+                renderer.clearDays()
+                renderer.replaceWindow(try XCTUnwrap(SkyArt(theme: theme, seed: 101, at: 0.28 - book.last,
+                                                            sharing: art)), fade: false)
+                live = renderer
+                let base = renderer.layer.sublayers?.count ?? 0
+                for i in 0..<50 {
+                    let level: SkyLevel = i == 48 ? .month : i == 49 ? .year : .home
+                    var frame = SkyFrame(size: CGSize(width: 393, height: 852), time: CGFloat(i) / 24,
+                                         timeline: book, scroll: CGFloat(i) / 80, level: level,
+                                         zoom: level.zoom, focus: 0, touched: nil, swipe: 0)
+                    renderer.locate(&frame)
+                    let points = renderer.draw(frame)
+                    if level == .home {
+                        XCTAssertTrue((1...7).contains(points.count))
+                        let targets = frame.targets(for: theme)
+                        XCTAssertEqual(points.map(\.index), targets.map(\.index))
+                        XCTAssertEqual(points.map(\.center), targets.map(\.center))
+                    }
+                    if level == .month { XCTAssertEqual(points.count, 31) }
+                    if level == .year { XCTAssertEqual(points.count, 12) }
+                    XCTAssertLessThanOrEqual(renderer.layer.sublayers?.count ?? 0, base + 7)
+                }
+            }
+            XCTAssertNil(live)
+        }
+    }
+
+    @MainActor private func checkLanding(_ renderer: SkyRenderer) throws {
+        let book = try timeline([0])
+        let hold = SkyContact(at: CGPoint(x: 12, y: 42), time: 0, scroll: 0)
+        func sample(_ time: CGFloat, drag: Bool = false, released: Bool = false, zoom: CGFloat = 2) {
+            var frame = SkyFrame(size: CGSize(width: 393, height: 852), time: time,
+                                 timeline: book, scroll: 0, level: .home, zoom: zoom, focus: 0, swipe: 0)
+            frame.finger = released ? nil : hold.point
+            frame.reveal = released || drag ? 0 : 1
+            frame.dragging = drag
+            frame.dustPhase = hold.dustPhase(after: time)
+            _ = renderer.draw(frame)
+        }
+        sample(0.78)
+        let haze = try XCTUnwrap(renderer.layer.sublayers?.flatMap { $0.sublayers ?? [] }
+            .first { $0.name == "sky.afterglow" })
+        XCTAssertTrue(haze.isHidden)
+        sample(1.59, drag: true)
+        XCTAssertNil(haze.contents)
+        sample(1.60)
+        let peak = haze.opacity
+        XCTAssertGreaterThan(peak, 0.32)
+        XCTAssertFalse(haze.isHidden)
+        let day = try XCTUnwrap(haze.superlayer)
+        XCTAssertGreaterThan(hypot(day.position.x - hold.point.x, day.position.y - hold.point.y), 100)
+        let image = try XCTUnwrap(haze.contents as! CGImage?)
+        let data = try XCTUnwrap(image.dataProvider?.data)
+        let bytes = try XCTUnwrap(CFDataGetBytePtr(data))
+        // Visible spill outside the core. A single bright pixel cannot pass.
+        var outer = 0
+        let radius = Double(image.width) * 0.13
+        for y in 0..<image.height {
+            for x in 0..<image.width where bytes[y * image.bytesPerRow + x * 4 + 3] > 8 {
+                if hypot(Double(x - image.width / 2), Double(y - image.height / 2)) > radius { outer += 1 }
+            }
+        }
+        withExtendedLifetime(data) { XCTAssertGreaterThan(outer, image.width) }
+        let shape = haze.bounds
+        sample(1.93)
+        let steady = haze.opacity
+        XCTAssertGreaterThan(steady, peak * 0.65)
+        XCTAssertLessThan(steady, peak)
+        for t: CGFloat in [3.5, 5.5, 15.0] {
+            sample(t, released: t > 4)
+            XCTAssertEqual(haze.opacity, steady, accuracy: 0.001)
+            XCTAssertEqual(haze.bounds, shape)
+            XCTAssertFalse(haze.isHidden)
+        }
+        sample(15.1, zoom: 1.83)
+        XCTAssertTrue(haze.isHidden)
+    }
+
+    // Resuming from a different row must reproduce the light under each day,
+    // including the two sides of the copy/paint boundary and the bloom kernel.
+    private func checkSeam(_ art: SkyArt) throws {
+        let field = art.field
+        let next = try XCTUnwrap(SkyTexture.window(art.theme, seed: art.seed, at: 0.29,
+                                                    replacing: field, progress: nil))
+        let start = field.firstRow - next.firstRow
+        XCTAssertGreaterThan(start, 64)
+        // Compare the entire new window to a fresh independent paint. A one-row
+        // discontinuity or even a one-bit copy error at either margin must fail.
+        let direct = try XCTUnwrap(SkyTexture.window(art.theme, seed: art.seed, at: 0.29,
+                                                      replacing: nil, progress: nil))
+        XCTAssertEqual(try XCTUnwrap(next.image.dataProvider?.data) as Data,
+                       try XCTUnwrap(direct.image.dataProvider?.data) as Data)
+        let back = try XCTUnwrap(SkyTexture.window(art.theme, seed: art.seed, at: 0,
+                                                    replacing: next, progress: nil))
+        let original = try XCTUnwrap(field.image.dataProvider?.data) as Data
+        XCTAssertTrue(try XCTUnwrap(back.image.dataProvider?.data) as Data == original)
+    }
+
+    func testSkySeedSurvivesReopeningAndDoesNotRepeatAtFormerPeriod() throws {
+        let suite = "SkyTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let seed = SkyIdentity.load(from: defaults)
+        XCTAssertEqual(seed, SkyIdentity.load(from: try XCTUnwrap(UserDefaults(suiteName: suite))))
+        XCTAssertNotEqual(seed, 0)
+        for plate in [SkyNebula, SkyGalaxy, SkyFragments] {
+            func sample(_ key: UInt64, _ row: Int64) -> Data {
+                var data = Data(count: 192 * 180 * 4)
+                let painted = data.withUnsafeMutableBytes {
+                    sky_paint_strip($0.bindMemory(to: UInt8.self).baseAddress, 192, 180, 160,
+                                    plate, key, row, nil)
+                }
+                XCTAssertEqual(painted, 1)
+                return data
+            }
+            let start = sample(seed, -90)
+            XCTAssertNotEqual(start, sample(seed ^ (1 << 60), -90))
+            XCTAssertNotEqual(start, sample(seed, -90 + Int64((160.0 * 2.0625 * 2.555).rounded())))
+            XCTAssertEqual(start, sample(seed, -90))
+        }
+    }
+
+    func testLandingRejectsAnIsolatedStarAndFindsTheBrightRidge() throws {
+        let texture = try XCTUnwrap(SkyTexture(width: 360, height: 620, span: 300) { pixels in
+            for row in 0..<620 {
+                for x in 0..<360 {
+                    let ridge = (207...254).contains(x) && (294...329).contains(row)
+                    let spark = abs(x - 101) < 3 && abs(row - 309) < 3
+                    let light: UInt8 = ridge ? UInt8(68 + (row + x) % 49) : (spark ? 255 : 7)
+                    let offset = 4 * (360 * row + x)
+                    for i in 0..<3 { pixels[offset+i] = light }
+                    pixels[offset+3] = 255
+                }
+            }
+        })
+        let proposed = CGPoint(x: 0.237, y: 0.5)
+        for theme in [SkyTheme.nebula, .galaxy] {
+            let actual = texture.landing(proposed, theme: theme, freedom: -0.024...0.024)
+            XCTAssertTrue((0.59...0.75).contains(actual.x))
+            XCTAssertLessThanOrEqual(abs(actual.y - proposed.y), 0.025)
+        }
+        XCTAssertEqual(texture.landing(proposed, theme: .fragments, freedom: -0.024...0.024), proposed)
+    }
+
+    func testWritingTodayPreservesExistingRidgesAndTheirSpacing() throws {
+        let old = try timeline(Array(1...17) + [21])
+        let new = try timeline(Array(0...17) + [21])
+        for index in old.entries.indices {
+            XCTAssertEqual(old.entries[index].date, new.entries[index + 1].date)
+            XCTAssertEqual(old.freedom(index), new.freedom(index + 1))
+            for theme in SkyTheme.allCases {
+                XCTAssertEqual(old.suggested(index, theme: theme), new.suggested(index + 1, theme: theme))
+            }
+            let gap = new.entries[index + 1].distance - new.entries[index].distance
+            let separation = gap + new.freedom(index).lowerBound - new.freedom(index + 1).upperBound
+            XCTAssertGreaterThanOrEqual(separation, 0.10799)
+        }
+    }
+
+    @MainActor func testLateCalendarArrivalUsesTheMovingLightForTouch() throws {
+        let book = try timeline(Array(0..<70))
+        let position = book.entries[14].distance
+        let art = try XCTUnwrap(SkyArt(theme: .nebula, seed: 119, at: position - book.last))
+        let renderer = SkyRenderer(art: art)
+        for zoom: CGFloat in [1.16, 1.48, 1.79, 2] {
+            var frame = SkyFrame(size: CGSize(width: 393, height: 852), time: 2, timeline: book,
+                                 scroll: position, level: .home, zoom: zoom, focus: 14, swipe: 0)
+            renderer.locate(&frame)
+            let shown = try XCTUnwrap(renderer.draw(frame).first { $0.index == 14 })
+            let target = try XCTUnwrap(frame.targets(for: .nebula).first { $0.index == 14 })
+            XCTAssertEqual(shown.center, target.center)
+            XCTAssertEqual(target.center, frame.dayCenter(14, theme: .nebula))
+            XCTAssertTrue(renderer.layer.sublayers?.contains { $0.position == target.center } ?? false)
+        }
+    }
+}

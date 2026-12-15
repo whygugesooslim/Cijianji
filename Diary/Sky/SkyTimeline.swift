@@ -1,0 +1,287 @@
+import Foundation
+
+enum SkyIdentity {
+    static let local = load(from: .standard)
+
+    // Neither an account identifier nor any journal data enters the generator.
+    static func load(from defaults: UserDefaults) -> UInt64 {
+        let key = "personalSkySeed"
+        if let text = defaults.string(forKey: key), let seed = UInt64(text, radix: 16) { return seed }
+        let seed = UInt64.random(in: 1...UInt64.max)
+        defaults.set(String(seed, radix: 16), forKey: key)
+        return seed
+    }
+
+    static func mix(_ key: UInt64) -> UInt64 {
+        var x = key &+ 0x9e3779b97f4a7c15
+        x = (x ^ (x >> 30)) &* 0xbf58476d1ce4e5b9
+        x = (x ^ (x >> 27)) &* 0x94d049bb133111eb
+        return x ^ (x >> 31)
+    }
+
+    // Each run shows all nine originals. Advancing its starting point by
+    // 0...2 keeps every seven consecutive diaries distinct, even across runs.
+    static func riverSlot(_ rank: Int, seed: UInt64) -> Int {
+        let run = UInt64(rank / 9)
+        let base = mix(seed)
+        let drift = Int(mix(seed &+ run) & 1) - Int(base & 1)
+        return (rank % 9 + Int(base % 9) + Int(run % 9) + drift + 9) % 9
+    }
+}
+
+enum SkyTheme: String, CaseIterable, Identifiable {
+    case mist, glass, whiteNebula, cloudDream, nebula, galaxy, fragments
+    var isDaylight: Bool { isRiver || self == .whiteNebula || self == .cloudDream }
+    enum Lettering { case moon, pearl }
+    var lettering: Lettering { isDaylight ? .pearl : .moon }
+    var collectsDust: Bool { !isDaylight || self == .whiteNebula }
+    var isRiver: Bool { self == .glass || self == .mist }
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .mist, .glass: "一川入梦"
+        case .whiteNebula: "天光初霁"
+        case .cloudDream: "云间朝暮"
+        case .nebula: "星海拾遗"
+        case .galaxy: "银汉无声"
+        case .fragments: "吉光片羽"
+        }
+    }
+}
+
+enum SkyLevel: Int {
+    case year, month, home
+
+    var zoom: CGFloat { CGFloat(rawValue) }
+
+    /// A spread that began in an overview always stops at home. Only a new spread can write.
+    func magnify(_ scale: CGFloat, from start: CGFloat? = nil) -> CGFloat {
+        let end: CGFloat = self == .home ? 3.2 : 2
+        return min(end, max(0, (start ?? zoom) + log2(max(0.01, scale)) * 0.84))
+    }
+
+    enum Landing: Equatable {
+        case level(SkyLevel), write
+    }
+
+    func release(at zoom: CGFloat, cancelled: Bool = false) -> Landing {
+        if cancelled || abs(zoom - self.zoom) < 0.235 { return .level(self) }
+        if self == .home && zoom > 2 { return .write }
+        let sign = zoom > self.zoom ? 1 : -1
+        let steps = max(1, Int(abs(zoom - self.zoom).rounded()))
+        return .level(SkyLevel(rawValue: min(2, max(0, rawValue + sign * steps))) ?? self)
+    }
+}
+
+/// Distances use screen heights, so a turn of the wheel moves the same fraction on every iPhone.
+struct SkyTimeline {
+    struct Entry {
+        let date: Date
+        let year: Int
+        let month: Int
+        let day: Int
+        let key: String
+        let altitude: CGFloat
+        var distance: CGFloat = 0
+        var opening = 0
+        var cloudTone: CloudOpening.Tone = .noon
+        var period: Int { year * 100 + month }
+        func lightKey(seed: UInt64) -> UInt64 { SkyIdentity.mix(seed ^ UInt64(period * 100 + day)) }
+        var spoken: String { "\(year)年\(month)月\(day)日" }
+    }
+
+    static let monthNames = ["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"]
+    static let monthMarks = ["壹", "貳", "參", "肆", "伍", "陸", "柒", "捌", "玖", "拾", "拾壹", "拾貳"]
+    static let dayNames = (1...31).map(String.init)
+    static let horizon: CGFloat = 0.56
+    private static let spacing: [CGFloat] = [0.152, 0.183, 0.148, 0.201, 0.159, 0.172, 0.193, 0.143]
+    let entries: [Entry]
+    let periods: [Int]
+    let years: [Int]
+    let byMonth: [Int: [Int]]
+    let byYear: [Int: [Int]]
+
+    // Keep a diary's civil date stable across time zones.
+    init(days: [Day], cloudHours: [Day: Int]? = nil) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        self.init(days.map { $0.date(in: .gmt) }, calendar: calendar, cloudHours: cloudHours)
+    }
+
+    init(_ dates: [Date], calendar: Calendar = Calendar(identifier: .gregorian),
+         cloudHours: [Day: Int]? = nil, seed: UInt64 = SkyIdentity.local) {
+        var records: [Entry] = []
+        var monthMap: [Int: [Int]] = [:]
+        var yearMap: [Int: [Int]] = [:]
+        // Accumulate in one direction, from the oldest entry. Even a subpixel
+        // rounding change at a half-row can shift the brightest ridge sideways.
+        var altitude: CGFloat = 0
+        var opening = DaylightMap.first
+        let sky = cloudHours == nil ? nil : DaylightMap(.cloudDream, seed: seed)
+        for date in dates.reversed() {
+            let parts = calendar.dateComponents([.year, .month, .day], from: date)
+            guard let year = parts.year, let month = parts.month, let day = parts.day else { continue }
+            if let prior = records.last {
+                let gap = calendar.dateComponents([.day], from: prior.date, to: date).day ?? 1
+                guard gap > 0 else { continue }
+                if let sky {
+                    // Skip one opening after a gap of at least three days.
+                    opening += gap >= 3 ? 2 : 1
+                    altitude = sky.opening(opening).y - Self.horizon
+                } else {
+                    let extra = min(0.125, log2(CGFloat(gap)) * 0.037)
+                    altitude += Self.spacing[(records.count - 1) % Self.spacing.count] + extra
+                }
+            }
+            let key = String(format: "%04d-%02d-%02d", year, month, day)
+            var entry = Entry(date: date, year: year, month: month, day: day, key: key, altitude: altitude)
+            if let cloudHours, let sky {
+                entry.opening = opening
+                let hour = cloudHours[Day(date, zone: calendar.timeZone)]
+                entry.cloudTone = hour.map(CloudOpening.Tone.init)
+                    ?? CloudOpening.all[sky.bank(opening / 5).slot(opening % 5)].tone
+            }
+            records.append(entry)
+        }
+        records.reverse()
+        for i in records.indices {
+            let entry = records[i]
+            records[i].distance = altitude - entry.altitude
+            if monthMap[entry.period] == nil {
+                yearMap[entry.year, default: []].append(entry.period)
+            }
+            monthMap[entry.period, default: []].append(i)
+        }
+        entries = records
+        byMonth = monthMap
+        byYear = yearMap
+        periods = monthMap.keys.sorted(by: >)
+        years = yearMap.keys.sorted(by: >)
+    }
+
+    var last: CGFloat { entries.last?.distance ?? 0 }
+
+    func rank(_ index: Int) -> Int { entries.count - 1 - index }
+
+    func suggested(_ index: Int, theme: SkyTheme, seed: UInt64 = SkyIdentity.local) -> CGPoint {
+        let slot = rank(index)
+        var x = Self.pointX(theme == .cloudDream ? entries[index].opening : slot, theme: theme, seed: seed)
+        if theme == .fragments {
+            let detail = SkyIdentity.mix(seed &+ UInt64(slot))
+            x += (CGFloat(detail & 1023) / 1023 - 0.5) * 0.098
+            if seed & 1 != 0 { x = 1 - x }
+        } else if theme.isRiver || theme == .whiteNebula {
+            let value = entries[index].lightKey(seed: seed)
+            x += (CGFloat(value & 1023) / 1023 - 0.5) * 0.096
+            if seed & 1 != 0 { x = 1 - x }
+            x = min(0.79, max(0.21, x))
+        }
+        return CGPoint(x: x, y: Self.horizon + entries[index].altitude)
+    }
+
+    func freedom(_ index: Int) -> ClosedRange<CGFloat> {
+        func room(_ gap: CGFloat) -> CGFloat { min(0.043, max(0, (gap - 0.108) * 0.5)) }
+        let here = entries[index].altitude
+        let above = index + 1 < entries.count ? here - entries[index + 1].altitude : 1
+        // Use the minimum future distance below, even before that page exists.
+        // A close neighbour on one side still leaves the other side available.
+        let below = Self.spacing[rank(index) % Self.spacing.count]
+        return -room(above)...room(below)
+    }
+
+    func focus(_ date: Date?) -> Int? {
+        guard !entries.isEmpty else { return nil }
+        guard let date else { return 0 }
+        return entries.firstIndex(where: { $0.date == date }) ?? 0
+    }
+
+    private func lowerBound(_ value: CGFloat) -> Int {
+        var lo = 0
+        var hi = entries.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if entries[mid].distance < value { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    /// The seven-slot ceiling applies to interactive days, not decorative dust or the month overview.
+    func visible(at scroll: CGFloat) -> Range<Int> {
+        let top = Self.horizon + scroll
+        let start = lowerBound(top - 1.01)
+        let end = min(start + 7, lowerBound(top + 0.01))
+        return start..<end
+    }
+
+    func centered(at scroll: CGFloat) -> Int? {
+        guard !entries.isEmpty else { return nil }
+        let i = lowerBound(scroll)
+        if i == 0 { return 0 }
+        if i == entries.count { return i - 1 }
+        return entries[i].distance - scroll < scroll - entries[i - 1].distance ? i : i - 1
+    }
+
+    func adjacent(to index: Int, level: SkyLevel, older: Bool) -> Int? {
+        guard entries.indices.contains(index), level != .home else { return nil }
+        let entry = entries[index]
+        let order = level == .month ? periods : years
+        guard let i = order.firstIndex(of: level == .month ? entry.period : entry.year) else { return nil }
+        let next = i + (older ? 1 : -1)
+        guard order.indices.contains(next) else { return nil }
+        let period = level == .month ? order[next] : byYear[order[next]]?.first
+        return period.flatMap { byMonth[$0]?.first }
+    }
+
+    /// A short year uses the available space even when all entries are in winter.
+    func monthPoint(_ period: Int) -> CGPoint {
+        let months = byYear[period / 100] ?? []
+        if months.count < 10, let i = months.firstIndex(of: period) {
+            let slot = months.count - 1 - i
+            if months.count == 4 {
+                return [CGPoint(x: 0.36, y: 0.27), CGPoint(x: 0.742, y: 0.418),
+                        CGPoint(x: 0.234, y: 0.602), CGPoint(x: 0.621, y: 0.774)][slot]
+            }
+            return Self.dayPoint(month: 0, index: slot, total: months.count)
+        }
+        let loci: [(CGFloat, CGFloat)] = [
+            (0.222,0.242), (0.504,0.198), (0.793,0.262), (0.167,0.438),
+            (0.405,0.357), (0.688,0.435), (0.333,0.560), (0.532,0.652),
+            (0.801,0.608), (0.179,0.774), (0.418,0.848), (0.742,0.800)
+        ]
+        let pair = loci[period % 100 - 1]
+        return CGPoint(x: pair.0, y: pair.1)
+    }
+
+    /// Stagger short rows and distribute the remainder instead of crowding one edge.
+    static func dayPoint(month: Int, index: Int, total: Int) -> CGPoint {
+        guard total > 1 else { return CGPoint(x: 0.49, y: 0.49) }
+        let rows = Int((sqrt(CGFloat(total)) * 1.405).rounded())
+        let row = ((index+1) * rows - 1) / total
+        let start = row * total / rows
+        let count = (row+1) * total / rows - start
+        let step: CGFloat = count == 4 ? 0.218 : count == 3 ? 0.30 : 0.412
+        let sway: CGFloat = count == 4 ? 0.012 : count == 3 ? 0.042 : count == 2 ? 0.096 : 0.205
+        let phase = CGFloat(row)*2.33 + CGFloat(month)*0.71
+        let base = 0.5 + (CGFloat(index - start) - CGFloat(count - 1)*0.5) * step
+        let x = base + sway*sin(phase) + (0.018 + CGFloat(4-count)*0.006)*cos(CGFloat(index)*4.536 + CGFloat(month)*8.722)
+        let height = min(0.258, 0.624 / CGFloat(rows-1))
+        let wave = 0.736*sin(CGFloat(index)*2.711 + CGFloat(month) + phase) + 0.264*sin(CGFloat(index)*4.892 - CGFloat(month))
+        let ripple: CGFloat = count == 1 ? 0.09 : rows <= 4 ? 0.33 : rows == 5 ? 0.203 : rows == 6 ? 0.154 : 0.094
+        let amplitude: CGFloat = row == 0 ? 0.021 : row == rows - 1 ? 0.03 : 0.051
+        let y = 0.548 + (CGFloat(row)-CGFloat(rows-1)*0.5)*height + min(amplitude, height*ripple)*wave
+        return CGPoint(x: x, y: y)
+    }
+
+    static func pointX(_ index: Int, theme: SkyTheme, seed: UInt64 = SkyIdentity.local) -> CGFloat {
+        let points: [CGFloat]
+        switch theme {
+        case .nebula: points = [0.688,0.30,0.704,0.482,0.23,0.654,0.323,0.496,0.722,0.34,0.55,0.278]
+        case .galaxy: points = [0.286,0.727,0.256,0.573,0.319,0.653,0.447,0.273,0.676,0.52,0.335,0.68]
+        case .whiteNebula: points = [0.237,0.564,0.787,0.294,0.593,0.151,0.677,0.324,0.682,0.51,0.764]
+        case .cloudDream: return DaylightMap(theme, seed: seed).opening(index).x
+        case .glass, .mist: points = [0.301,0.702,0.386,0.698,0.518,0.208,0.669,0.354,0.737,0.491,0.732]
+        case .fragments: points = [0.549,0.27,0.707,0.451,0.246,0.636,0.303,0.712,0.476,0.258,0.673,0.39]
+        }
+        return points[index % points.count]
+    }
+}
