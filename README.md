@@ -2,11 +2,13 @@
 
 此间集是一款 iPhone 个人记录应用，支持文字、照片、录音和手绘。内容按天整理，默认保存在本机，离线可读写。
 
-[下载与安装](https://github.com/whygugesooslim/Cijianji/releases/latest) · [从源码运行](#从源码运行) · [使用许可](#使用许可) · [开发者自述](#开发者自述)
+[下载与安装](https://github.com/whygugesooslim/Cijianji/releases/latest) · [记录与排版](#记录与排版) · [六景预览](#主题与字体) · [从源码运行](#从源码运行) · [使用许可](#使用许可) · [开发者自述](#开发者自述)
 
 支持 iOS 26 及以上版本。发布页提供未签名的 iPhone 安装包和 Xcode 预编译工程。安装 IPA 需自行签名，步骤见随包说明。
 
 ![此间集的六款主题，以及选景、书写、图文与录音、月览和年览界面](Screenshots/Cijianji.png)
+
+<sub>界面截图使用演示内容，点击下方单张截图可放大查看。</sub>
 
 ## 基本操作
 
@@ -20,6 +22,14 @@
 | 搜索与随机回看 | 轻点首页空白处，选「搜索」查找正文和图注，或选「随机回看」打开一篇记录。 |
 | 主题与设置 | 轻点首页空白处，选「主题」切换场景。轻点主题页右上角的齿轮进入设置。 |
 
+<p align="center">
+  <a href="Screenshots/theme-wheel.webp"><img src="Screenshots/theme-wheel.webp" width="32%" alt="首次选景时的六景轮盘"></a>
+  <a href="Screenshots/month.webp"><img src="Screenshots/month.webp" width="32%" alt="月览中的日期分布"></a>
+  <a href="Screenshots/year.webp"><img src="Screenshots/year.webp" width="32%" alt="年览中的月份分布"></a>
+  <br>
+  <sub>首次选景　·　月览　·　年览</sub>
+</p>
+
 ## 记录与排版
 
 同一天可以分多次记录，各段按落笔时间排列。文字、照片、录音和手绘都能单独保存，也可组合使用。
@@ -28,6 +38,27 @@
 - **照片**　轻点「＋」选取多张照片。相邻且没有图注的照片按原顺序和比例自动拼排。长按可添加图注、调整顺序、拆分或合并照片组。
 - **录音与手绘**　轻点「＋」开始录音或打开画布。回听时可拖动波形调整进度。画布支持换色、调整笔宽、擦除和撤销。
 - **时间与地点**　每段保留落笔时的当地日期和时间，切换时区后不变。允许定位后可自动记录城市，也可轻点落款手动添加、修改或移除地点。
+
+<p align="center">
+  <a href="Screenshots/writing.webp"><img src="Screenshots/writing.webp" width="32%" alt="书写界面的键盘、正文和落款"></a>
+  <a href="Screenshots/reading.webp"><img src="Screenshots/reading.webp" width="32%" alt="同一段文字完成后的阅读排版"></a>
+  <a href="Screenshots/photos-audio.webp"><img src="Screenshots/photos-audio.webp" width="32%" alt="按顺序拼排的湖景照片、图注和录音波形"></a>
+  <br>
+  <sub>随笔书写　·　完成后回读　·　照片拼排与录音</sub>
+</p>
+
+<details>
+<summary>更多排版示例 · 短句、录音与长文</summary>
+
+<p align="center">
+  <a href="Screenshots/short-note.webp"><img src="Screenshots/short-note.webp" width="32%" alt="一句话的字号和留白"></a>
+  <a href="Screenshots/voice-note.webp"><img src="Screenshots/voice-note.webp" width="32%" alt="段落之间的录音播放控件"></a>
+  <a href="Screenshots/long-note.webp"><img src="Screenshots/long-note.webp" width="32%" alt="带标题的长文排版"></a>
+  <br>
+  <sub>短句　·　文字与录音　·　长文</sub>
+</p>
+
+</details>
 
 ### 日期与封存
 
@@ -39,9 +70,34 @@
 
 ### 主题与字体
 
-浅色主题有「天光初霁」「云间朝暮」「一川入梦」，深色主题有「星海拾遗」「银汉无声」「吉光片羽」。可跟随系统切换深浅色，分别记住上次选择的主题，也可开启「每次随机」。
+六款主题分为浅色和深色两组。跟随系统切换深浅色时，可分别保留上次选择的主题，也可开启「每次随机」。
+
+<p align="center">
+  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="天光初霁的白色星云与记录光点"></a>
+  <a href="Screenshots/clouds.webp"><img src="Screenshots/clouds.webp" width="32%" alt="云间朝暮的云层与光隙"></a>
+  <a href="Screenshots/river.webp"><img src="Screenshots/river.webp" width="32%" alt="一川入梦的水面与波光"></a>
+  <br>
+  <sub>天光初霁　·　云间朝暮　·　一川入梦</sub>
+</p>
+
+<p align="center">
+  <a href="Screenshots/starlight.webp"><img src="Screenshots/starlight.webp" width="32%" alt="星海拾遗的深色星云"></a>
+  <a href="Screenshots/milky-way.webp"><img src="Screenshots/milky-way.webp" width="32%" alt="银汉无声的银河与星光"></a>
+  <a href="Screenshots/fragments.webp"><img src="Screenshots/fragments.webp" width="32%" alt="吉光片羽的明亮碎片"></a>
+  <br>
+  <sub>星海拾遗　·　银汉无声　·　吉光片羽</sub>
+</p>
 
 「云间朝暮」根据当天首次落笔的时间调整光色。「一川入梦」可在水纹与琉璃之间切换。设置中的「正文字体」提供原版、手写楷体、宋体和细苹方四种选项。
+
+<details>
+<summary>1.5.2 界面细节 · 主题轮盘与分段选择</summary>
+
+<p align="center">
+  <a href="Screenshots/controls.webp"><img src="Screenshots/controls.webp" width="88%" alt="1.5.2 浅色与深色轮盘、段落样式、密码类型、备份与恢复和导出范围"></a>
+</p>
+
+</details>
 
 ## 隐私、备份与导出
 
