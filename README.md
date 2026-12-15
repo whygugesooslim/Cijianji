@@ -2,17 +2,25 @@
 
 此间集是一款 iPhone 个人记录应用，支持文字、照片、录音和手绘。内容按天整理，默认保存在本机，离线可读写。
 
-[下载与安装](https://github.com/whygugesooslim/Cijianji/releases/latest) · [记录与排版](#记录与排版) · [六景预览](#主题与字体) · [从源码运行](#从源码运行) · [使用许可](#使用许可) · [开发者自述](#开发者自述)
+[下载与安装](https://github.com/whygugesooslim/Cijianji/releases/latest) · [操作演示](#基本操作) · [记录与排版](#记录与排版) · [六景预览](#主题与字体) · [从源码运行](#从源码运行) · [使用许可](#使用许可) · [开发者自述](#开发者自述)
 
 支持 iOS 26 及以上版本。发布页提供未签名的 iPhone 安装包和 Xcode 预编译工程。安装 IPA 需自行签名，步骤见随包说明。
 
 ![此间集的六款主题，以及选景、书写、图文与录音、月览和年览界面](Screenshots/Cijianji.png)
 
-<sub>界面截图使用演示内容，点击下方单张截图可放大查看。</sub>
+<sub>动图和截图使用演示内容，点击单张图片可放大查看。</sub>
 
 ## 基本操作
 
 首次打开时，转动轮盘选择主题，轻点「进入」。
+
+<p align="center">
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/6083ca9e961664017df1c9e8c56eea25bdf06dee/Demos/spread-to-write.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/6083ca9e961664017df1c9e8c56eea25bdf06dee/Demos/spread-to-write.webp" width="32%" alt="首页的两个指印向外分开，羽毛笔落下，画面切到一则正在书写的随笔"></a>
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/6083ca9e961664017df1c9e8c56eea25bdf06dee/Demos/pinch-calendar.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/6083ca9e961664017df1c9e8c56eea25bdf06dee/Demos/pinch-calendar.webp" width="32%" alt="在首页双指捏合查看当月的日期，再捏合查看一年的十二个月"></a>
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/6083ca9e961664017df1c9e8c56eea25bdf06dee/Demos/theme-wheel.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/6083ca9e961664017df1c9e8c56eea25bdf06dee/Demos/theme-wheel.webp" width="32%" alt="转动六景轮盘，从天光初霁切换到吉光片羽、云间朝暮，再回到天光初霁"></a>
+  <br>
+  <sub>双指展开书写　·　捏合查看月览和年览　·　转动轮盘切换主题</sub>
+</p>
 
 | 功能 | 操作 |
 | --- | --- |
@@ -22,6 +30,9 @@
 | 搜索与随机回看 | 轻点首页空白处，选「搜索」查找正文和图注，或选「随机回看」打开一篇记录。 |
 | 主题与设置 | 轻点首页空白处，选「主题」切换场景。轻点主题页右上角的齿轮进入设置。 |
 
+<details>
+<summary>选景、月览和年览截图 · 动图说明</summary>
+
 <p align="center">
   <a href="Screenshots/theme-wheel.webp"><img src="Screenshots/theme-wheel.webp" width="32%" alt="首次选景时的六景轮盘"></a>
   <a href="Screenshots/month.webp"><img src="Screenshots/month.webp" width="32%" alt="月览中的日期分布"></a>
@@ -29,6 +40,10 @@
   <br>
   <sub>首次选景　·　月览　·　年览</sub>
 </p>
+
+<sub>书写演示由首页的手势引导与随笔截图剪辑而成。月览和年览录屏中的蓝色、金色圆点用来标示捏合方向。</sub>
+
+</details>
 
 ## 记录与排版
 
