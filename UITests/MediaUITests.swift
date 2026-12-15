@@ -22,6 +22,14 @@ final class MediaUITests: XCTestCase {
         body.tap()
         body.typeText("241207")
         find("editor.format").tap()
+        let normal = app.buttons["正文"], heading = app.buttons["标题"]
+        XCTAssertTrue(normal.isSelected)
+        let location = normal.frame
+        heading.tap()
+        XCTAssertTrue(heading.isSelected)
+        XCTAssertEqual(normal.frame, location)
+        normal.tap()
+        XCTAssertTrue(normal.isSelected)
         let underline = find("format.underline")
         underline.tap()
         XCTAssertTrue(underline.wait(for: \.isSelected, toEqual: true, timeout: 4))

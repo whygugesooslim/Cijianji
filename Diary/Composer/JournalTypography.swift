@@ -381,19 +381,9 @@ struct InkPalette: View {
 
     var body: some View {
         VStack(spacing: 3) {
-            HStack(spacing: 0) {
-                ForEach(InkParagraph.allCases, id: \.self) { level in
-                    let active = style.paragraph == level
-                    Button { change(.paragraph(level)) } label: {
-                        Text(level.rawValue)
-                            .font(.system(size: 14, design: .serif))
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityAddTraits(active ? .isSelected : [])
-                    .foregroundStyle(active ? Color(uiColor: InkTone.gold.color) : Color.primary.opacity(0.72))
-                }
-            }
+            GlassSegments(name: "段落样式", options: InkParagraph.allCases, selected: style.paragraph,
+                          title: \.rawValue) { change(.paragraph($0)) }
+                .fontDesign(.serif)
             HStack(spacing: 0) {
                 InkButton(name: "加粗", symbol: "bold", selected: style.bold) { change(.bold) }
                 InkButton(name: "斜体", symbol: "italic", selected: style.italic) { change(.italic) }

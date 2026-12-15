@@ -85,10 +85,9 @@ struct BackupPanel: View {
 
     var body: some View {
         Form {
-            Picker("备份方式", selection: $restoring) {
-                Text("备份").tag(false)
-                Text("恢复").tag(true)
-            }.pickerStyle(.segmented)
+            GlassSegments(name: "备份方式", options: [false, true], selected: restoring,
+                          title: { $0 ? "恢复" : "备份" }) { restoring = $0 }
+                .listRowBackground(Color.clear)
 
             Section {
                 SecureField("备份密码", text: $password)
@@ -180,12 +179,15 @@ struct ExportPanel: View {
         range.selection(in: book.days, chosen: chosen, from: start, to: end)
     }
 
-    private var ranges: some View {
-        Picker("范围", selection: $range) {
-            ForEach(ExportRange.allCases) { Text($0.rawValue).tag($0) }
+    @ViewBuilder private var ranges: some View {
+        if typeSize.isAccessibilitySize {
+            Picker("范围", selection: $range) {
+                ForEach(ExportRange.allCases) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.inline)
+        } else {
+            GlassSegments(name: "范围", options: ExportRange.allCases, selected: range,
+                          title: \.rawValue) { range = $0 }
         }
-        .accessibilityIdentifier("export.range")
-        .onChange(of: range) { _, _ in chosen.removeAll() }
     }
 
     var body: some View {
@@ -197,8 +199,9 @@ struct ExportPanel: View {
                     Picker("格式", selection: $kind) {
                         ForEach(ExportKind.allCases) { Text($0.rawValue).tag($0) }
                     }.accessibilityIdentifier("export.kind")
-                    if typeSize.isAccessibilitySize { ranges.pickerStyle(.inline) }
-                    else { ranges.pickerStyle(.segmented) }
+                    ranges
+                        .accessibilityIdentifier("export.range")
+                        .onChange(of: range) { _, _ in chosen.removeAll() }
                 } footer: {
                     Text("导出文件可直接打开，不含备份加密。")
                 }

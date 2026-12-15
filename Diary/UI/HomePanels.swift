@@ -395,9 +395,10 @@ private struct FontPanel: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 0)
-                        if face == option {
-                            Image(systemName: "checkmark").font(.footnote.weight(.semibold)).foregroundStyle(.tint)
-                        }
+                        Image(systemName: "checkmark")
+                            .font(.footnote.weight(.semibold)).foregroundStyle(.tint)
+                            .opacity(face == option ? 1 : 0)
+                            .accessibilityHidden(true)
                     }
                     .padding(.vertical, 6)
                     .contentShape(Rectangle())

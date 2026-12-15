@@ -21,19 +21,19 @@ final class SkyUITests: XCTestCase {
         return element
     }
 
-    private func select(_ name: String, in app: XCUIApplication, first: Bool = false) {
+    private func select(_ name: String, in app: XCUIApplication) {
         let river = name == "mist" || name == "glass"
         let button = wait(app.buttons["theme." + (river ? "river" : name)])
         XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 4))
         button.tap()
         XCTAssertTrue(button.wait(for: \.isSelected, toEqual: true, timeout: 4))
         if river {
-            let finish = wait(app.segmentedControls.buttons[name == "mist" ? "水纹" : "琉璃"])
+            let finish = wait(app.buttons[name == "mist" ? "水纹" : "琉璃"])
             if !finish.isSelected { finish.tap() }
             XCTAssertTrue(finish.isSelected)
         }
-        if !first { XCTAssertFalse(app.buttons["theme.confirm"].exists) }
-        wait(app.buttons[first ? "theme.confirm" : "theme.close"]).tap()
+        XCTAssertFalse(app.buttons["theme.confirm"].exists)
+        wait(app.buttons["theme.close"]).tap()
         XCTAssertTrue(button.waitForNonExistence(timeout: 4))
     }
 
@@ -66,7 +66,6 @@ final class SkyUITests: XCTestCase {
             let center = CGVector(dx: 0.5, dy: 0.5)
             item.coordinate(withNormalizedOffset: center).press(forDuration: 0.08,
                 thenDragTo: target.coordinate(withNormalizedOffset: center), withVelocity: .slow, thenHoldForDuration: 0.15)
-            XCTAssertTrue(item.wait(for: \.isSelected, toEqual: true, timeout: 4))
         }
         let anchor = top.frame
         let cloud = wait(app.buttons["theme.cloudDream"])
@@ -85,15 +84,26 @@ final class SkyUITests: XCTestCase {
             XCTAssertEqual(wait(app.staticTexts["theme.name"]).label, item.label)
         }
         drag(next, to: top)
+        XCTAssertTrue(next.wait(for: \.isSelected, toEqual: true, timeout: 4))
         XCTAssertEqual(next.frame.midX, anchor.midX, accuracy: 2)
         XCTAssertEqual(next.frame.midY, anchor.midY, accuracy: 2)
-        let water = wait(app.segmentedControls.buttons["水纹"])
+        let water = wait(app.buttons["水纹"])
+        let glass = wait(app.buttons["琉璃"])
         XCTAssertTrue(water.isSelected)
+        let leftSlot = water.frame, rightSlot = glass.frame
+        XCTAssertEqual(leftSlot.width, rightSlot.width, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(leftSlot.height, 44)
         let title = wait(app.staticTexts["theme.name"]).frame
         XCTAssertEqual(title.midX, anchor.midX, accuracy: 3)
         XCTAssertLessThan(title.maxY, water.frame.minY)
         XCTAssertLessThan(water.frame.maxY, app.buttons["theme.confirm"].frame.minY)
-        select("glass", in: app, first: true)
+        glass.tap()
+        XCTAssertTrue(glass.isSelected)
+        XCTAssertFalse(water.isSelected)
+        XCTAssertEqual(wait(app.staticTexts["theme.name"]).frame, title)
+        XCTAssertEqual(water.frame, leftSlot)
+        XCTAssertEqual(glass.frame, rightSlot)
+        wait(app.buttons["theme.confirm"]).tap()
         wait(sky)
         app.terminate()
         app.launch()
@@ -104,15 +114,18 @@ final class SkyUITests: XCTestCase {
         XCTAssertEqual(next.frame.midX, anchor.midX, accuracy: 2)
         XCTAssertLessThan(next.frame.midY, wait(top).frame.midY)
         XCTAssertEqual(top.frame.midY, wait(app.buttons["theme.nebula"]).frame.midY, accuracy: 2)
-        XCTAssertTrue(wait(app.segmentedControls.buttons["琉璃"]).isSelected)
-        app.segmentedControls.buttons["水纹"].tap()
+        XCTAssertTrue(wait(glass).isSelected)
+        drag(glass, to: water)
+        XCTAssertTrue(water.wait(for: \.isSelected, toEqual: true, timeout: 4))
+        XCTAssertFalse(glass.isSelected)
         wait(app.buttons["theme.close"]).tap()
         XCTAssertTrue(next.waitForNonExistence(timeout: 4))
         blank.tap()
         wait(app.buttons["sky.theme"]).tap()
-        XCTAssertTrue(wait(app.segmentedControls.buttons["水纹"]).isSelected)
+        XCTAssertTrue(wait(water).isSelected)
         let home = next.frame
         drag(top, to: next)
+        XCTAssertTrue(top.wait(for: \.isSelected, toEqual: true, timeout: 4))
         // The snap saves even if the drawer never closes.
         app.terminate()
         app.launch()
@@ -137,14 +150,14 @@ final class SkyUITests: XCTestCase {
         let top = night.frame
         let river = wait(app.buttons["theme.river"])
         river.tap()
-        wait(app.segmentedControls.buttons["琉璃"]).tap()
+        wait(app.buttons["琉璃"]).tap()
         // A manual light choice on a dark system must survive the switcher's
         // two snapshots. Only a real system change should move the dial.
         device.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
         app.activate()
         XCTAssertTrue(wait(river).isSelected)
-        XCTAssertTrue(wait(app.segmentedControls.buttons["琉璃"]).isSelected)
+        XCTAssertTrue(wait(app.buttons["琉璃"]).isSelected)
         device.appearance = .light
         device.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
@@ -165,7 +178,7 @@ final class SkyUITests: XCTestCase {
         button.tap()
         wait(app.buttons["settings.back"]).tap()
         XCTAssertTrue(wait(river).isSelected)
-        XCTAssertTrue(wait(app.segmentedControls.buttons["琉璃"]).isSelected)
+        XCTAssertTrue(wait(app.buttons["琉璃"]).isSelected)
         XCTAssertEqual(river.frame.midY, top.midY, accuracy: 2)
         device.appearance = .dark
         XCTAssertTrue(night.wait(for: \.isSelected, toEqual: true, timeout: 4))

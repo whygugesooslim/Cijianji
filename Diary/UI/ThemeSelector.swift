@@ -104,17 +104,15 @@ struct ThemeSelector: View {
     }
 
     private var selection: some View {
-        VStack(spacing: first ? 11 : 8) {
+        VStack(spacing: first ? 9 : 6) {
             ThemeTitle(name: choice.title, first: first)
             if choice.isRiver {
-                Picker("梦河纹理", selection: Binding(get: { river }, set: {
+                GlassSegments(name: "梦河纹理", options: [.mist, .glass], selected: river,
+                              title: { $0 == .glass ? "琉璃" : "水纹" }) {
                     glass = $0 == .glass
                     if !first { apply($0) }
-                })) {
-                    Text("水纹").tag(SkyTheme.mist)
-                    Text("琉璃").tag(SkyTheme.glass)
                 }
-                .pickerStyle(.segmented).frame(width: 156)
+                .frame(width: 164, height: 36)
                 .accessibilityIdentifier("theme.finish")
             }
         }

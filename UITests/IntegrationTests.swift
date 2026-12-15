@@ -120,10 +120,17 @@ final class IntegrationTests: XCTestCase {
         let export = see("export.go")
         let compactY = export.frame.midY
         XCTAssertGreaterThan(compactY, app.frame.height * 0.6)
-        app.segmentedControls.buttons["日期范围"].tap()
+        let all = app.buttons["全部"], span = app.buttons["日期范围"]
+        XCTAssertTrue(all.isSelected)
+        let center = CGVector(dx: 0.5, dy: 0.5)
+        all.coordinate(withNormalizedOffset: center).press(forDuration: 0.08,
+            thenDragTo: span.coordinate(withNormalizedOffset: center), withVelocity: .slow,
+            thenHoldForDuration: 0.12)
+        XCTAssertTrue(span.wait(for: \.isSelected, toEqual: true, timeout: 4))
         XCTAssertTrue(app.datePickers.firstMatch.waitForExistence(timeout: 5))
         XCTAssertLessThan(export.frame.midY, compactY - 60)
-        app.segmentedControls.buttons["全部"].tap()
+        all.tap()
+        XCTAssertTrue(all.isSelected)
         XCTAssertTrue(app.datePickers.firstMatch.waitForNonExistence(timeout: 5))
         XCTAssertEqual(export.frame.midY, compactY, accuracy: 3)
         for kind in ["纯文字", "文字和原始媒体", "日记册 PDF"] {
@@ -137,6 +144,20 @@ final class IntegrationTests: XCTestCase {
             saveInFiles()
             XCTAssertTrue(export.wait(for: \.isHittable, toEqual: true, timeout: 5))
             XCTAssertEqual(export.frame.midY, compactY, accuracy: 3)
+        }
+    }
+
+    func testFontPreviewsKeepTheirPositions() throws {
+        try open()
+        settings()
+        see("settings.fonts").tap()
+        let rows = ["original", "kai", "song", "light"].map { see("font." + $0) }
+        let frames = rows.map(\.frame)
+        for index in [2, 1] {
+            rows[index].tap()
+            XCTAssertTrue(rows[index].wait(for: \.isSelected, toEqual: true, timeout: 3))
+            XCTAssertEqual(rows.filter(\.isSelected).count, 1)
+            XCTAssertEqual(rows.map(\.frame), frames)
         }
     }
 
@@ -168,6 +189,12 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(bar.waitForExistence(timeout: 3))
         XCTAssertGreaterThan(bar.frame.minY, app.frame.height * 0.25)
         enable.tap()
+        let six = app.buttons["六位数字"], phrase = app.buttons["混合密码"]
+        XCTAssertTrue(six.isSelected)
+        phrase.tap()
+        XCTAssertTrue(phrase.isSelected)
+        six.tap()
+        XCTAssertTrue(six.isSelected)
         let field = see("lock.password")
         see("lock.repeated")
         XCTAssertFalse(see("lock.proceed").isEnabled)
@@ -204,7 +231,8 @@ final class IntegrationTests: XCTestCase {
         try open()
         settings()
         see("settings.backup").tap()
-        app.segmentedControls.buttons.element(boundBy: 1).tap()
+        app.buttons["恢复"].tap()
+        XCTAssertTrue(app.buttons["恢复"].isSelected)
         let field = see("backup.password")
         field.tap()
         field.typeText("948376")

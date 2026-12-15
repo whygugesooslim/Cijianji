@@ -167,16 +167,12 @@ struct CredentialPanel: View {
             secret(title, text: $proof, input: .proof, kind: action == .recover ? .phrase : lock.kind)
         }
         if changesKey {
-            Picker("密码类型", selection: $kind) {
-                ForEach(PasswordKind.allCases, id: \.self) { mode in
-                    Text(mode.title).tag(mode)
+            GlassSegments(name: "密码类型", options: PasswordKind.allCases, selected: kind,
+                          title: \.title) { kind = $0 }
+                .onChange(of: kind) { _, _ in
+                    password = ""
+                    repeated = ""
                 }
-            }
-            .pickerStyle(.segmented)
-            .onChange(of: kind) { _, _ in
-                password = ""
-                repeated = ""
-            }
             secret("新日记密码", text: $password, input: .password, kind: kind)
             secret("再输入一次", text: $repeated, input: .repeated, kind: kind)
             if !repeated.isEmpty && repeated != password {
