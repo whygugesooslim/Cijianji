@@ -53,6 +53,8 @@ final class ThemePreferences {
     private(set) var current: SkyTheme?
     private(set) var systemDark: Bool?
     private(set) var automaticChange = 0
+    // Status bar follows the visible preview even before the first choice is saved.
+    var previewDaylight: Bool?
     var follows: Bool {
         didSet {
             defaults.set(follows, forKey: "followSystemTheme")
@@ -103,7 +105,7 @@ final class ThemePreferences {
             choice = manual
         } else {
             // Sample slots, not textures. A repeat is a valid independent draw.
-            let pool = WheelGeometry.themes.filter { $0.isDaylight != dark }
+            let pool = ThemeArc.themes.filter { $0.isDaylight != dark }
             let picked = draw(pool)
             choice = picked.isRiver && defaults.bool(forKey: "riverGlass") ? .glass : picked
         }
@@ -193,7 +195,7 @@ private struct LibraryRoot: View {
     private var first: Bool { count == 0 && themes.current == nil }
 
     var body: some View {
-        let daylight = paintedDaylight ?? (themes.current?.isDaylight == true)
+        let daylight = themes.previewDaylight ?? paintedDaylight ?? (themes.current?.isDaylight == true)
         ZStack {
             if let book {
                 Home(book: book, visit: visit) { theme in
@@ -223,13 +225,14 @@ private struct LibraryRoot: View {
                     Button("重试") { self.problem = nil; launch += 1 }.buttonStyle(.glass)
                 }.padding(36)
             }
-            // Keep the launch surface (or the real first-run dial) until the
+            // Keep the launch surface (or the first-run preview) until the
             // selected sky has drawn its actual journal positions.
             if first || entrance != nil {
                 ThemeSelector(initial: .whiteNebula, first: true) { choice in
                     entrance = scheme
                     themes.choose(choice)
                 }
+                .environment(themes)
                 .allowsHitTesting(first)
                 .environment(\.colorScheme, entrance ?? scheme)
                 .zIndex(1).transition(.opacity)
@@ -240,7 +243,8 @@ private struct LibraryRoot: View {
             }
         }
         .background {
-            DiaryAppearance(style: opening || lock.covered ? .unspecified : (daylight ? .light : .dark)) {
+            let waiting = opening && themes.previewDaylight == nil
+            DiaryAppearance(style: waiting || lock.covered ? .unspecified : (daylight ? .light : .dark)) {
                 themes.observe(dark: $0, first: first)
             }
         }

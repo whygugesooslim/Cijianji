@@ -1,233 +1,576 @@
 import SwiftUI
 
-/// Only the first visit waits for “进入”.
+private func clamp(_ a: CGFloat) -> CGFloat { min(1, max(0, a)) }
+private func ease(_ a: CGFloat) -> CGFloat { let x = clamp(a); return x * x * (3 - 2 * x) }
+private let dayInk = Color(red: 0.18, green: 0.22, blue: 0.25)
+private let moonInk = Color(red: 0.99, green: 0.99, blue: 0.976)
+private let dayPaper = Color(red: 0.96, green: 0.979, blue: 0.99)
+private let nightPaper = Color(red: 0.062, green: 0.089, blue: 0.127)
+
+private extension View {
+    /// The preview uses the same exposure on the large plate and on the tile.
+    /// Apply before glass, only in this chooser. Video planes stay untouched.
+    @ViewBuilder func previewLight(_ i: Int) -> some View {
+        if i == 5 {
+            saturation(1.22).colorMultiply(Color(red: 0.895, green: 0.924, blue: 0.954))
+        } else if i == 0 {
+            colorMultiply(Color(red: 0.971, green: 0.967, blue: 0.959))
+        } else {
+            self
+        }
+    }
+}
+
+private struct Tile: Shape {
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width, h = rect.height
+        let corner = min(h * 0.21, 13), inset = w * 0.058
+        let arc = min(h * 0.038, 3)
+        var p = Path()
+        p.move(to: CGPoint(x: corner, y: arc))
+        p.addQuadCurve(to: CGPoint(x: w - corner, y: arc), control: CGPoint(x: w / 2, y: -arc))
+        p.addQuadCurve(to: CGPoint(x: w - inset * 0.17, y: corner + arc), control: CGPoint(x: w, y: arc * 1.2))
+        p.addLine(to: CGPoint(x: w - inset, y: h - corner))
+        p.addQuadCurve(to: CGPoint(x: w - inset - corner, y: h), control: CGPoint(x: w - inset * 1.18, y: h))
+        p.addQuadCurve(to: CGPoint(x: inset + corner, y: h), control: CGPoint(x: w / 2, y: h - 2 * arc))
+        p.addQuadCurve(to: CGPoint(x: inset, y: h - corner), control: CGPoint(x: inset * 1.18, y: h))
+        p.addLine(to: CGPoint(x: inset * 0.17, y: corner + arc))
+        p.addQuadCurve(to: CGPoint(x: corner, y: arc), control: CGPoint(x: 0, y: arc * 1.2))
+        p.closeSubpath()
+        return p
+    }
+}
+
+// One geometry for the lens, its fan and the swipe distance. The selected
+// image, title and entry stay in place regardless of the scene or material.
+private struct Fan {
+    let width: CGFloat
+    var radius: CGFloat { width * 0.935 }
+    var innerRadius: CGFloat { width * 321 / 402 }
+    var rise: CGFloat { width * 10 / 402 }
+    func angle(_ d: CGFloat) -> CGFloat {
+        let foreshortening = 0.043 * ease((abs(d) - 0.55) / 1.45)
+        return d * 0.274 - (d < 0 ? -foreshortening : foreshortening)
+    }
+    var pitch: CGFloat { innerRadius * sin(angle(1)) }
+    var selectedHeight: CGFloat { width * 0.162 }
+    var lowerEdge: CGFloat { radius - innerRadius - rise + selectedHeight / 2 }
+    func size(at distance: CGFloat) -> CGSize {
+        let focus = ease(1 - distance)
+        let edge = ease(distance - 1)
+        return CGSize(
+            width: width * (0.191 + 0.039 * focus - 0.031 * edge),
+            height: selectedHeight - width * (0.020 * (1 - focus) + 0.018 * edge))
+    }
+}
+
+// Interpolate a single coordinate. During a tap, recapturing a drag now
+// starts at the tile actually under the finger, not its future destination.
+private struct Presentation<Content: View>: View, Animatable {
+    nonisolated var position: CGFloat
+    let render: (CGFloat) -> Content
+    nonisolated var animatableData: CGFloat {
+        get { position }
+        set { position = newValue }
+    }
+    var body: some View { render(position) }
+}
+
+// A drag can begin inside the button. Give a press a little light, never
+// the elastic enlargement that would travel with the glass under a swipe.
+private struct QuietPress: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(Capsule())
+            .overlay {
+                Capsule().fill(.white.opacity(configuration.isPressed ? 0.067 : 0))
+                    .allowsHitTesting(false)
+                    .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+            }
+    }
+}
+
+// Keep the image legible when a press turns into a drag.
+private struct PreviewPress: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.974 : 1)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+    }
+}
+
+// The ink crosses its narrow contrast band just before the midpoint.
+// The fill can take the entire trip; held halfway, the type is already pale.
+private struct SceneInk {
+    let night: Double
+    var color: Color { dayInk.mix(with: moonInk, by: ease((night - 0.44) / 0.060)) }
+    var relief: Double { ease(1 - abs(night - 0.47) / 0.20) }
+}
+private extension View {
+    func sceneInk(_ ink: SceneInk) -> some View {
+        // Tint the type and symbol as one shape. A separate animation on
+        // each glyph can leave the arrow a frame behind the lettering.
+        foregroundStyle(.white)
+            .compositingGroup()
+            .colorMultiply(ink.color)
+            .shadow(color: nightPaper.opacity(0.40 * ink.relief), radius: 0.48, y: 0.55)
+    }
+}
+private struct EntryFace: View {
+    let night: Double
+    private func color(_ white: Color, _ dark: Color) -> Color {
+        white.mix(with: dark, by: night)
+    }
+    var body: some View {
+        HStack(spacing: 13) {
+            Text("进入").tracking(1.7)
+            Image(systemName: "arrow.right").font(.system(size: 16, weight: .light))
+        }
+        .font(.system(size: 17, weight: .regular))
+        .sceneInk(SceneInk(night: night))
+        .frame(width: 138, height: 50)
+        .background {
+            ZStack {
+                Color.clear.glassEffect(.clear, in: Capsule())
+                    .mask {
+                        Capsule().inset(by: 0.42).fill(.white).blur(radius: 0.85)
+                    }
+                Capsule().fill(
+                    LinearGradient(
+                        stops: [
+                            .init(color: color(.white, Color(red: 0.235, green: 0.255, blue: 0.29)), location: 0),
+                            .init(
+                                color: color(
+                                    Color(red: 0.947, green: 0.966, blue: 0.985),
+                                    Color(red: 0.121, green: 0.134, blue: 0.151)), location: 0.18),
+                            .init(
+                                color: color(
+                                    Color(red: 0.919, green: 0.951, blue: 0.98),
+                                    Color(red: 0.068, green: 0.077, blue: 0.091)), location: 0.84),
+                            .init(
+                                color: color(
+                                    Color(red: 0.973, green: 0.988, blue: 1),
+                                    Color(red: 0.120, green: 0.14, blue: 0.166)), location: 1),
+                        ], startPoint: .top, endPoint: .bottom)
+                ).opacity(0.71)
+            }
+            .environment(\.colorScheme, .light)
+            .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .ignore).accessibilityLabel("进入")
+    }
+}
+
+/// First launch commits on Enter. Returning from the sky commits on snap.
 struct ThemeSelector: View {
     let initial: SkyTheme
     let first: Bool
+    let paused: Bool
+    let settings: () -> Void
+    let dismiss: () -> Void
     let apply: (SkyTheme) -> Void
-    @AppStorage("riverGlass") private var rememberedGlass = false
-    @State private var slot: SkyTheme?
-    @State private var glass: Bool?
-    @State private var rotation: CGFloat?
-    @State private var facing: SkyTheme?
-    @State private var artworkReady = false
-    @State private var backdropReady = false
-    @Environment(\.colorScheme) private var scheme
+
+    @Environment(ThemePreferences.self) private var preferences
     @Environment(\.accessibilityReduceMotion) private var reduced
-
-    private var river: SkyTheme {
-        (glass ?? (initial.isRiver ? initial == .glass : rememberedGlass)) ? .glass : .mist
-    }
-    private var choice: SkyTheme { (slot ?? initial).isRiver ? river : (slot ?? initial) }
-    private var dark: Bool { scheme == .dark }
-    private var ready: Bool { artworkReady && backdropReady }
-    private var inFrame: Bool { facing == nil || facing == (choice.isRiver ? .mist : choice) }
-
-    var body: some View {
-        GeometryReader { box in
-            let gap: CGFloat = first ? min(30, box.size.height * 0.032) : 4
-            // Reserve the river row to keep the wheel still.
-            let choiceHeight: CGFloat = first ? 84 : 74
-            let free = box.size.height - choiceHeight - (first ? 106 + 2 * gap : 24)
-            let size = max(0, min(box.size.width, free, 448))
-            VStack(spacing: gap) {
-                if first {
-                    Text("选择主题").font(.custom("STSongti-SC-Regular", size: 18))
-                        .tracking(5).padding(.leading, 5)
-                        .foregroundStyle(WritingInk.moon.opacity(0.90))
-                        .accessibilityAddTraits(.isHeader)
-                }
-                ThemeWheel(initial: initial, river: river, onReady: { artworkReady = true }, preview: { angle in
-                    rotation = angle
-                    facing = WheelGeometry.themes[WheelGeometry.index(angle)]
-                }) { item, settled in
-                    slot = item
-                    if settled && !first { apply(item.isRiver ? river : item) }
-                }
-                .frame(width: size, height: size)
-                VStack(spacing: 16) {
-                    ZStack {
-                        selection
-                            .id(choice.title)
-                            .transition(reduced ? .identity : .asymmetric(
-                                insertion: .opacity.animation(.easeOut(duration: 0.16).delay(0.09)),
-                                removal: .opacity.animation(.easeIn(duration: 0.09))))
-                    }
-                    .frame(height: choiceHeight)
-                    .animation(reduced ? nil : .easeInOut(duration: 0.25), value: choice.title)
-                    // Keep a quick tap on Enter tied to the destination. Reveal its
-                    // name only once the visible sector reaches the fixed setting.
-                    .opacity(inFrame ? 1 : 0)
-                    .allowsHitTesting(inFrame)
-                    .accessibilityHidden(!inFrame)
-                    .animation(reduced ? nil : .easeOut(duration: inFrame ? 0.16 : 0.08), value: inFrame)
-                    if first { proceed }
-                }
-            }
-            .frame(width: box.size.width, height: box.size.height)
-        }
-        .background {
-            WheelBackdrop(initial: initial, river: river, rotation: $rotation, ready: $backdropReady)
-                .mask(LinearGradient(colors: [.clear, .white, .white, .clear],
-                                     startPoint: .top, endPoint: .bottom))
-                .ignoresSafeArea(edges: first ? .all : [])
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-            RadialGradient(colors: [WritingInk.gold.opacity(dark ? 0.04 : 0.065),
-                                    WritingInk.mist.opacity(0.08), .clear],
-                           center: .center, startRadius: 18, endRadius: 260)
-                .allowsHitTesting(false)
-        }
-        .opacity(ready ? 1 : 0)
-        .disabled(!ready)
-        .accessibilityHidden(!ready)
-        .animation(.easeInOut(duration: reduced ? 0.12 : 0.25), value: ready)
-        .background { if first { WritingInk.paper.ignoresSafeArea() } }
-    }
-
-    @concurrent static func previewImage(_ theme: SkyTheme) async -> UIImage? {
-        if theme == .cloudDream || theme == .whiteNebula {
-            let source = theme == .cloudDream ? "Cloud.jpg" : "Starlight.jpg"
-            if let url = Bundle.main.url(forResource: source, withExtension: nil),
-               let image = UIImage(contentsOfFile: url.path) {
-                // UIKit fits the long side. Match the source ratio to cap both axes.
-                let height = min(1800, floor(320 * image.size.height / image.size.width))
-                if let small = image.preparingThumbnail(of: CGSize(width: 320, height: height)) {
-                    return small
-                }
-            }
-        }
-        // Rotate only the preview, leaving the source untouched.
-        guard let cover = SkyThumbnail.load(theme),
-              let pixels = (cover.preparingForDisplay() ?? cover).cgImage else { return nil }
-        return UIImage(cgImage: pixels, scale: cover.scale, orientation: .right)
-    }
-
-    private var selection: some View {
-        VStack(spacing: first ? 9 : 6) {
-            ThemeTitle(name: choice.title, first: first)
-            if choice.isRiver {
-                GlassSegments(name: "梦河纹理", options: [.mist, .glass], selected: river,
-                              title: { $0 == .glass ? "琉璃" : "水纹" }) {
-                    glass = $0 == .glass
-                    if !first { apply($0) }
-                }
-                .frame(width: 164, height: 36)
-                .accessibilityIdentifier("theme.finish")
-            }
-        }
-        .padding(.horizontal, 18)
-    }
-
-    private var proceed: some View {
-        Button { apply(choice) } label: {
-            HStack(spacing: 12) {
-                Text("进入")
-                    .tracking(3).font(.system(size: 16, weight: .medium, design: .serif))
-                Image(systemName: "arrow.right").font(.system(size: 15, weight: .light))
-            }
-            .foregroundStyle(WritingInk.moon)
-            .frame(width: 140, height: 52)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(DialButton())
-        .accessibilityLabel("进入" + choice.title)
-        .accessibilityIdentifier("theme.confirm")
-    }
-}
-
-private struct WheelBackdrop: View {
-    let initial: SkyTheme
-    let river: SkyTheme
-    @Binding var rotation: CGFloat?
-    @Binding var ready: Bool
-    @State private var images: [SkyTheme: UIImage] = [:]
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var phase
-    @Environment(\.accessibilityReduceMotion) private var reduced
+    @AppStorage("riverGlass") private var rememberedGlass = false
+    @State private var finish: Bool?
+    @State private var switchingSurface = false
+    @State private var surfaceChange = 0
+    @State private var target: CGFloat
+    @State private var origin: CGFloat?
+    @State private var dragHeight: CGFloat = 0
+    @State private var vertical = false
+    @State private var moving = false
+    @State private var generation = 0
+
+    init(
+        initial: SkyTheme, first: Bool, paused: Bool = false, settings: @escaping () -> Void = {},
+        dismiss: @escaping () -> Void = {}, apply: @escaping (SkyTheme) -> Void
+    ) {
+        self.initial = initial
+        self.first = first
+        self.paused = paused
+        self.settings = settings
+        self.dismiss = dismiss
+        self.apply = apply
+        _target = State(initialValue: CGFloat(ThemeArc.index(initial)))
+    }
+
+    private var crystal: Bool {
+        finish ?? (initial.isRiver ? initial == .glass : rememberedGlass)
+    }
+
+    private func choice(_ position: CGFloat) -> SkyTheme {
+        let scene = ThemeArc.themes[ThemeArc.slot(Int(position.rounded()))]
+        return scene.isRiver && crystal ? .glass : scene
+    }
 
     var body: some View {
-        let pair = rotation.map(WheelGeometry.blend) ?? (from: initial, to: initial, fraction: 0)
-        let a = pair.from.isRiver ? river : pair.from
-        let b = pair.to.isRiver ? river : pair.to
-        // Keep the two weights additive so the paper never flashes through.
-        ZStack {
-            if let image = images[a], pair.fraction < 1 {
-                backdrop(image, for: a).id(a).opacity(images[b] == nil ? 1 : 1 - pair.fraction)
-            }
-            if let image = images[b], pair.fraction > 0 {
-                backdrop(image, for: b).id(b).opacity(images[a] == nil ? 1 : pair.fraction)
-                    .blendMode(.plusLighter)
+        GeometryReader { geo in
+            Presentation(position: target) { current in
+                stage(geo.size, at: current)
             }
         }
-        .compositingGroup()
-        .animation(reduced ? nil : .easeInOut(duration: 0.24), value: river)
-        .task(id: phase == .active) {
-            guard phase == .active else { return }
-            for theme in [initial] + SkyTheme.allCases where images[theme] == nil {
-                let image = await ThemeSelector.previewImage(theme)
-                guard !Task.isCancelled else { return }
-                images[theme] = image
-                if theme == initial { ready = true }
+        .ignoresSafeArea()
+        .onChange(of: preferences.automaticChange) {
+            guard !first, let scene = preferences.current else { return }
+            origin = nil
+            finish = scene.isRiver ? scene == .glass : nil
+            let distance = ThemeArc.delta(CGFloat(ThemeArc.index(scene)) - target)
+            select(target + distance, automatic: true)
+        }
+        .onDisappear {
+            preferences.previewDaylight = nil
+            SceneArt.discardStills()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) {
+            _ in
+            SceneArt.discardStills()
+        }
+        .accessibilityAction(.escape) { if !first { dismiss() } }
+    }
+
+    private func stage(_ size: CGSize, at current: CGFloat) -> some View {
+        let index = ThemeArc.slot(Int(current.rounded()))
+        let window = SceneArt.window(
+            at: current, crystal: crystal, dissolving: switchingSurface,
+            dragging: origin != nil && !vertical)
+        let mix = SceneMix(current)
+        let ink = SceneInk(night: mix.night)
+        let w = size.width, h = size.height
+        let entryY = h * 0.906
+        let gap = min(52, w * 0.116, h * 0.056)
+        let halfTitle = w * 0.085 / 2
+        let nameY = first ? entryY - 25 - halfTitle - gap : h * 0.899
+        let crest = nameY - halfTitle - gap - Fan(width: w).lowerEdge
+        let waterTop = h * 0.16
+        let waterBottom = first ? entryY - 28 : h * 0.96
+        return ZStack(alignment: .topLeading) {
+            dayPaper.mix(with: nightPaper, by: mix.night)
+            SkyBackground(
+                mix: mix, size: size, crystal: crystal, switchingSurface: switchingSurface,
+                running: !paused && !reduced && phase == .active
+            )
+            .allowsHitTesting(false)
+            .task(id: phase == .active ? Set(window) : []) {
+                guard phase == .active else { return }
+                await SceneArt.prepareNeighbors(window)
+            }
+            .onChange(of: phase) {
+                if phase == .background { SceneArt.discardStills() }
+            }
+            // While settings owns focus retain the plate, never a second
+            // title or a live row of buttons underneath the drawer.
+            if !paused {
+                ZStack(alignment: .topLeading) {
+                    Surface(mix: mix, size: size, crest: crest)
+                        .allowsHitTesting(false)
+                    Color.clear
+                        .frame(width: w, height: max(0, waterBottom - waterTop))
+                        .contentShape(Rectangle())
+                        .onTapGesture { changeRiver() }
+                        .offset(y: waterTop)
+                        .allowsHitTesting(index == 1 && !moving)
+                        .accessibilityHidden(true)
+                    Choices(position: current, crystal: crystal, width: w, nameY: nameY, crest: crest) { i in
+                        if i == 1 && index == 1 {
+                            changeRiver()
+                        } else {
+                            select(current + ThemeArc.delta(CGFloat(i) - current))
+                        }
+                    }
+                    .frame(width: w, height: h, alignment: .topLeading)
+                    if first {
+                        Button {
+                            apply(choice(target))
+                        } label: {
+                            EntryFace(night: mix.night)
+                        }
+                        .buttonStyle(QuietPress())
+                        .accessibilityIdentifier("theme.confirm")
+                        .accessibilityLabel("进入" + choice(target).title)
+                        .position(x: w / 2, y: entryY)
+                    } else {
+                        Button(action: dismiss) {
+                            Image(systemName: "xmark").font(.system(size: 19, weight: .light))
+                                .frame(width: 48, height: 48).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).sceneInk(ink)
+                        .accessibilityLabel("关闭").accessibilityIdentifier("theme.close")
+                        .position(x: w * 0.105, y: h * 0.11)
+                        Button(action: settings) {
+                            Color.white.frame(width: 24, height: 24).mask(JournalGlyph.gear)
+                                .frame(width: 48, height: 48).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).sceneInk(ink)
+                        .accessibilityLabel("设置").accessibilityIdentifier("theme.settings")
+                        .position(x: w * 0.895, y: h * 0.11)
+                    }
+                    Text(first ? "选择主题" : "主题")
+                        .tracking(3.5).font(.custom("STSongti-SC-Regular", size: 18))
+                        .sceneInk(ink).accessibilityAddTraits(.isHeader)
+                        .position(x: w / 2, y: h * 0.11)
+                }
+                .frame(width: w, height: h)
+                .contentShape(Rectangle())
+                .offset(y: dragHeight * 0.37)
+                .highPriorityGesture(swiping(width: w, at: current))
+                .transition(.opacity)
+            }
+        }
+        .frame(width: w, height: h).clipped()
+        .onChange(of: mix.night < 0.5, initial: true) { _, daylight in
+            preferences.previewDaylight = daylight
+        }
+        .sensoryFeedback(.selection, trigger: index)
+        .sensoryFeedback(.selection, trigger: crystal)
+    }
+
+    private func changeRiver() {
+        guard !moving, origin == nil, ThemeArc.slot(Int(target.rounded())) == 1 else { return }
+        surfaceChange += 1
+        let change = surfaceChange
+        let newGlass = !crystal
+        switchingSurface = true
+        withAnimation(.easeInOut(duration: reduced ? 0.12 : 0.58)) {
+            finish = newGlass
+        } completion: {
+            if change == surfaceChange { switchingSurface = false }
+        }
+        if !first { apply(newGlass ? .glass : .mist) }
+    }
+
+    private func swiping(width: CGFloat, at current: CGFloat) -> some Gesture {
+        let pitch = Fan(width: width).pitch
+        return DragGesture(minimumDistance: 8).onChanged { e in
+            if origin == nil {
+                generation += 1
+                origin = current
+                vertical = abs(e.translation.height) > abs(e.translation.width) * 1.45
+                moving = !vertical
+            }
+            if vertical {
+                if !first { dragHeight = min(180, max(0, e.translation.height)) }
+                return
+            }
+            let p = (origin ?? target) - e.translation.width / pitch
+            target = p - 0.032 * sin(p * 2 * CGFloat.pi)
+        }.onEnded { e in
+            origin = nil
+            if vertical {
+                if !first && dragHeight > 70 { dismiss() }
+                withAnimation(.easeOut(duration: reduced ? 0.12 : 0.27)) {
+                    dragHeight = 0
+                }
+                moving = false
+            } else {
+                let inertia = -(e.predictedEndTranslation.width - e.translation.width) * 0.21 / pitch
+                select(ThemeArc.destination(target, inertia: inertia))
             }
         }
     }
-
-    private func backdrop(_ image: UIImage, for theme: SkyTheme) -> some View {
-        let dark = scheme == .dark
-        let cloud = theme == .cloudDream
-        let sky = cloud || theme == .whiteNebula
-        let strength: Double = switch theme {
-        case .cloudDream: dark ? 0.34 : 0.50
-        case .whiteNebula: dark ? 0.35 : 0.42
-        case .mist, .glass: dark ? 0.38 : 0.37
-        case .fragments: dark ? 0.49 : 0.18
-        case .galaxy, .nebula: dark ? 0.40 : 0.18
+    private func select(_ n: CGFloat, automatic: Bool = false) {
+        let difference = abs(n - target)
+        generation += 1
+        let id = generation
+        let end = n.rounded()
+        if !first && !automatic { apply(choice(end)) }
+        if difference < 0.001 || reduced {
+            target = end
+            moving = false
+            return
         }
-        return GeometryReader { box in
-            Image(uiImage: image)
-                .renderingMode(.original).resizable().scaledToFill()
-                .frame(width: box.size.width, height: box.size.height,
-                       alignment: cloud ? .bottom : sky ? .top : .center)
-                .clipped()
+        moving = true
+        withAnimation(.timingCurve(0.32, 0.08, 0.39, 1, duration: min(0.75, 0.23 + Double(difference) * 0.28))) {
+            target = end
+        } completion: {
+            if generation == id { moving = false }
         }
-        .saturation(sky ? 1.42 : theme.isRiver ? 1.22 : 0.9)
-        .brightness(dark && theme.isDaylight ? -0.18 : 0)
-        .contrast(dark && sky ? 1.65 : theme.isRiver ? 1.20 : 1)
-        .opacity(strength)
     }
 }
 
-private struct DialButton: ButtonStyle {
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    @Environment(\.accessibilityReduceTransparency) private var opaque
+// The background and its glass share the same fractional position. This
+// keeps the edge and transmitted colour continuous while crossing midnight.
+private struct Surface: View {
+    let mix: SceneMix
+    let size: CGSize
+    let crest: CGFloat
 
-    func makeBody(configuration: Configuration) -> some View {
-        let down = configuration.isPressed
-        let dark = scheme == .dark
-        let shape = Capsule()
-        let glass: Glass = dark && !opaque ? .clear : .regular
-        let shade = dark ? Color.black : WritingInk.mist
-        let light = Color.white.opacity(dark ? 0.22 : 0.82)
-        return configuration.label
-            .background {
-                // Feather the glass alone so the type and the touch target stay intact.
-                shape.fill(LinearGradient(stops: [
-                    .init(color: light, location: 0),
-                    .init(color: light.opacity(0.23), location: 0.17),
-                    .init(color: .clear, location: 0.5),
-                    .init(color: shade.opacity(dark ? 0.08 : 0.05), location: 0.88),
-                    .init(color: light.opacity(0.30), location: 1)
-                ], startPoint: .top, endPoint: .bottom))
-                .glassEffect(glass, in: shape)
-                .opacity(opaque ? 1 : dark ? 0.91 : 0.81)
-                .mask { shape.inset(by: 0.75).fill(.white).blur(radius: 1.4) }
-                .shadow(color: shade.opacity(dark ? 0.21 : 0.14),
-                        radius: down ? 1.5 : 4, y: down ? 0.8 : 2.2)
+    private let cool = Color(red: 0.44, green: 0.60, blue: 0.71)
+    private let silver = Color(red: 0.83, green: 0.88, blue: 0.95)
+
+    var body: some View {
+        let r = Fan(width: size.width).radius
+        let cloud = mix.weight(5)
+        let night = mix.night
+        ZStack(alignment: .top) {
+            LinearGradient(
+                colors: [dayPaper.opacity(0.17 * (1 - night) - 0.13 * cloud), .clear],
+                startPoint: .top, endPoint: .bottom
+            ).frame(height: size.height * 0.26)
+            ZStack {
+                Circle().fill(.ultraThinMaterial)
+                    .environment(\.colorScheme, .light)
+                    .opacity(0.105)
+                Circle().fill(.clear).glassEffect(.clear, in: Circle())
+                    .environment(\.colorScheme, .light)
+                    .opacity(0.56)
+                Circle().fill(cool.opacity((1 - night) * 0.046))
+                Circle().fill(silver.opacity(night * 0.046))
+                Circle().fill(nightPaper.opacity(0.10 * night))
             }
-            .scaleEffect(down && !reduced ? 0.976 : 1)
-            .animation(reduced ? nil : .smooth(duration: down ? 0.14 : 0.26), value: down)
-            .sensoryFeedback(.selection, trigger: down) { _, pressed in pressed }
+            .frame(width: 2 * r, height: 2 * r)
+            // Let the scene reappear gradually at the lip of the lens.
+            .mask(
+                RadialGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black.opacity(0.87), location: 0.48),
+                        .init(color: .black.opacity(0.35), location: 0.77),
+                        .init(color: .clear, location: 1),
+                    ], center: .center, startRadius: r - 9, endRadius: r)
+            )
+            .overlay {
+                // A broad light roll with a pearly shoulder, no stroked contour.
+                Circle().fill(
+                    RadialGradient(
+                        stops: [
+                            .init(color: .white.opacity(0), location: 0),
+                            .init(color: .white.opacity(0.10), location: 0.29),
+                            .init(color: .white.opacity(0.45), location: 0.52),
+                            .init(color: .white, location: 0.64),
+                            .init(color: .white.opacity(0.48), location: 0.72),
+                            .init(color: .white.opacity(0), location: 0.85),
+                            .init(color: .white.opacity(0), location: 1),
+                        ], center: .center, startRadius: r - 17, endRadius: r + 6)
+                )
+                .frame(width: 2 * r + 12, height: 2 * r + 12)
+                .blur(radius: 0.65)
+                .opacity(0.24 - 0.08 * night)
+            }
+            .position(x: size.width / 2, y: crest + r)
+        }.frame(width: size.width, height: size.height, alignment: .top)
+    }
+}
+
+private struct SkyBackground: View {
+    let mix: SceneMix
+    let size: CGSize
+    let crystal: Bool
+    let switchingSurface: Bool
+    let running: Bool
+    @State private var waterClock = SceneLoop.SharedPhase()
+    var body: some View {
+        let blend = mix.advance
+        let first = mix.first, second = mix.second
+        // Identify the layers by scene, so crossing a detent doesn't reset a
+        // playing clip when it changes from the upper to the lower layer.
+        ZStack {
+            ForEach(0..<6) { i in
+                if i == first || (i == second && blend > 0.00001) {
+                    let front = i == second
+                    sky(i, dx: ((front ? 1 : 0) - blend) * 9)
+                        .opacity(front ? mix.progress : 1)
+                        .zIndex(front ? 1 : 0)
+                }
+            }
+        }.frame(width: size.width, height: size.height).clipped()
+    }
+    private func layer(_ i: Int) -> some View {
+        let art = SceneArt.all[i]
+        let water = i == 1 || i == 6
+        let visible = mix.weight(water ? 1 : i) > 0.03
+        let needed = !water || switchingSurface || crystal == (i == 6)
+        let play = running && visible && needed
+        return ZStack {
+            // Keep the container stable for a reversible dissolve, without
+            // decoding a full-screen still for the hidden side during a swipe.
+            if needed {
+                Image(uiImage: art.portrait).resizable().interpolation(.high).scaledToFill()
+                    .frame(width: size.width + 20, height: size.height, alignment: i == 0 ? .bottom : .center)
+                    .clipped()
+                    .previewLight(i)
+                    .transition(.identity)
+            }
+            if let url = art.movie {
+                SceneLoop(url: url, active: play, phase: water ? waterClock : nil, settled: !switchingSurface)
+                    .frame(width: size.width + 20, height: size.height)
+            }
+        }
+    }
+    private func sky(_ i: Int, dx: CGFloat) -> some View {
+        // Keep the water opaque underneath the facets throughout a dissolve.
+        // Fading both out and in at once exposes the white backing midway.
+        ZStack {
+            layer(i)
+            if i == 1 { layer(6).opacity(crystal ? 1 : 0) }
+        }
+        .frame(width: size.width + 20, height: size.height)
+        .offset(x: dx)
+    }
+}
+
+private struct Choices: View {
+    var position: CGFloat
+    let crystal: Bool
+    let width, nameY, crest: CGFloat
+    let action: (Int) -> Void
+    private func thumbnail(_ i: Int, size: CGSize) -> some View {
+        Image(uiImage: SceneArt.all[i].cut)
+            .resizable().interpolation(.high).scaledToFill()
+            .frame(width: size.width, height: size.height)
+            .previewLight(i)
+    }
+    var body: some View {
+        let selected = ThemeArc.slot(Int(position.rounded()))
+        let fan = Fan(width: width)
+        ZStack(alignment: .topLeading) {
+            ForEach(0..<6) { i in
+                let d = ThemeArc.delta(CGFloat(i) - position)
+                let focus = ease(1 - abs(d))
+                if abs(d) < 2.79 {
+                    let theta = fan.angle(d), r = fan.innerRadius + focus * fan.rise
+                    let x = width / 2 + r * sin(theta)
+                    let y = crest + fan.radius - r * cos(theta)
+                    let tileSize = fan.size(at: abs(d))
+                    let edge = ease(abs(d) - 1)
+                    let light = ThemeArc.themes[i].isDaylight
+                    let opacity =
+                        light
+                        ? 0.86 + 0.14 * focus - 0.075 * edge
+                        : 0.78 + 0.22 * focus - 0.15 * edge
+                    let shade =
+                        light
+                        ? Color(red: 0.09, green: 0.17, blue: 0.22).opacity(0.23 + 0.045 * focus)
+                        : Color.black.opacity(0.12 + 0.13 * focus)
+                    Button {
+                        action(i)
+                    } label: {
+                        ZStack {
+                            thumbnail(i, size: tileSize)
+                            if i == 1 { thumbnail(6, size: tileSize).opacity(crystal ? 1 : 0) }
+                        }
+                        .clipShape(Tile())
+                        .shadow(color: shade, radius: 5 + focus * 2, y: 3)
+                        .opacity(opacity * ease((2.78 - abs(d)) / 0.58))
+                        .frame(minHeight: 48).contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("theme." + (i == 1 ? "river" : ThemeArc.themes[i].rawValue))
+                    .accessibilityLabel(ThemeArc.themes[i].title)
+                    .accessibilityValue(i == 1 ? (crystal ? "琉璃" : "水纹") : "")
+                    .accessibilityHint(i == 1 && i == selected ? "轻点切换水纹与琉璃" : "")
+                    .accessibilityAddTraits(i == selected ? .isSelected : [])
+                    .buttonStyle(PreviewPress()).rotationEffect(.radians(theta)).position(x: x, y: y)
+                }
+            }
+            let distance = abs(position - position.rounded())
+            let selectedTheme = ThemeArc.themes[selected]
+            ThemeTitle(
+                name: selectedTheme.title, height: width * 0.085, ink: selectedTheme.isDaylight ? dayInk : moonInk
+            )
+            .opacity(0.285 + 0.715 * ease(1 - 2 * distance))
+            .position(x: width * 0.504, y: nameY).allowsHitTesting(false)
+        }
     }
 }

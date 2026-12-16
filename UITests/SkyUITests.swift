@@ -25,12 +25,12 @@ final class SkyUITests: XCTestCase {
         let river = name == "mist" || name == "glass"
         let button = wait(app.buttons["theme." + (river ? "river" : name)])
         XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 4))
-        button.tap()
+        if !button.isSelected { button.tap() }
         XCTAssertTrue(button.wait(for: \.isSelected, toEqual: true, timeout: 4))
         if river {
-            let finish = wait(app.buttons[name == "mist" ? "水纹" : "琉璃"])
-            if !finish.isSelected { finish.tap() }
-            XCTAssertTrue(finish.isSelected)
+            let finish = name == "mist" ? "水纹" : "琉璃"
+            if button.value as? String != finish { button.tap() }
+            XCTAssertEqual(button.value as? String, finish)
         }
         XCTAssertFalse(app.buttons["theme.confirm"].exists)
         wait(app.buttons["theme.close"]).tap()
@@ -51,7 +51,7 @@ final class SkyUITests: XCTestCase {
         else { XCTAssertLessThan(level, 100) }
     }
 
-    func testFirstWheelSnapsAndRemembersTheRiver() throws {
+    func testFirstArcSnapsAndRemembersTheRiver() throws {
         let app = try launch(firstVisit: true)
         let sky = app.descendants(matching: .any)["sky.surface"]
         let top = wait(app.buttons["theme.whiteNebula"])
@@ -74,35 +74,36 @@ final class SkyUITests: XCTestCase {
         XCTAssertEqual((left.midX + horizon.midX) / 2, anchor.midX, accuracy: 2)
         XCTAssertLessThan(anchor.midY, left.midY)
         XCTAssertGreaterThan(wait(app.buttons["theme.galaxy"]).frame.midY, left.midY)
-        let opposite = wait(app.buttons["theme.fragments"])
+        let opposite = app.buttons["theme.fragments"]
+        XCTAssertFalse(opposite.exists)
+        let entry = wait(app.buttons["theme.confirm"]).frame
         // Return across the last-to-first seam before reversing into the river.
-        for item in [opposite, cloud, top] {
-            item.tap()
+        for item in [app.buttons["theme.nebula"], opposite, app.buttons["theme.galaxy"], cloud, top] {
+            wait(item).tap()
             XCTAssertTrue(item.wait(for: \.isSelected, toEqual: true, timeout: 4))
             XCTAssertEqual(item.frame.midX, anchor.midX, accuracy: 2)
             XCTAssertEqual(item.frame.midY, anchor.midY, accuracy: 2)
             XCTAssertEqual(wait(app.staticTexts["theme.name"]).label, item.label)
+            XCTAssertEqual(app.buttons["theme.confirm"].frame, entry)
         }
         drag(next, to: top)
         XCTAssertTrue(next.wait(for: \.isSelected, toEqual: true, timeout: 4))
         XCTAssertEqual(next.frame.midX, anchor.midX, accuracy: 2)
         XCTAssertEqual(next.frame.midY, anchor.midY, accuracy: 2)
-        let water = wait(app.buttons["水纹"])
-        let glass = wait(app.buttons["琉璃"])
-        XCTAssertTrue(water.isSelected)
-        let leftSlot = water.frame, rightSlot = glass.frame
-        XCTAssertEqual(leftSlot.width, rightSlot.width, accuracy: 1)
-        XCTAssertGreaterThanOrEqual(leftSlot.height, 44)
         let title = wait(app.staticTexts["theme.name"]).frame
+        XCTAssertGreaterThan(anchor.width, 78)
         XCTAssertEqual(title.midX, anchor.midX, accuracy: 3)
-        XCTAssertLessThan(title.maxY, water.frame.minY)
-        XCTAssertLessThan(water.frame.maxY, app.buttons["theme.confirm"].frame.minY)
-        glass.tap()
-        XCTAssertTrue(glass.isSelected)
-        XCTAssertFalse(water.isSelected)
+        XCTAssertLessThan(title.maxY, entry.minY)
+        XCTAssertEqual(next.value as? String, "水纹")
+        let background = app.coordinate(withNormalizedOffset: CGVector(dx: 0.52, dy: 0.42))
+        background.tap()
+        XCTAssertEqual(next.value as? String, "琉璃")
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: title.midX, dy: title.midY)).tap()
+        XCTAssertEqual(next.value as? String, "水纹")
+        next.tap()
+        XCTAssertEqual(next.value as? String, "琉璃")
         XCTAssertEqual(wait(app.staticTexts["theme.name"]).frame, title)
-        XCTAssertEqual(water.frame, leftSlot)
-        XCTAssertEqual(glass.frame, rightSlot)
+        XCTAssertEqual(app.buttons["theme.confirm"].frame, entry)
         wait(app.buttons["theme.confirm"]).tap()
         wait(sky)
         app.terminate()
@@ -114,15 +115,14 @@ final class SkyUITests: XCTestCase {
         XCTAssertEqual(next.frame.midX, anchor.midX, accuracy: 2)
         XCTAssertLessThan(next.frame.midY, wait(top).frame.midY)
         XCTAssertEqual(top.frame.midY, wait(app.buttons["theme.nebula"]).frame.midY, accuracy: 2)
-        XCTAssertTrue(wait(glass).isSelected)
-        drag(glass, to: water)
-        XCTAssertTrue(water.wait(for: \.isSelected, toEqual: true, timeout: 4))
-        XCTAssertFalse(glass.isSelected)
+        XCTAssertEqual(next.value as? String, "琉璃")
+        next.tap()
+        XCTAssertEqual(next.value as? String, "水纹")
         wait(app.buttons["theme.close"]).tap()
         XCTAssertTrue(next.waitForNonExistence(timeout: 4))
         blank.tap()
         wait(app.buttons["sky.theme"]).tap()
-        XCTAssertTrue(wait(water).isSelected)
+        XCTAssertEqual(wait(next).value as? String, "水纹")
         let home = next.frame
         drag(top, to: next)
         XCTAssertTrue(top.wait(for: \.isSelected, toEqual: true, timeout: 4))
@@ -137,7 +137,7 @@ final class SkyUITests: XCTestCase {
         XCTAssertEqual(top.frame.midY, home.midY, accuracy: 2)
     }
 
-    func testSystemAppearanceUpdatesOpenWheelAndKeepsRiverTexture() throws {
+    func testSystemAppearanceUpdatesOpenArcAndKeepsRiverTexture() throws {
         let app = try launch()
         let device = XCUIDevice.shared
         let before = device.appearance
@@ -150,14 +150,16 @@ final class SkyUITests: XCTestCase {
         let top = night.frame
         let river = wait(app.buttons["theme.river"])
         river.tap()
-        wait(app.buttons["琉璃"]).tap()
+        XCTAssertTrue(river.wait(for: \.isSelected, toEqual: true, timeout: 4))
+        river.tap()
+        XCTAssertEqual(river.value as? String, "琉璃")
         // A manual light choice on a dark system must survive the switcher's
-        // two snapshots. Only a real system change should move the dial.
+        // two snapshots. Only a real system change should move the arc.
         device.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
         app.activate()
         XCTAssertTrue(wait(river).isSelected)
-        XCTAssertTrue(wait(app.buttons["琉璃"]).isSelected)
+        XCTAssertEqual(river.value as? String, "琉璃")
         device.appearance = .light
         device.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
@@ -178,7 +180,7 @@ final class SkyUITests: XCTestCase {
         button.tap()
         wait(app.buttons["settings.back"]).tap()
         XCTAssertTrue(wait(river).isSelected)
-        XCTAssertTrue(wait(app.buttons["琉璃"]).isSelected)
+        XCTAssertEqual(river.value as? String, "琉璃")
         XCTAssertEqual(river.frame.midY, top.midY, accuracy: 2)
         device.appearance = .dark
         XCTAssertTrue(night.wait(for: \.isSelected, toEqual: true, timeout: 4))
@@ -305,9 +307,8 @@ final class SkyUITests: XCTestCase {
         XCTAssertTrue(app.buttons["settings.back"].waitForNonExistence(timeout: 2))
         XCTAssertFalse(app.buttons["settings.fonts"].exists)
 
-        let handle = app.coordinate(withNormalizedOffset: .zero)
-            .withOffset(CGVector(dx: app.frame.midX, dy: gear.frame.midY - 16))
-        handle.press(forDuration: 0.08, thenDragTo: handle.withOffset(CGVector(dx: 0, dy: 135)))
+        let backdrop = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.36))
+        backdrop.press(forDuration: 0.08, thenDragTo: backdrop.withOffset(CGVector(dx: 0, dy: 135)))
         XCTAssertTrue(gear.waitForNonExistence(timeout: 4))
         wait(sky)
         blank.tap()

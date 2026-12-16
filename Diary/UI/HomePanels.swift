@@ -33,18 +33,18 @@ struct HomePanels: View {
             let entry: AnyTransition = reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity)
             ZStack(alignment: .bottom) {
                 if let panel {
-                    Color.black.opacity(0.32)
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture { dismiss() }
-                        .accessibilityHidden(true)
-                        .transition(.opacity)
                     switch panel {
                     case .themes:
                         ThemePanel(fingerGlow: $fingerGlow, book: book, busy: $busy,
                                    size: box.size, dismiss: dismiss)
-                            .transition(entry)
+                            .transition(.opacity)
                     case .search:
+                        Color.black.opacity(0.32)
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture { dismiss() }
+                            .accessibilityHidden(true)
+                            .transition(.opacity)
                         SearchPanel(store: book.store, size: box.size, dismiss: dismiss) { result in
                             dismiss()
                             book.perform { try await book.read(result.id, late: result.late) }
@@ -155,7 +155,6 @@ private struct ThemePanel: View {
     let dismiss: () -> Void
 
     @State private var inSettings = false
-    @State private var returning = false
     @State private var path = [Destination]()
     @State private var sizes: [Destination: CGFloat] = [:]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -163,39 +162,35 @@ private struct ThemePanel: View {
     var body: some View {
         let settingsHeight = min(size.height, (sizes[.settings] ?? 0) + handleHeight)
         let limit = path.last == .export ? max(560, settingsHeight) : nil
-        BottomDrawer(size: size, preferredHeight: contentHeight, compactLimit: limit,
-                     busy: busy, dismiss: dismiss, escape: back) {
-            // Keep the dial mounted while the form is measured.
-            Color.clear.overlay(alignment: .top) {
-                themes
-                    .frame(height: max(0, themesHeight - handleHeight))
-                    .animation(fade(entering: !inSettings)) { $0.opacity(inSettings ? 0 : 1) }
-                    .disabled(inSettings)
-                    .allowsHitTesting(!inSettings)
-                    .accessibilityHidden(inSettings)
-            }
-            .overlay(alignment: .top) {
-                if inSettings || returning {
+        ZStack(alignment: .bottom) {
+            // Keep the preview mounted when the settings drawer is open.
+            ThemeSelector(initial: preferences.current ?? .nebula, first: false, paused: inSettings,
+                          settings: { withAnimation(slide) { inSettings = true } },
+                          dismiss: dismiss, apply: preferences.choose)
+                .allowsHitTesting(!inSettings)
+                .accessibilityHidden(inSettings)
+            if inSettings {
+                Color.black.opacity(0.24)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { closeSettings() }
+                    .accessibilityHidden(true)
+                    .transition(.opacity)
+                BottomDrawer(size: size, preferredHeight: contentHeight, compactLimit: limit,
+                             busy: busy, dismiss: closeSettings, escape: back) {
                     SettingsHost(content: settings)
-                        // The navigation transition captures its entire viewport.
-                        // Keep the returning rows laid out behind shorter pages.
                         .frame(minHeight: max(0, settingsHeight - handleHeight), alignment: .top)
-                        .animation(fade(entering: inSettings)) { $0.opacity(inSettings ? 1 : 0) }
-                        .allowsHitTesting(inSettings)
-                        .accessibilityHidden(!inSettings)
-                        .transition(.asymmetric(insertion: .opacity.animation(fade(entering: true)), removal: .identity))
                 }
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom))
             }
-            .clipped()
         }
         .onChange(of: path) { _, current in
             sizes = sizes.filter { $0.key == .settings || current.contains($0.key) }
         }
     }
 
-    private func fade(entering: Bool) -> Animation {
-        if reduceMotion { return .easeOut(duration: 0.14) }
-        return entering ? .easeOut(duration: 0.21).delay(0.10) : .easeIn(duration: 0.13)
+    private var slide: Animation {
+        reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.36)
     }
 
     private var settings: some View {
@@ -213,25 +208,23 @@ private struct ThemePanel: View {
     }
 
     private func back() {
-        if !path.isEmpty { path.removeLast() }
-        else if inSettings {
-            // An outgoing NavigationStack freezes its old frame on removal.
-            // Keep it attached to the handle until the fade is complete.
-            withAnimation(fade(entering: false), completionCriteria: .removed) {
-                returning = true
-                inSettings = false
-            } completion: { returning = false }
-        }
-        else { dismiss() }
+        if path.isEmpty { closeSettings() }
+        else { path.removeLast() }
     }
 
-    private var themesHeight: CGFloat { min(size.height, 620, size.width + 163) }
+    private func closeSettings() {
+        guard !busy, inSettings else { return }
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        withAnimation(slide, completionCriteria: .removed) {
+            inSettings = false
+        } completion: {
+            if !inSettings { path = [] }
+        }
+    }
 
     private var contentHeight: CGFloat {
-        guard inSettings else { return themesHeight }
-        // Preserve the previous height until the incoming form has measured its rows.
         if let measured = sizes[path.last ?? .settings] ?? sizes[.settings] { return measured + handleHeight }
-        return themesHeight
+        return min(size.height, 565)
     }
 
     private func page(_ screen: Destination) -> some View {
@@ -255,25 +248,6 @@ private struct ThemePanel: View {
             return ceil(geometry.contentSize.height + geometry.contentInsets.top)
         } action: { _, measured in
             if measured > 0 { sizes[screen] = measured }
-        }
-    }
-
-    private var themes: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Button { dismiss() } label: { JournalGlyph.close }
-                    .accessibilityLabel("关闭").accessibilityIdentifier("theme.close")
-                Spacer()
-                Text("主题").font(.headline)
-                Spacer()
-                Button { inSettings = true } label: { JournalGlyph.gear }
-                    .accessibilityLabel("设置").accessibilityIdentifier("theme.settings")
-            }
-            .buttonStyle(JournalButtonStyle(resting: 0.92))
-            .padding(.horizontal, 20)
-            .padding(.vertical, 4)
-            ThemeSelector(initial: preferences.current ?? .nebula, first: false, apply: preferences.choose)
-                .id(preferences.automaticChange)
         }
     }
 }
@@ -319,7 +293,7 @@ private struct SettingsPanel: View {
                     .disabled(!themes.follows)
                     .accessibilityIdentifier("settings.shuffleThemes")
             } footer: {
-                Text(!themes.follows ? "保持当前主题，可随时转动轮盘更换。" :
+                Text(!themes.follows ? "保持当前主题，随时可以横滑或点选换景。" :
                      themes.shuffle ? "系统切换深浅色时，从对应的三款主题中随机选一款。" :
                      "深浅色分别记住上次手选的主题，未选过时随机选择。")
             }

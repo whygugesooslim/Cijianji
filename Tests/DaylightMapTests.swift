@@ -72,8 +72,8 @@ final class DaylightMapTests: XCTestCase {
         XCTAssertEqual(reopened.current, .glass)
     }
 
-    @MainActor func testSixNotchesKeepLightAndDarkOnOppositeSides() {
-        let arc = WheelGeometry.themes
+    @MainActor func testSixScenesShareContinuousTravelAndLighting() {
+        let arc = ThemeArc.themes
         XCTAssertEqual(arc.count, 6)
         XCTAssertEqual(arc[0], .whiteNebula)
         XCTAssertEqual([arc[5], arc[0], arc[1]], [.cloudDream, .whiteNebula, .mist])
@@ -89,32 +89,41 @@ final class DaylightMapTests: XCTestCase {
         for i in arc.indices {
             XCTAssertEqual(arc[i].title.count, 4)
             XCTAssertNotEqual(arc[i].isDaylight, arc[(i + 3) % arc.count].isDaylight)
-            let a = -CGFloat(i) * WheelGeometry.pitch
-            for j in arc.indices {
-                for start in [a, a - 0.43, a + 0.45, a + 7 * .pi] {
-                    let end = WheelGeometry.rotation(to: j, from: start)
-                    XCTAssertLessThanOrEqual(abs(start - end), .pi + 0.0001)
-                    XCTAssertEqual(WheelGeometry.wrap(end + CGFloat(j) * WheelGeometry.pitch), 0, accuracy: 0.0001)
-                    XCTAssertEqual(WheelGeometry.index(end), j)
-                }
-            }
+            XCTAssertEqual(ThemeArc.index(arc[i]), i)
             for turns in [-4, 0, 3] {
-                let start = a + CGFloat(turns) * 2 * .pi
-                let next = arc[(i + 1) % arc.count]
-                for (t, weight) in [(0.25, 0.15625), (0.5, 0.5), (0.75, 0.84375)] {
-                    let blend = WheelGeometry.blend(start - t * WheelGeometry.pitch)
-                    XCTAssertEqual(blend.from, arc[i])
-                    XCTAssertEqual(blend.to, next)
-                    XCTAssertEqual(blend.fraction, weight, accuracy: 0.0001)
+                let start = CGFloat(i + turns * arc.count)
+                for j in arc.indices {
+                    for point in [start, start - 0.43, start + 0.45] {
+                        let travel = ThemeArc.delta(CGFloat(j) - point)
+                        XCTAssertLessThanOrEqual(abs(travel), 3.0001)
+                        XCTAssertEqual(ThemeArc.slot(Int((point + travel).rounded())), j)
+                    }
                 }
+                let next = (i + 1) % arc.count
+                var previous = 0.0
+                for step in 0...40 {
+                    let fraction = CGFloat(step) / 40
+                    let mix = SceneMix(start + fraction)
+                    XCTAssertEqual(mix.weight(i) + mix.weight(next), 1, accuracy: 0.0001)
+                    let light = arc.indices.filter { arc[$0].isDaylight }.reduce(0) { $0 + mix.weight($1) }
+                    XCTAssertEqual(mix.night + light, 1, accuracy: 0.0001)
+                    XCTAssertEqual(mix.weight(i), SceneMix(start + 1 - fraction).weight(next), accuracy: 0.0001)
+                    XCTAssertGreaterThanOrEqual(mix.weight(next), previous)
+                    previous = mix.weight(next)
+                }
+                XCTAssertEqual(SceneMix(start + 0.5).weight(next), 0.5, accuracy: 0.0001)
                 for offset in [-0.47, 0.25, 0.49] {
-                    let stop = WheelGeometry.destination(start + offset * WheelGeometry.pitch, spin: 0)
-                    XCTAssertEqual(WheelGeometry.index(stop), i)
-                    XCTAssertEqual(stop, start, accuracy: 0.0001)
+                    XCTAssertEqual(ThemeArc.destination(start + offset, inertia: 0), start)
                 }
+                XCTAssertEqual(ThemeArc.destination(start + 0.2, inertia: 8), start + 1)
+                XCTAssertEqual(ThemeArc.destination(start - 0.2, inertia: -8), start - 1)
             }
         }
-        XCTAssertEqual(WheelGeometry.wrap(-2 * .pi + 0.02), 0.02, accuracy: 0.0001)
+        XCTAssertEqual(ThemeArc.index(.glass), ThemeArc.index(.mist))
+        let active = SceneArt.window(at: 0.99, crystal: false, dissolving: true, dragging: false)
+        XCTAssertTrue(active.contains(1) && active.contains(6))
+        let cloud = SceneArt.window(at: -1, crystal: true, dissolving: false, dragging: true)
+        XCTAssertEqual(Set(cloud), [0, 2, 3, 4, 5, 6])
     }
 
     @MainActor func testDaylightSharesPearlLetteringAndKeepsDateCentresLuminous() throws {

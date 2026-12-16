@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import UIKit
 import XCTest
 @testable import Diary
@@ -669,23 +670,28 @@ final class SkyTests: XCTestCase {
         XCTAssertNil(SkyArt(theme: .nebula, progress: stopped))
     }
 
-    @MainActor func testThemeDrawerDecodesEachBundledCover() async throws {
-        for theme in SkyTheme.allCases {
-            let cover = try XCTUnwrap(SkyThumbnail.load(theme)?.cgImage)
-            // The captured, illuminated fragment cover is exactly 2:1.
-            XCTAssertEqual(cover.width, theme == .fragments ? 760 : 768)
-            XCTAssertEqual(cover.height, 380)
-            let image = await ThemeSelector.previewImage(theme)
-            let portrait = try XCTUnwrap(image)
-            XCTAssertGreaterThan(portrait.size.height, portrait.size.width)
-            let preview = try XCTUnwrap(portrait.cgImage)
-            if theme == .cloudDream || theme == .whiteNebula {
-                XCTAssertGreaterThan(preview.height, preview.width * 2)
-                XCTAssertLessThanOrEqual(preview.height, 1800)
-                XCTAssertLessThanOrEqual(preview.width, 320)
+    @MainActor func testFullSizeArcPortraitsTilesAndSilentLoops() async throws {
+        defer { SceneArt.discardStills() }
+        XCTAssertEqual(SceneArt.all.count, SkyTheme.allCases.count)
+        for (index, art) in SceneArt.all.enumerated() {
+            let image = try XCTUnwrap(art.portrait.cgImage)
+            let cut = try XCTUnwrap(art.cut.cgImage)
+            XCTAssertEqual(image.width, 1440)
+            XCTAssertEqual(image.height, 3132)
+            XCTAssertEqual(cut.width, 480)
+            XCTAssertEqual(cut.height, 332)
+            if [1, 3, 6].contains(index) {
+                let movie = AVURLAsset(url: try XCTUnwrap(art.movie))
+                let duration = try await movie.load(.duration)
+                XCTAssertEqual(duration.seconds, 6, accuracy: 0.01)
+                let video = try await movie.loadTracks(withMediaType: .video)
+                let audio = try await movie.loadTracks(withMediaType: .audio)
+                XCTAssertTrue(audio.isEmpty)
+                let track = try XCTUnwrap(video.first)
+                let size = try await track.load(.naturalSize)
+                XCTAssertEqual(size, CGSize(width: image.width, height: image.height))
             } else {
-                XCTAssertEqual(preview.width, cover.width)
-                XCTAssertEqual(preview.height, cover.height)
+                XCTAssertNil(art.movie)
             }
         }
     }

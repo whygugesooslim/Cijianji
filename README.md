@@ -1,49 +1,87 @@
 # 此间集
 
-此间集是一款 iPhone 个人记录应用，支持文字、照片、录音和手绘。内容按天整理，默认保存在本机，离线可读写。
+此间集是一款 iPhone 个人记录应用。文字、照片、录音和手绘可以放在同一页，按天整理。记录默认保存在本机，离线也能读写。
 
-[下载与安装](https://github.com/whygugesooslim/Cijianji/releases/latest) · [操作演示](#基本操作) · [记录与排版](#记录与排版) · [六景预览](#主题与字体) · [从源码运行](#从源码运行) · [使用许可](#使用许可) · [开发者自述](#开发者自述)
+[下载与安装](https://github.com/whygugesooslim/Cijianji/releases/latest) · [操作演示](#基本操作) · [浅弧选景](#主题与字体) · [记录与排版](#记录与排版) · [从源码运行](#从源码运行) · [使用许可](#使用许可) · [开发者自述](#开发者自述)
 
-支持 iOS 26 及以上版本。发布页提供未签名的 iPhone 安装包和 Xcode 预编译工程。安装 IPA 需自行签名，步骤见随包说明。
+支持 iOS 26 及以上版本。[1.6.0 发布页](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.6.0)提供未签名的 iPhone 安装包和 Xcode 预编译工程。安装 IPA 需自行签名，步骤见随包说明。
 
-![此间集的六款主题，以及选景、书写、图文与录音、月览和年览界面](Screenshots/Cijianji.png)
+![此间集的首页、浅弧选景、书写与回读、图文与录音、月览和年览，以及六款主题](Screenshots/overview.webp)
 
-<sub>动图和截图使用演示内容，点击单张图片可放大查看。</sub>
+<sub>以下均为演示内容。点击动图或截图可放大查看。</sub>
 
 ## 基本操作
 
-首次打开时，转动轮盘选择主题，轻点「进入」。
+首次打开时，「天光初霁」居中。左右滑动屏幕，或轻点下方弧线上的缩略图，整屏画面会随之切换。选好主题，轻点「进入」。
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/6083ca9e961664017df1c9e8c56eea25bdf06dee/Demos/spread-to-write.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/6083ca9e961664017df1c9e8c56eea25bdf06dee/Demos/spread-to-write.webp" width="32%" alt="首页的两个指印向外分开，羽毛笔落下，画面切到一则正在书写的随笔"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/6083ca9e961664017df1c9e8c56eea25bdf06dee/Demos/pinch-calendar.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/6083ca9e961664017df1c9e8c56eea25bdf06dee/Demos/pinch-calendar.webp" width="32%" alt="在首页双指捏合查看当月的日期，再捏合查看一年的十二个月"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/6083ca9e961664017df1c9e8c56eea25bdf06dee/Demos/theme-wheel.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/6083ca9e961664017df1c9e8c56eea25bdf06dee/Demos/theme-wheel.webp" width="32%" alt="转动六景轮盘，从天光初霁切换到吉光片羽、云间朝暮，再回到天光初霁"></a>
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp" width="32%" alt="沿浅弧横滑，依次预览天光初霁、一川入梦、星海拾遗、吉光片羽、银汉无声和云间朝暮"></a>
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp" width="32%" alt="首页上的两个指印向外分开，羽毛笔落下，画面切到随笔书写页"></a>
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp" width="32%" alt="在首页捏合查看当月日期，再捏合查看全年十二个月"></a>
   <br>
-  <sub>双指展开书写　·　捏合查看月览和年览　·　转动轮盘切换主题</sub>
+  <sub>横滑选景　·　双指展开书写　·　双指捏合查看月览和年览</sub>
 </p>
 
 | 功能 | 操作 |
 | --- | --- |
-| 书写与续写 | 在首页双指向外展开。内容自动保存。轻点「完成」回读，轻点羽毛笔续写。 |
-| 翻阅 | 拖动首页浏览，轻点有记录的位置打开一篇。也可按住空白处，滑到亮起的位置松手。阅读时左右滑动换篇。 |
-| 按日期查找 | 在首页双指捏合进入月览，再捏合进入年览。点选月份和日期，定位到某一天。 |
+| 书写与续写 | 在首页双指向外展开即可书写。内容自动保存。轻点「完成」回读，轻点羽毛笔续写。 |
+| 翻阅 | 拖动首页浏览，轻点有记录的位置打开一篇。也可以按住空白处，滑到亮起的位置松手。阅读时左右滑动换篇。 |
+| 按日期查找 | 在首页双指捏合进入月览，再捏合进入年览。依次点选月份和日期，回到那一天。 |
 | 搜索与随机回看 | 轻点首页空白处，选「搜索」查找正文和图注，或选「随机回看」打开一篇记录。 |
-| 主题与设置 | 轻点首页空白处，选「主题」切换场景。轻点主题页右上角的齿轮进入设置。 |
+| 换景与设置 | 轻点首页空白处，选「主题」。换景后向下滑动或轻点左上角的关闭按钮返回首页。右上角的齿轮可打开设置。 |
 
 <details>
-<summary>选景、月览和年览截图 · 动图说明</summary>
+<summary>按日期翻阅 · 月览和年览截图</summary>
 
 <p align="center">
-  <a href="Screenshots/theme-wheel.webp"><img src="Screenshots/theme-wheel.webp" width="32%" alt="首次选景时的六景轮盘"></a>
-  <a href="Screenshots/month.webp"><img src="Screenshots/month.webp" width="32%" alt="月览中的日期分布"></a>
-  <a href="Screenshots/year.webp"><img src="Screenshots/year.webp" width="32%" alt="年览中的月份分布"></a>
+  <a href="Screenshots/month.webp"><img src="Screenshots/month.webp" width="40%" alt="月览中的日期分布"></a>
+  <a href="Screenshots/year.webp"><img src="Screenshots/year.webp" width="40%" alt="年览中的月份分布"></a>
   <br>
-  <sub>首次选景　·　月览　·　年览</sub>
+  <sub>月览看日期　·　年览看月份</sub>
 </p>
 
-<sub>书写演示由首页的手势引导与随笔截图剪辑而成。月览和年览录屏中的蓝色、金色圆点用来标示捏合方向。</sub>
+<sub>书写演示由首页手势引导和随笔截图剪辑而成。月览和年览录屏中的蓝色、金色圆点标示双指捏合的方向。</sub>
 
 </details>
+
+## 主题与字体
+
+**浅弧选景**　从 1.6.0 起，六款主题沿屏幕下方的浅弧循环排列。滑动时，整屏背景随手势渐变，题字和按钮也随之变换明暗。从首页打开「主题」时，当前主题会居中显示。换景后，缩略图一停稳，选择就会自动保存。
+
+**水纹与琉璃**　选中「一川入梦」后，再轻点水面、居中的缩略图或主题名称，就能在两种水面之间切换。水纹的波光连成一片，琉璃则呈现细小的彩色切面。
+
+<p align="center">
+  <a href="Screenshots/theme-arc.webp"><img src="Screenshots/theme-arc.webp" width="32%" alt="首次选景时，天光初霁的缩略图位于浅弧正中"></a>
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp" width="32%" alt="一川入梦的水面从连续的波纹渐变为彩色琉璃切面"></a>
+  <a href="Screenshots/theme-fragments.webp"><img src="Screenshots/theme-fragments.webp" width="32%" alt="选中吉光片羽时，选景背景、题字和进入按钮随之转为深色主题"></a>
+  <br>
+  <sub>天光初霁　·　一川入梦的水纹与琉璃　·　吉光片羽</sub>
+</p>
+
+「云间朝暮」会根据当天第一次落笔的时间调整光色。开启「跟随系统切换主题」后，应用会分别记住上次手选的浅色和深色主题。开启「每次随机」，系统切换深浅色时会从对应的三款主题中随机选择。
+
+<details>
+<summary>查看六款主题的首页实景</summary>
+
+<p align="center">
+  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="天光初霁的白色星云与记录光点"></a>
+  <a href="Screenshots/clouds.webp"><img src="Screenshots/clouds.webp" width="32%" alt="云间朝暮的云层与光隙"></a>
+  <a href="Screenshots/river.webp"><img src="Screenshots/river.webp" width="32%" alt="一川入梦的水面与波光"></a>
+  <br>
+  <sub>天光初霁　·　云间朝暮　·　一川入梦</sub>
+</p>
+
+<p align="center">
+  <a href="Screenshots/starlight.webp"><img src="Screenshots/starlight.webp" width="32%" alt="星海拾遗的深色星云"></a>
+  <a href="Screenshots/milky-way.webp"><img src="Screenshots/milky-way.webp" width="32%" alt="银汉无声的银河与星光"></a>
+  <a href="Screenshots/fragments.webp"><img src="Screenshots/fragments.webp" width="32%" alt="吉光片羽的明亮碎片"></a>
+  <br>
+  <sub>星海拾遗　·　银汉无声　·　吉光片羽</sub>
+</p>
+
+</details>
+
+在「设置」中打开「正文字体」，可以对照样张，在原版、手写楷体、宋体和细苹方之间切换。
 
 ## 记录与排版
 
@@ -83,37 +121,6 @@
 
 **长按「完成」直到进度环走满，整篇会永久封存，无法再修改或删除。** 提前松手或滑出按钮可取消。
 
-### 主题与字体
-
-六款主题分为浅色和深色两组。跟随系统切换深浅色时，可分别保留上次选择的主题，也可开启「每次随机」。
-
-<p align="center">
-  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="天光初霁的白色星云与记录光点"></a>
-  <a href="Screenshots/clouds.webp"><img src="Screenshots/clouds.webp" width="32%" alt="云间朝暮的云层与光隙"></a>
-  <a href="Screenshots/river.webp"><img src="Screenshots/river.webp" width="32%" alt="一川入梦的水面与波光"></a>
-  <br>
-  <sub>天光初霁　·　云间朝暮　·　一川入梦</sub>
-</p>
-
-<p align="center">
-  <a href="Screenshots/starlight.webp"><img src="Screenshots/starlight.webp" width="32%" alt="星海拾遗的深色星云"></a>
-  <a href="Screenshots/milky-way.webp"><img src="Screenshots/milky-way.webp" width="32%" alt="银汉无声的银河与星光"></a>
-  <a href="Screenshots/fragments.webp"><img src="Screenshots/fragments.webp" width="32%" alt="吉光片羽的明亮碎片"></a>
-  <br>
-  <sub>星海拾遗　·　银汉无声　·　吉光片羽</sub>
-</p>
-
-「云间朝暮」根据当天首次落笔的时间调整光色。「一川入梦」可在水纹与琉璃之间切换。设置中的「正文字体」提供原版、手写楷体、宋体和细苹方四种选项。
-
-<details>
-<summary>1.5.2 界面细节 · 主题轮盘与分段选择</summary>
-
-<p align="center">
-  <a href="Screenshots/controls.webp"><img src="Screenshots/controls.webp" width="88%" alt="1.5.2 浅色与深色轮盘、段落样式、密码类型、备份与恢复和导出范围"></a>
-</p>
-
-</details>
-
 ## 隐私、备份与导出
 
 - **应用锁**　开启后，锁屏立即上锁。切到后台会先遮挡内容，满一分钟后上锁。解锁需要面容 ID 和独立密码。恢复密钥只显示一次，请单独保管。
@@ -123,7 +130,7 @@
 
 ## 从源码运行
 
-项目使用 Swift 6 和 Xcode 26.3。
+项目使用 Swift 6 和 Xcode 26.3。首次构建时，`Diary` 方案会自动运行[选景素材生成脚本](Tools/Scenery/bake.sh)，在本机生成全屏背景、缩略图和三段无声动画。生成过程需要 Metal 支持，素材和相关代码没有变化时会复用本地缓存。
 
 1. 打开 [Diary.xcodeproj](Diary.xcodeproj)，选择 `Diary` 方案和 iPhone 模拟器，按 `⌘R` 运行。
 2. 在真机上运行时，先将项目构建设置中的 `DIARY_BUNDLE_ID` 改为自己的唯一标识，再在 Diary 目标的 Signing & Capabilities 中选择开发团队。

@@ -22,7 +22,7 @@
 		};
 		DA7A00000000000000000002 = {
 			isa = PBXGroup;
-			children = (DA7A00000000000000000021, DA7A00000000000000000022, DA7A00000000000000000023, DA7A00000000000000000004, DA7A00000000000000000005, DA7A00000000000000000003,);
+			children = (DA7A00000000000000000021, DA7A00000000000000000022, DA7A00000000000000000023, DA7A00000000000000001999, DA7A00000000000000000004, DA7A00000000000000000005, DA7A00000000000000000003,);
 			sourceTree = "<group>";
 		};
 		DA7A00000000000000000003 = {
@@ -85,10 +85,87 @@
 			files = ();
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		DA7A00000000000000003000 /* ArcCloud.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002000 /* ArcCloud.jpg */; };
+		DA7A00000000000000003001 /* ArcCloudTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002001 /* ArcCloudTile.jpg */; };
+		DA7A00000000000000003002 /* ArcCrystal.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002002 /* ArcCrystal.jpg */; };
+		DA7A00000000000000003003 /* ArcCrystal.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002003 /* ArcCrystal.mp4 */; };
+		DA7A00000000000000003004 /* ArcCrystalTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002004 /* ArcCrystalTile.jpg */; };
+		DA7A00000000000000003005 /* ArcFragments.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002005 /* ArcFragments.jpg */; };
+		DA7A00000000000000003006 /* ArcFragments.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002006 /* ArcFragments.mp4 */; };
+		DA7A00000000000000003007 /* ArcFragmentsTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002007 /* ArcFragmentsTile.jpg */; };
+		DA7A00000000000000003008 /* ArcGalaxy.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002008 /* ArcGalaxy.jpg */; };
+		DA7A00000000000000003009 /* ArcGalaxyTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002009 /* ArcGalaxyTile.jpg */; };
+		DA7A00000000000000003010 /* ArcNebula.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002010 /* ArcNebula.jpg */; };
+		DA7A00000000000000003011 /* ArcNebulaTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002011 /* ArcNebulaTile.jpg */; };
+		DA7A00000000000000003012 /* ArcStarlight.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002012 /* ArcStarlight.jpg */; };
+		DA7A00000000000000003013 /* ArcStarlightTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002013 /* ArcStarlightTile.jpg */; };
+		DA7A00000000000000003014 /* ArcWater.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002014 /* ArcWater.jpg */; };
+		DA7A00000000000000003015 /* ArcWater.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002015 /* ArcWater.mp4 */; };
+		DA7A00000000000000003016 /* ArcWaterTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002016 /* ArcWaterTile.jpg */; };
+		DA7A00000000000000002000 /* ArcCloud.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcCloud.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002001 /* ArcCloudTile.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcCloudTile.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002002 /* ArcCrystal.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcCrystal.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002003 /* ArcCrystal.mp4 */ = {isa = PBXFileReference; lastKnownFileType = video.mp4; path = ArcCrystal.mp4; sourceTree = "<group>"; };
+		DA7A00000000000000002004 /* ArcCrystalTile.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcCrystalTile.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002005 /* ArcFragments.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcFragments.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002006 /* ArcFragments.mp4 */ = {isa = PBXFileReference; lastKnownFileType = video.mp4; path = ArcFragments.mp4; sourceTree = "<group>"; };
+		DA7A00000000000000002007 /* ArcFragmentsTile.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcFragmentsTile.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002008 /* ArcGalaxy.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcGalaxy.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002009 /* ArcGalaxyTile.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcGalaxyTile.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002010 /* ArcNebula.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcNebula.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002011 /* ArcNebulaTile.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcNebulaTile.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002012 /* ArcStarlight.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcStarlight.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002013 /* ArcStarlightTile.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcStarlightTile.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002014 /* ArcWater.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcWater.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000002015 /* ArcWater.mp4 */ = {isa = PBXFileReference; lastKnownFileType = video.mp4; path = ArcWater.mp4; sourceTree = "<group>"; };
+		DA7A00000000000000002016 /* ArcWaterTile.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcWaterTile.jpg; sourceTree = "<group>"; };
+		DA7A00000000000000001999 = {
+			isa = PBXGroup;
+			children = (
+				DA7A00000000000000002000 /* ArcCloud.jpg */,
+				DA7A00000000000000002001 /* ArcCloudTile.jpg */,
+				DA7A00000000000000002002 /* ArcCrystal.jpg */,
+				DA7A00000000000000002003 /* ArcCrystal.mp4 */,
+				DA7A00000000000000002004 /* ArcCrystalTile.jpg */,
+				DA7A00000000000000002005 /* ArcFragments.jpg */,
+				DA7A00000000000000002006 /* ArcFragments.mp4 */,
+				DA7A00000000000000002007 /* ArcFragmentsTile.jpg */,
+				DA7A00000000000000002008 /* ArcGalaxy.jpg */,
+				DA7A00000000000000002009 /* ArcGalaxyTile.jpg */,
+				DA7A00000000000000002010 /* ArcNebula.jpg */,
+				DA7A00000000000000002011 /* ArcNebulaTile.jpg */,
+				DA7A00000000000000002012 /* ArcStarlight.jpg */,
+				DA7A00000000000000002013 /* ArcStarlightTile.jpg */,
+				DA7A00000000000000002014 /* ArcWater.jpg */,
+				DA7A00000000000000002015 /* ArcWater.mp4 */,
+				DA7A00000000000000002016 /* ArcWaterTile.jpg */,
+			);
+			name = Scenery;
+			path = .build/Diary/Scenery;
+			sourceTree = SOURCE_ROOT;
+		};
 		DA7A00000000000000000061 = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (
+				DA7A00000000000000003000 /* ArcCloud.jpg in Resources */,
+				DA7A00000000000000003001 /* ArcCloudTile.jpg in Resources */,
+				DA7A00000000000000003002 /* ArcCrystal.jpg in Resources */,
+				DA7A00000000000000003003 /* ArcCrystal.mp4 in Resources */,
+				DA7A00000000000000003004 /* ArcCrystalTile.jpg in Resources */,
+				DA7A00000000000000003005 /* ArcFragments.jpg in Resources */,
+				DA7A00000000000000003006 /* ArcFragments.mp4 in Resources */,
+				DA7A00000000000000003007 /* ArcFragmentsTile.jpg in Resources */,
+				DA7A00000000000000003008 /* ArcGalaxy.jpg in Resources */,
+				DA7A00000000000000003009 /* ArcGalaxyTile.jpg in Resources */,
+				DA7A00000000000000003010 /* ArcNebula.jpg in Resources */,
+				DA7A00000000000000003011 /* ArcNebulaTile.jpg in Resources */,
+				DA7A00000000000000003012 /* ArcStarlight.jpg in Resources */,
+				DA7A00000000000000003013 /* ArcStarlightTile.jpg in Resources */,
+				DA7A00000000000000003014 /* ArcWater.jpg in Resources */,
+				DA7A00000000000000003015 /* ArcWater.mp4 in Resources */,
+				DA7A00000000000000003016 /* ArcWaterTile.jpg in Resources */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		DA7A00000000000000000012 = {
@@ -283,8 +360,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = NO;
-				CURRENT_PROJECT_VERSION = 23;
-				MARKETING_VERSION = 1.5.2;
+				CURRENT_PROJECT_VERSION = 24;
+				MARKETING_VERSION = 1.6.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Diary/Sky/SkyBridge.h";
@@ -302,8 +379,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = NO;
-				CURRENT_PROJECT_VERSION = 23;
-				MARKETING_VERSION = 1.5.2;
+				CURRENT_PROJECT_VERSION = 24;
+				MARKETING_VERSION = 1.6.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Diary/Sky/SkyBridge.h";
@@ -327,8 +404,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 23;
-				MARKETING_VERSION = 1.5.2;
+				CURRENT_PROJECT_VERSION = 24;
+				MARKETING_VERSION = 1.6.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).tests";
 				BUNDLE_LOADER = "$(TEST_HOST)";
@@ -343,8 +420,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 23;
-				MARKETING_VERSION = 1.5.2;
+				CURRENT_PROJECT_VERSION = 24;
+				MARKETING_VERSION = 1.6.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).tests";
 				BUNDLE_LOADER = "$(TEST_HOST)";
@@ -365,8 +442,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 23;
-				MARKETING_VERSION = 1.5.2;
+				CURRENT_PROJECT_VERSION = 24;
+				MARKETING_VERSION = 1.6.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).uitests";
 				TEST_TARGET_NAME = Diary;
@@ -380,8 +457,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 23;
-				MARKETING_VERSION = 1.5.2;
+				CURRENT_PROJECT_VERSION = 24;
+				MARKETING_VERSION = 1.6.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).uitests";
 				TEST_TARGET_NAME = Diary;

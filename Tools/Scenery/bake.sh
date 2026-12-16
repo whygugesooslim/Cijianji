@@ -1,0 +1,36 @@
+#!/bin/sh
+# Invocation from Xcode, make covers and trial packaging. Only Apple tools
+# are needed. A successful render is reusable across simulator/device builds.
+set -eu
+root=$(cd "$(dirname "$0")/../.." && pwd)
+sky="$root/Diary/Sky"
+art="$root/Tools/Scenery"
+cache="$root/.build/Diary/Scenery"
+mkdir -p "$cache"
+cd "$root"
+inputs="Diary/Sky/SkyPaint.c Diary/Sky/SkyBrush.h Diary/Sky/SkyBridge.h Diary/Sky/WaterLight.swift"
+hash=$(/usr/bin/shasum -a 256 $inputs Tools/Scenery/* | /usr/bin/shasum -a 256 | cut -d ' ' -f1)
+valid() {
+  test -f "$cache/version" && test "$(cat "$cache/version")" = "$hash" || return 1
+  for key in Cloud Starlight Galaxy Nebula Water Crystal Fragments; do
+    test -s "$cache/Arc$key.jpg" && test -s "$cache/Arc${key}Tile.jpg" || return 1
+  done
+  for key in Water Crystal Fragments; do test -s "$cache/Arc$key.mp4" || return 1; done
+}
+if ! valid; then
+  stage=$(mktemp -d "$cache/Render.XXXXXXXX")
+  trap 'cd "$root"; /usr/bin/python3 -B -c "import sys,shutil;shutil.rmtree(sys.argv[1])" "$stage"' EXIT
+  cd "$stage"
+  # Use a short relative temp path for swift-driver in a non-ASCII checkout.
+  export TMPDIR=./ SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+  export CLANG_MODULE_CACHE_PATH="$stage/Modules" SWIFT_MODULE_CACHE_PATH="$stage/Modules"
+  unset IPHONEOS_DEPLOYMENT_TARGET MACOSX_DEPLOYMENT_TARGET
+  xcrun --sdk macosx clang -O3 -fblocks -c "$sky/SkyPaint.c" -o SkyPaint.o
+  xcrun --sdk macosx clang++ -std=c++17 -O3 -fblocks -I "$sky" -c "$art/Fragments.cpp" "$art/Prism.cpp"
+  xcrun --sdk macosx swiftc -parse-as-library -O -I "$sky" -sdk "$SDKROOT" -import-objc-header "$art/Art.h" \
+    "$art/Bake.swift" "$sky/WaterLight.swift" SkyPaint.o Prism.o Fragments.o -lc++ -o Render
+  ./Render "$art" "$stage"
+  mv Arc*.jpg Arc*.mp4 "$cache"
+  echo "$hash" > "$cache/version"
+  valid
+fi

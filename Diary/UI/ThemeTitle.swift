@@ -4,16 +4,16 @@ import SwiftUI
 /// closed stroke on a 100-unit square. Overlaps keep their ink at crossings.
 struct ThemeTitle: View {
     let name: String
-    let first: Bool
+    let height: CGFloat
+    let ink: Color
 
     var body: some View {
-        let height: CGFloat = first ? 38 : 32
         Canvas { context, size in
             let unit = size.height / 100
             context.scaleBy(x: unit, y: unit)
             for character in name {
                 for stroke in Self.letters[character] ?? [] {
-                    context.fill(stroke, with: .color(WritingInk.moon))
+                    context.fill(stroke, with: .color(ink))
                 }
                 context.translateBy(x: 110, y: 0)
             }

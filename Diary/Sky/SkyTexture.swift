@@ -386,20 +386,3 @@ struct SkyBackdrop: View {
         }
     }
 }
-
-/// Only the dial uses these small landscape crops.
-enum SkyThumbnail {
-    nonisolated static func load(_ theme: SkyTheme) -> UIImage? {
-        let name = switch theme {
-        case .nebula: "NebulaCover.jpg"
-        case .galaxy: "GalaxyCover.jpg"
-        case .fragments: "FragmentsCover.jpg"
-        case .glass: "GlassCover.jpg"
-        case .mist: "MistCover.jpg"
-        case .whiteNebula: "StarlightCover.jpg"
-        case .cloudDream: "CloudCover.jpg"
-        }
-        guard let file = Bundle.main.url(forResource: name, withExtension: nil) else { return nil }
-        return UIImage(contentsOfFile: file.path)
-    }
-}
