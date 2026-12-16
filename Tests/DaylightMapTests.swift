@@ -231,8 +231,8 @@ final class DaylightMapTests: XCTestCase {
             let map = DaylightMap(.cloudDream, seed: seed)
             for i in old.entries.indices {
                 let id = old.entries[i].opening
-                let p = old.suggested(i, theme: .cloudDream, seed: seed)
-                XCTAssertEqual(p, new.suggested(i + 1, theme: .cloudDream, seed: seed))
+                let p = old.suggested(i, theme: .cloudDream)
+                XCTAssertEqual(p, new.suggested(i + 1, theme: .cloudDream))
                 let part = map.bank(id / 5)
                 let crease = CloudOpening.all[part.slot(id % 5)]
                 XCTAssertEqual(old.entries[i].cloudTone, crease.tone)

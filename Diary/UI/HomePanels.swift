@@ -473,7 +473,7 @@ private struct SearchPanel: View {
             }
             // Keep the previous rows in place during typing, but never open stale results.
             do {
-                try await Task.sleep(for: .milliseconds(160))
+                try await Task.sleep(for: .milliseconds(80))
                 let found = try await store.matches(text)
                 try Task.checkCancellation()
                 error = nil

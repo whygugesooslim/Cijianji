@@ -29,7 +29,7 @@ private struct Waveform: View {
     }
 }
 
-/// A single deck per page prevents overlapping playback. It never holds decoded recordings in memory.
+/// Encrypted clips stay in memory as compressed audio until pause. No playback file on disk.
 @MainActor @Observable
 final class DiaryPlayback {
     private var player: AVAudioPlayer?
@@ -45,7 +45,12 @@ final class DiaryPlayback {
         stop()
         do {
             let session = AVAudioSession.sharedInstance()
-            let loaded = try AVAudioPlayer(contentsOf: vault.url(for: file))
+            let loaded: AVAudioPlayer
+            if try vault.session.read() == nil {
+                loaded = try AVAudioPlayer(contentsOf: vault.url(for: file))
+            } else {
+                loaded = try AVAudioPlayer(data: vault.load(file))
+            }
             player = loaded
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
@@ -315,13 +320,17 @@ struct RecordSheet: View {
             if recorder == nil {
                 let destination = try vault.temporaryURL(extension: "m4a")
                 url = destination
-                recorder = try AVAudioRecorder(url: destination, settings: [
+                let audio = try AVAudioRecorder(url: destination, settings: [
                     AVFormatIDKey: kAudioFormatMPEG4AAC,
                     AVSampleRateKey: 44100,
                     AVNumberOfChannelsKey: 1,
                     AVEncoderBitRateKey: 96000
                 ])
-                recorder?.isMeteringEnabled = true
+                guard audio.prepareToRecord() else { throw CocoaError(.fileWriteUnknown) }
+                try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete],
+                                                       ofItemAtPath: destination.path)
+                audio.isMeteringEnabled = true
+                recorder = audio
             }
             guard recorder?.record() == true else { throw CocoaError(.fileWriteUnknown) }
             if start == nil {
@@ -343,8 +352,7 @@ struct RecordSheet: View {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    // Resolve the draft synchronously before the scene can be suspended. Moving the
-    // completed recording does not read the whole clip or wait on a detached task.
+    // Commit in bounded chunks before the scene can be suspended.
     private func finish(discard: Bool = false) {
         guard let url else { return }
         if recording { pause() }

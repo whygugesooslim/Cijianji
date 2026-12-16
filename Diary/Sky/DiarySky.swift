@@ -36,6 +36,46 @@ private struct SkyHost: UIViewRepresentable {
     static func dismantleUIView(_ view: SkySurface, coordinator: ()) { view.stop() }
 }
 
+/// Vertical travel in screen heights. Lifting at the same point or paging
+/// with VoiceOver moves the viewport without contributing a velocity sample.
+struct SkyScroll {
+    var position: CGFloat = 0
+    private var velocity: CGFloat = 0
+    private var direction: CGFloat = 1
+    var fast: Bool { abs(velocity) > 0.1 }
+
+    mutating func stop() { velocity = 0 }
+
+    mutating func move(to value: CGFloat, in timeline: SkyTimeline, sample: TimeInterval? = nil) {
+        let next = timeline.entries.isEmpty ? value : max(-0.32, min(timeline.last + 1.04, value))
+        if let sample {
+            let speed = (next - position) / max(0.008, sample)
+            velocity = max(-1.9, min(1.9, velocity * 0.65 + speed * 0.35))
+        }
+        position = next
+    }
+
+    /// Return true only on the frame that can drop back to the idle refresh rate.
+    mutating func advance(_ dt: CGFloat, theme: SkyTheme, in timeline: SkyTimeline) -> Bool {
+        let drift: CGFloat = switch theme {
+        case .nebula: 0.0044
+        case .galaxy: 0.0073
+        case .fragments: 0.011
+        case .glass, .mist: 0.0085
+        case .whiteNebula: 0.0068
+        case .cloudDream: 0.0054
+        }
+        if !timeline.entries.isEmpty {
+            if position > timeline.last + 0.17 { direction = -1 }
+            if position < -0.18 { direction = 1 }
+        }
+        let wasFast = fast
+        move(to: position + dt * (velocity + direction * drift), in: timeline)
+        velocity *= exp(-dt * 4.9)
+        return wasFast && !fast
+    }
+}
+
 @MainActor
 private final class SkyClock {
     weak var surface: SkySurface?
@@ -71,9 +111,7 @@ private final class SkySurface: UIView {
     private var zoom = SkyZoom()
     private var level: SkyLevel { zoom.level }
     private var focus: Int?
-    private var scroll: CGFloat = 0
-    private var velocity: CGFloat = 0
-    private var direction: CGFloat = 1
+    private var scroll = SkyScroll()
     private var swipe: CGFloat = 0
     private var spots: [SkySpot] = []
     private var touched: Int?
@@ -123,33 +161,31 @@ private final class SkySurface: UIView {
     required init?(coder: NSCoder) { nil }
 
     private func position(at day: Day?) {
-        loader?.cancel()
-        loader = nil
-        stopRefill()
+        stopLoading()
         route = nil
         zoom.settle(level, motion: false)
         focus = timeline.focus(day?.date(in: .gmt))
-        scroll = focus.map { timeline.entries[$0].distance } ?? 0
+        scroll.position = focus.map { timeline.entries[$0].distance } ?? 0
         if focus == 0 {
             let start: CGFloat = content.theme.isDaylight ? 0.26 : 0.22
-            scroll += min(start, max(0, timeline.last - 0.28) * 0.64)
+            scroll.position += min(start, max(0, timeline.last - 0.28) * 0.64)
         }
-        velocity = 0
-        touched = nil
+        resetContact()
         spots.removeAll(keepingCapacity: true)
-        clearAt = nil
-        drag = nil
-        releasedPress = nil
         controls.reset()
         renderer?.clearDays()
     }
 
-    private func loadArt() {
+    private func stopLoading() {
         loader?.cancel()
         loader = nil
         stopRefill()
+    }
+
+    private func loadArt() {
+        stopLoading()
         let theme = content.theme
-        let position = scroll - timeline.last
+        let position = scroll.position - timeline.last
         if let art = SkyCache.ready(theme, at: position) {
             install(art)
             return
@@ -180,8 +216,8 @@ private final class SkySurface: UIView {
             guard let self, !Task.isCancelled else { return }
             refill = nil
             guard active, window != nil, let next, let renderer, renderer.art.theme == theme else { return }
-            let from = (arrival?.origin ?? scroll) - timeline.last
-            let now = (route?.scroll ?? scroll) - timeline.last
+            let from = (arrival?.origin ?? scroll.position) - timeline.last
+            let now = (route?.scroll ?? scroll.position) - timeline.last
             let current = renderer.art
             if abs(next.field.center - now) < abs(current.field.center - now) {
                 if route != nil || arrival != nil, next.field.bounded(from) != from, current.field.bounded(from) == from {
@@ -219,13 +255,13 @@ private final class SkySurface: UIView {
             extend(to: target + (delta < 0 ? -lead : lead))
         }
         frame.calendarField = departure?.field
-        frame.calendarScroll = arrival?.origin ?? scroll
+        frame.calendarScroll = arrival?.origin ?? scroll.position
         if frame.home == 0 { return }
         if bounded != target {
             // A distant month can finish its zoom before the destination has
             // arrived. Keep its lettering until the correct ridges are ready.
-            if (route?.scroll ?? scroll) != scroll || arrival != nil {
-                arrival = (clock, arrival?.origin ?? scroll)
+            if (route?.scroll ?? scroll.position) != scroll.position || arrival != nil {
+                arrival = (clock, arrival?.origin ?? scroll.position)
                 frame.zoom = 1
                 return
             }
@@ -305,17 +341,12 @@ private final class SkySurface: UIView {
         }
         if !motion { swipe = 0 }
         if active && !enabled || themeChanged {
-            stopRefill()
-            loader?.cancel()
-            loader = nil
+            stopLoading()
             if controls.menuVisible { guideStart = clock - 7 }
             controls.setMenu(false, motion: false)
             awaitingPinch = false
-            drag = nil
             hoverPoint = nil
-            velocity = 0
-            touched = nil
-            clearAt = nil
+            resetContact()
             if zoom.held || themeChanged {
                 zoom.settle(level, motion: false)
                 route = nil
@@ -328,9 +359,9 @@ private final class SkySurface: UIView {
         accessibilityElementsHidden = !enabled
         if datesChanged || layoutChanged || hoursChanged {
             let updated = content.timeline
-            if layoutChanged, !datesChanged, let center = timeline.centered(at: scroll) {
+            if layoutChanged, !datesChanged, let center = timeline.centered(at: scroll.position) {
                 // Keep the same entry under the eye when changing the spacing of the clouds.
-                scroll += updated.entries[center].distance - timeline.entries[center].distance
+                scroll.position += updated.entries[center].distance - timeline.entries[center].distance
             }
             timeline = updated
         }
@@ -346,8 +377,7 @@ private final class SkySurface: UIView {
     }
 
     func stop() {
-        stopRefill()
-        loader?.cancel()
+        stopLoading()
         guideExpiry?.cancel()
         link?.invalidate()
         link = nil
@@ -371,7 +401,7 @@ private final class SkySurface: UIView {
             link.add(to: .main, forMode: .common)
             self.link = link
         }
-        let interacting = drag != nil || finishingPress || abs(velocity) > 0.1 || (controls.guiding && !constrained)
+        let interacting = drag != nil || finishingPress || scroll.fast || (controls.guiding && !constrained)
         let peak = Float(window?.windowScene?.screen.maximumFramesPerSecond ?? 60)
         let rate = SkyFrame.rate(peak: peak, constrained: constrained, interacting: interacting, zoom: zoom.moving)
         link?.preferredFrameRateRange = CAFrameRateRange(minimum: zoom.moving ? min(60, rate) : 15,
@@ -394,31 +424,11 @@ private final class SkySurface: UIView {
         if zoom.moving {
             let before = level
             if zoom.advance(dt) { land(from: before) }
-        } else if motion && drag == nil {
-            if level == .home && !controls.menuVisible && touched == nil && !finishingPress && arrival == nil {
-                let speed: CGFloat = switch content.theme {
-                case .nebula: 0.0044
-                case .galaxy: 0.0073
-                case .fragments: 0.011
-                case .glass, .mist: 0.0085
-                case .whiteNebula: 0.0068
-                case .cloudDream: 0.0054
-                }
-                if !timeline.entries.isEmpty {
-                    if scroll > timeline.last + 0.17 { direction = -1 }
-                    if scroll < -0.18 { direction = 1 }
-                }
-                let fast = abs(velocity) > 0.1
-                scroll = limit(scroll + dt * (velocity + direction * speed))
-                velocity *= exp(-dt * 4.9)
-                if fast && abs(velocity) <= 0.1 { setClock() }
-            }
+        } else if motion, drag == nil, level == .home, !controls.menuVisible,
+                  touched == nil, !finishingPress, arrival == nil {
+            if scroll.advance(dt, theme: content.theme, in: timeline) { setClock() }
         }
         drawFrame()
-    }
-
-    private func limit(_ value: CGFloat) -> CGFloat {
-        timeline.entries.isEmpty ? value : max(-0.32, min(timeline.last + 1.04, value))
     }
 
     private func drawFrame() {
@@ -427,7 +437,7 @@ private final class SkySurface: UIView {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         var frame = SkyFrame(size: bounds.size, time: motion ? clock : 0, timeline: timeline,
-                             scroll: route?.scroll ?? scroll, level: level, zoom: zoom.value,
+                             scroll: route?.scroll ?? scroll.position, level: level, zoom: zoom.value,
                              focus: route?.index ?? focus, touched: touched, swipe: swipe)
         frame.motion = motion
         frame.constrained = constrained
@@ -555,7 +565,7 @@ private final class SkySurface: UIView {
             pivot.x = min(1, max(0, pinchCenter.x / max(1, bounds.width)))
             pivot.y = min(1, max(0, pinchCenter.y / max(1, bounds.height)))
         }
-        var destination = scroll
+        var destination = scroll.position
         if level != .home, let index { destination = timeline.entries[index].distance }
         route = (index, destination, pivot)
     }
@@ -563,11 +573,11 @@ private final class SkySurface: UIView {
     private func settle(_ target: SkyLevel, speed: CGFloat = 0) {
         releasedPress = nil
         controls.setMenu(false, motion: motion)
-        velocity = 0
+        scroll.stop()
         touched = nil
         let before = level
         if route == nil {
-            let index = level == .home ? timeline.centered(at: scroll) : focus
+            let index = level == .home ? timeline.centered(at: scroll.position) : focus
             prepareRoute(index: index)
         }
         zoom.settle(target, motion: motion, velocity: speed)
@@ -585,9 +595,9 @@ private final class SkySurface: UIView {
             if level == .home {
                 let target = route.scroll - timeline.last
                 if let field = renderer?.art.field, field.bounded(target) != target, arrival == nil {
-                    arrival = (clock, scroll)
+                    arrival = (clock, scroll.position)
                 }
-                scroll = route.scroll
+                scroll.position = route.scroll
                 linger(focus)
             }
         }
@@ -600,15 +610,11 @@ private final class SkySurface: UIView {
         switch gesture.state {
         case .began:
             awaitingPinch = false
-            drag = nil
-            releasedPress = nil
+            resetContact()
             controls.setMenu(false, motion: motion)
-            velocity = 0
-            touched = nil
-            clearAt = nil
             if !zoom.moving {
                 let point = gesture.location(in: self)
-                let fallback = level == .home ? timeline.centered(at: scroll) : focus
+                let fallback = level == .home ? timeline.centered(at: scroll.position) : focus
                 let index = closest(point, always: true) ?? fallback
                 prepareRoute(index: index, pinchCenter: point)
             }
@@ -645,7 +651,7 @@ private final class SkySurface: UIView {
         pressStart = clock
         let empty = level == .home && (content.theme == .fragments || content.theme.isDaylight) &&
             !spots.contains { $0.distance(to: point) <= $0.captureRadius }
-        drag = SkyContact(at: point, time: touch.timestamp, scroll: scroll, holdsEmptySpace: empty)
+        drag = SkyContact(at: point, time: touch.timestamp, scroll: scroll.position, holdsEmptySpace: empty)
         if !motion, empty || (level == .home && content.theme.isDaylight) {
             // Reduced Motion has no display link. Repaint once if this is still the same press.
             let start = touch.timestamp
@@ -654,7 +660,7 @@ private final class SkySurface: UIView {
                 self.drawFrame()
             }
         }
-        velocity = 0
+        scroll.stop()
         clearAt = nil
         touched = level == .home ? nil : closest(point)
         if level == .home {
@@ -674,12 +680,8 @@ private final class SkySurface: UIView {
         if contact.mode != .tap { controls.setMenu(false, motion: motion) }
         if contact.mode == .pan {
             if level == .home {
-                let next = limit(contact.scroll + contact.offset / bounds.height)
-                if point != prior {
-                    let speed = (next - scroll) / max(0.008, dt)
-                    velocity = max(-1.9, min(1.9, velocity * 0.65 + speed * 0.35))
-                }
-                scroll = next
+                scroll.move(to: contact.scroll + contact.offset / bounds.height, in: timeline,
+                            sample: point == prior ? nil : dt)
             } else if motion {
                 swipe = 0.17 * (point.x - contact.origin.x) / max(1, bounds.width)
             }
@@ -707,7 +709,7 @@ private final class SkySurface: UIView {
         let dy = contact.point.y - contact.origin.y
         let hit = touched
         touched = nil
-        if !motion || touch.timestamp - previous > 0.09 { velocity = 0 }
+        if !motion || touch.timestamp - previous > 0.09 { scroll.stop() }
         if level == .home {
             switch contact.release {
             case .read(let index):
@@ -741,12 +743,16 @@ private final class SkySurface: UIView {
         cancelContact()
     }
 
-    private func cancelContact() {
+    private func resetContact() {
         drag = nil
         releasedPress = nil
         touched = nil
         clearAt = nil
-        velocity = 0
+        scroll.stop()
+    }
+
+    private func cancelContact() {
+        resetContact()
         setClock()
         drawFrame()
     }
@@ -762,8 +768,8 @@ private final class SkySurface: UIView {
         releasedPress = nil
         let older = direction == .down || direction == .right || direction == .previous
         if level == .home {
-            scroll = limit(scroll + (older ? 0.69 : -0.69))
-            focus = timeline.centered(at: scroll)
+            scroll.move(to: scroll.position + (older ? 0.69 : -0.69), in: timeline)
+            focus = timeline.centered(at: scroll.position)
         } else {
             adjacent(older: older)
         }

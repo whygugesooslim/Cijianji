@@ -37,7 +37,9 @@ final class JournalTests: XCTestCase {
         XCTAssertEqual(spring.yesterday.description, "2026-03-08")
         let autumn = WritingWindow(now: Sample.time("2026-11-01T23:50:00-05:00"), zone: newYork)
         XCTAssertEqual(autumn.yesterday.description, "2026-10-31")
-        XCTAssertNil(Day("2026-02-29"))
+        for key in ["2026-02-29", "1900-02-29", "2026-04-31", "2026-4-03", "2026-11-1A", "0000-01-01"] {
+            XCTAssertNil(Day(key), key)
+        }
         XCTAssertNil(Day("../2028-12-02"))
         XCTAssertNotNil(Day("2028-02-29"))
     }
@@ -71,22 +73,96 @@ final class JournalTests: XCTestCase {
         let days = try await store.days()
         XCTAssertTrue(days.isEmpty)
 
-        let memo = Passage(city: "开普敦", place: "码头", blocks: [DiaryBlock(text: "晚风")])
+        let memo = Passage(city: "开普敦", place: "码头", blocks: [DiaryBlock(text: "傍晚")])
         let first = try await store.save([memo], in: ticket, revision: 1, mode: .draft, at: ink, zone: zone)
+        let draftHits = try await store.matches("傍晚")
+        XCTAssertEqual(draftHits.map(\.id), [ticket.day])
         var changed = first.passages[0]
         changed.beganAt = opening
         changed.offsetSeconds = 0
-        changed.blocks[0].text += "吹过"
+        changed.blocks[0].text = "晚风吹过"
         changed.modifiedAt = ink.addingTimeInterval(180)
         let done = try await store.save([changed], in: ticket, revision: 2, mode: .finish, at: ink, zone: zone)
         XCTAssertEqual(done.passages[0].signature, "12 月 15 日　00:43　开普敦")
         let reopened = try JournalStore(folder: root)
         let entry = try await reopened.entry(ticket.day)
         XCTAssertEqual(entry, done)
+        let stale = try await reopened.matches("傍晚")
+        XCTAssertTrue(stale.isEmpty)
         let hits = try await reopened.matches("风吹")
         XCTAssertEqual(hits.map(\.id), [ticket.day])
-        XCTAssertTrue(hits[0].excerpt.contains("风吹"))
-        XCTAssertFalse(hits[0].late)
+        XCTAssertEqual(hits.first?.excerpt, "晚风吹过")
+        XCTAssertEqual(hits.first?.late, false)
+    }
+
+    func testSearchPreservesShortWordsOriginalExcerptsAndPassageOrder() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let window = WritingWindow(now: Sample.midday, zone: .gmt)
+        let caption = "西湖" + String(repeating: "雨", count: 70)
+        var note = Sample.note("旧甲乙丙丁戊己庚")
+        note.blocks.append(DiaryBlock(kind: .photo, text: caption, assets: [MediaFile(name: "湖.jpg")]))
+        let original = "Cafe\u{301} 100%_"
+        var today = JournalEntry(day: window.today, passages: [note, Sample.note(original), Sample.note("CAFE"),
+            Sample.note("神奇"), Sample.note("神话"), Sample.note("神真秘。洗\u{FE0F}了个脚")])
+        today.seal(at: Sample.midday)
+        today.late = [Sample.note("又到西湖", at: Sample.midday + 1)]
+        var yesterday = JournalEntry(day: window.yesterday, passages: [Sample.note("100元")])
+        yesterday.seal(at: Sample.midday)
+        yesterday.late = [Sample.note("西湖边", at: Sample.midday + 1)]
+        do {
+            let db = try JournalDatabase(folder: root)
+            try db.put(today)
+            try db.put(yesterday)
+            XCTAssertThrowsError(try db.transaction { () -> Void in
+                try db.put(JournalEntry(day: window.today))
+                throw JournalFailure.invalid
+            })
+        }
+
+        let store = try JournalStore(folder: root)
+        let hits = try await store.matches(" 西湖\n")
+        XCTAssertEqual(hits.map(\.id), [window.today, window.yesterday])
+        XCTAssertEqual(hits.map(\.late), [false, true])
+        XCTAssertEqual(hits.map(\.excerpt), ["甲乙丙丁戊己庚 " + String(caption.prefix(58)), "西湖边"])
+        let folded = try await store.matches("CAFE")
+        XCTAssertEqual(folded.map { Array($0.excerpt.utf8) }, [Array(original.utf8)])
+        for (query, days) in [("湖", [window.today, window.yesterday]), ("庚\n西", [window.today]),
+                              ("100%_", [window.today]), ("神奇", [window.today]),
+                              ("神话", [window.today]), ("神秘", [window.today]), ("洗脚", [window.today]),
+                              ("雨\nCafe", []), (" \n ", [])] {
+            let results = try await store.matches(query)
+            XCTAssertEqual(results.map(\.id), days, query)
+        }
+    }
+
+    func testChineseSearchRanksExactDaysBeforeNearbyWords() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let days = (0..<5).map { Day(Sample.midday - Double($0) * 86_400, zone: .gmt) }
+        let newest = "☀️回来洗了个脚。想了又想。去杭州看大雪。"
+        do {
+            let db = try JournalDatabase(folder: root)
+            try db.put(JournalEntry(day: days[0], passages: [Sample.note(newest)]))
+            let photo = DiaryBlock(kind: .photo, text: "洗了个热脚", assets: [MediaFile(name: "浴室.jpg")])
+            try db.put(JournalEntry(day: days[1], passages: [Passage(blocks: [photo])]))
+            var sealed = JournalEntry(day: days[2], passages: [Sample.note("洗过脚")])
+            sealed.seal(at: Sample.midday)
+            sealed.late = [Sample.note("洗脚", at: Sample.midday + 1)]
+            try db.put(sealed)
+            try db.put(JournalEntry(day: days[3], passages: [Sample.note("洗脚盆")]))
+            let excluded = "洗了小猫的脚。洗，脚。洗\n脚。洗A脚。脚要洗。想去杭州看场大雪。洗"
+            try db.put(JournalEntry(day: days[4], passages: [Sample.note(excluded), Sample.note("脚")]))
+        }
+        let store = try JournalStore(folder: root)
+        let hits = try await store.matches("洗脚")
+        XCTAssertEqual(hits.map(\.id), [days[2], days[3], days[0], days[1]])
+        XCTAssertEqual(hits.map(\.excerpt), ["洗脚", "洗脚盆", newest, "洗了个热脚"])
+        XCTAssertEqual(hits.map(\.late), [true, false, false, false])
+        for word in ["想想", "去看雪"] {
+            let results = try await store.matches(word)
+            XCTAssertEqual(results.map(\.id), [days[0]], word)
+        }
     }
 
     func testAutomaticAndEarlySealsCannotBeReopened() async throws {
@@ -189,6 +265,8 @@ final class JournalTests: XCTestCase {
         _ = try await store.save([note], in: ticket, revision: 3, mode: .draft, at: now, zone: .gmt)
         let left = try await store.move(note.id, in: ticket, at: now.addingTimeInterval(1), zone: .gmt)
         XCTAssertTrue(left.isEmpty)
+        let moved = try await store.matches("海鸥")
+        XCTAssertEqual(moved.map(\.id), [window.yesterday])
         for number in [2, 3] {
             do {
                 _ = try await store.save([note], in: ticket, revision: number, mode: .draft, at: now, zone: .gmt)
@@ -201,6 +279,8 @@ final class JournalTests: XCTestCase {
         try await store.remove(target, at: now.addingTimeInterval(10), zone: .gmt)
         let empty = try await store.days()
         XCTAssertEqual(empty, [])
+        let deleted = try await JournalStore(folder: root).matches("海鸥")
+        XCTAssertTrue(deleted.isEmpty)
         let next = try await store.begin(window.yesterday, at: now, zone: .gmt)
         XCTAssertTrue(next.entry.isEmpty)
     }

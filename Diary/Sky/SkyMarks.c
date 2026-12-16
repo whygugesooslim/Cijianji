@@ -1,0 +1,305 @@
+#include "SkyBridge.h"
+#include "SkyBrush.h"
+#include <string.h>
+
+static Pixel star(float x, float y, uint32_t seed) {
+    float r2=x*x+y*y,edge=smooth(1,.36f,r2);
+    float core=expf(-r2*1800)+.6f*expf(-r2*218);
+    float glow=.35f*expf(-r2*44)+.13f*expf(-r2*6);
+    float rays=.83f*expf(-fabsf(x)*119-11*fabsf(y))+.92f*expf(-fabsf(y)*123-9*fabsf(x));
+    float white=unit(core+rays);
+    float warm=seed%2;
+    return translucent(mix(.62f+.38f*warm,1,white),mix(.791f+.027f*warm,1,white),mix(1-.41f*warm,1,white),
+                       (glow+core+rays)*edge);
+}
+
+// The pearly centre has a fine opaque grain. The irregular edge and faint halo are independent.
+static Pixel nacre(const float *t,float x,float y,float phase,float aspect,float bend,float random) {
+    x*=1.45f; y=y*1.45f/aspect;
+    y-=bend*(x*x-.32f);
+    float wave=noise(t,x*2+phase,y*1.5f+8);
+    float detail=noise(t,x*19,y*13);
+    float crack=noise(t,x*53+11,y*42);
+    float bevel=fabsf(x*.47f+y*.86f+.12f*sinf(phase));
+    float dist=.46f*(fabsf(x)+.94f*fabsf(y))+.56f*sqrtf(x*x+y*y)+.17f*bevel;
+    float edge=dist-(.93f+.22f*wave+.104f*noise(t,x*5.9f,y*5.9f)+.036f*detail+.017f*crack);
+    if(edge>.03f) return translucent(.95f,.85f,.72f,.132f*expf(-edge*7));
+    float grain=random-.5f,tilt=x*cosf(phase)+y*sinf(phase);
+    float warp=wave*.135f+noise(t,x*5.9f,y*5.9f)*.025f+detail*.008f+grain*.005f;
+    float depth=.62f*y+.74f*bend*square(x+.2f)+.34f*tilt+warp+.08f*sinf(3*x+phase);
+    float ang=depth*6.7f+phase+.83f*sinf(x*4+y*3)+noise(t,x*6,y*5)*.71f;
+    float surf=.5f+.5f*cosf(ang*.72f+1.1f*tilt);
+    float shin=powf(.5f+.5f*cosf(ang*.78f+.6f),13)*.85f+powf(.5f+.5f*cosf(ang*2.6f-.18f),38)*.28f;
+    float rib=cosf(depth*241+sinf(20*depth)*2+sinf(x*6))*.5f+cosf(depth*84)*.5f;
+    float shell=.57f*noise(t,x*4.5f+phase,y*5.9f+3.4f)+.36f*noise(t,14*x+4*warp,19*y+2*tilt)
+        +.18f*noise(t,36*x,50*y+warp)+.071f*noise(t,x*66,y*116);
+    float slip=depth+.069f*shell+.051f*sinf(phase+x*6.2f);
+    float vein=.72f*powf(.5f+.5f*cosf(slip*9+phase),18)+.37f*powf(.5f+.5f*sinf(slip*26.3f+1.2f*tilt),39);
+    float milk=69+surf*78+shin*62+rib*10+grain*43+shell*21+vein*23+
+        powf(.5f+.5f*noise(t,23*x+19*warp,15*y),5)*85+bell(edge*65)*95;
+    float warmth=unit(.46f+.433f*sinf(ang*.68f+tilt*.28f+.64f*shell)-grain*.046f+.089f*warp);
+    return translucent((milk*.91f+warmth*67+shin*19+vein*9+3)/255,(milk*.985f+28*warmth+14)/255,
+                       (milk*1.015f+40-56*warmth)/255,.09f+.91f*smooth(.019f,-.006f,edge));
+}
+
+// A cool pearl within a broader gold haze. Store the full gradient and
+// attenuate on the layer so the faint outskirts retain their tonal steps.
+static Pixel halo(float x,float y) {
+    float r2=x*x+y*y;
+    float pearl=.55f*expf(-15*r2), gold=.45f*expf(-3.8f*r2);
+    float cool=smooth(.32f,0,r2);
+    return translucent(1-.12f*cool,.88f+.05f*cool,.75f+.25f*cool,
+                       (pearl+gold)*smooth(1,.52f,r2));
+}
+
+void sky_paint_stamp(uint8_t *rgba, int side, SkyStamp stamp, uint32_t seed) {
+    if (!rgba || side<1 || side>1024) return;
+    Pixel *out=(Pixel *)rgba;
+    uint32_t r=71154+1583*seed;
+    float *t=stamp==SkyNacre ? grainTable(r) : NULL;
+    if (stamp==SkyNacre && !t) return;
+    float phase=tau*random01(&r), aspect=.37f+.316f*random01(&r), bend=(random01(&r)-.5f)*1.44f;
+    for (int j=0;j<side;++j) for (int i=0;i<side;++i) {
+        float x=(i+.5f)*2/side-1, y=(j+.5f)*2/side-1;
+        switch(stamp) {
+            case SkyStar: *out++=star(x,y,seed); break;
+            case SkyNacre: *out++=nacre(t,x,y,phase,aspect,bend,random01(&r)); break;
+            case SkyHalo: *out++=halo(x,y); break;
+        }
+    }
+    free(t);
+}
+
+// Search a narrow band around a diary's chronological position. Score coherent
+// luminous material at two scales. A single white speck cannot win a dark patch.
+SkyLanding sky_landing(const uint8_t *rgba, int width, int height, int span, SkyPlate plate,
+                       int row, float preferredX, float minOffset, float maxOffset) {
+    SkyLanding best={preferredX,0};
+    if (!rgba || plate==SkyFragments || span<64 || width<span || width>2048 ||
+        height<1 || height>12000 || row<0 || row>=height) return best;
+    const Pixel *src=(const Pixel *)rgba;
+    const int cloud=plate==SkyNebula;
+    int step=(int)roundf(span*.012f);
+    int above=(int)roundf(limit(-minOffset,0,.08f)*span*2.0625f);
+    int below=(int)roundf(limit(maxOffset,0,.08f)*span*2.0625f);
+    float score=-100;
+    for (int j=-4;j<=4;++j) {
+        int dy=(int)roundf(j*(j<0?above:below)*.25f);
+        for (int i=0;i<=48;++i) {
+            float x=.185f+.63f*i/48.f;
+            int cx=(int)roundf((width-span)*.5f+x*span), cy=row+dy;
+            int sum=0, squares=0, inner=0, lit=0, connected=0;
+            for (int b=-4;b<=4;++b) for (int a=-4;a<=4;++a) {
+                int px=cx+a*step, py=cy+b*step;
+                int g=light(src,width,height,px,py);
+                if (!cloud) {
+                    // Suppress isolated sparks. Use the underlying star density,
+                    // including the weaker side of a narrow dust lane.
+                    int d=step/2;
+                    int atlas=light(src,width,height,px+d,py)+light(src,width,height,px,py-d)
+                             +light(src,width,height,px-d,py)+light(src,width,height,px,py+d);
+                    g=(g+atlas)/5;
+                }
+                sum+=g; squares+=g*g;
+                lit+=g>(cloud?36:25);
+                if (abs(a)<=1 && abs(b)<=1) inner+=g;
+                if (abs(a)<=2 && abs(b)<=2 && g>(cloud?40:30)) ++connected;
+            }
+            float mean=sum/81.f, core=inner/9.f;
+            float structure=sqrtf(fmaxf(0,squares/81.f-mean*mean));
+            float diffuse=smooth(cloud?18:12,cloud?87:61,mean);
+            float ridge=smooth(cloud?26:14,cloud?126:74,core);
+            float detail=smooth(3,cloud?33:21,structure);
+            float blown=smooth(cloud?143:98,cloud?217:190,core);
+            float value=.42f*diffuse+.27f*ridge+.18f*detail+.17f*lit/81.f-.37f*blown;
+            float litArea=.82f*mean+.18f*core;
+            value+=.48f*smooth(8,38,litArea);
+            value+=.23f*smooth(7,19,connected);
+            if (!cloud) value+=.24f*smooth(19,43,.78f*core+.22f*mean);
+            value+=smooth(12,54,litArea)*.235f*bell((x-preferredX)/.215f);
+            value-=.068f*square(j*.25f)+.045f*square((x-.5f)/.315f);
+            if (value>score) {
+                best=(SkyLanding){x,dy/(span*2.0625f)};
+                score=value;
+            }
+        }
+    }
+    return best;
+}
+
+// Extract an alpha mask from the actual cloud ridges. A moving linear gradient passes
+// through this mask on the GPU; the cloud itself never deforms or grows a star cluster.
+void sky_paint_trace(uint8_t *rgba,int side,const uint8_t *field,int w,int h,
+                     int span,float x,float y,float angle,uint32_t seed) {
+    if (!rgba || !field || span<64 || w<span || h<128 || side<1 || side>1024) return;
+    const Pixel *src=(const Pixel *)field;
+    Pixel *out=(Pixel *)rgba;
+    float ca=cosf(angle), sa=sinf(angle);
+    float midX=(w-span)*.5f+x*span,midY=y;
+    float mean=0;
+    for(int j=-8;j<=8;j++) for(int i=-8;i<=8;i++)
+        mean+=light(src,w,h,midX+i*4,midY+j*4);
+    float balance=limit(118/(17+mean/289),.70f,2.46f);
+    for(int j=0;j<side;++j) for(int i=0;i<side;++i) {
+        float dx=((i+.5f)/side-.5f)*.52f,dy=((j+.5f)/side-.5f)*.52f;
+        float u=(ca*dx+sa*dy)/.164f,v=(ca*dy-sa*dx)/.086f;
+        float r2=u*u+v*v;
+        if (r2>3.36f) { *out++=(Pixel){0}; continue; }
+        int sx=midX+span*dx,sy=midY+span*dy;
+        float value=light(src,w,h,sx,sy);
+        float near=.25f*(light(src,w,h,sx-3,sy)+light(src,w,h,sx+3,sy)+light(src,w,h,sx,sy-3)+light(src,w,h,sx,sy+3));
+        float far=.25f*(light(src,w,h,sx-13,sy-6)+light(src,w,h,sx+6,sy-13)+light(src,w,h,sx+13,sy+6)+light(src,w,h,sx-6,sy+13));
+        float q=square(u)+square(v+.255f*sinf(2.85f*u+seed*3.69f)+.091f*sinf(16*dx+29*dy));
+        float shine=limit((value+near+far)*balance/322,.024f,1.38f);
+        float spine=unit(.37f+(value-near)*.028f+(value-far)*.013f);
+        float veins=limit(.31f+.72f*shine,.14f,1.23f);
+        float core=expf(-q*1.59f)*veins*(31+192*spine*spine+49*shine);
+        float halo=expf(-q*.96f)*(19+45*shine);
+        uint8_t a=byte((core+halo)*smooth(3.36f,1.53f,r2));
+        *out++=(Pixel){a,a,a,a};
+    }
+}
+
+// Trace alpha changes in the actual sprite. Thin glassy peaks sit in a soft
+// penumbra outside the silhouette. There is no circular selection graphic.
+void sky_paint_rim(uint8_t *rgba,int side,const uint8_t *source,int width,SkyRim stamp) {
+    if (!rgba || !source || side<1 || width<side || width>1024) return;
+    const Pixel *in=(const Pixel *)source;
+    Pixel *out=(Pixel *)rgba;
+    int step=stamp==SkyFacetEdge ? 4 : 3;
+    for (int j=0;j<side;j++) for (int i=0;i<side;i++) {
+        int x=(i+.5f)*width/side, y=(j+.5f)*width/side;
+        const Pixel *p=in+y*width+x;
+        if (x<step || y<step || x>=width-step || y>=width-step) { *out++=(Pixel){0}; continue; }
+        float a=p->a/255.f;
+        if (stamp==SkyRayEdge) {
+            float r2=square((i+.5f)*2/side-1)+square((j+.5f)*2/side-1);
+            float edge=(.69f*expf(-r2*13)+.27f*expf(-r2*4))*(1-a);
+            *out++=translucent(1,.89f,.72f,edge);
+        } else {
+            float edge=0;
+            for (int k=1;k<=step;++k) {
+                float near=fmaxf(fmaxf(p[-k].a,p[k].a),fmaxf(p[-k*width].a,p[k*width].a))/255.f;
+                edge=fmaxf(edge,(near-a)*(1.2f-.82f*k/step));
+            }
+            if (stamp==SkyFacetEdge) edge+=.32f*bell((a-.56f)*3)*smooth(0,.16f,a);
+            *out++=translucent(1,.946f,.818f,edge);
+        }
+    }
+}
+
+// Deposit a soft point in premultiplied sRGB. Subpixel coverage keeps the
+// finest grains moving continuously. Only the brightest grains have a bloom.
+static void dustPoint(Pixel *out,int width,int height,float x,float y,
+                      float radius,float energy,float warmth) {
+    int reach=(int)ceilf(radius);
+    if (x < -reach || x > width+reach || y < -reach || y > height+reach) return;
+    float scale=1/(radius*radius);
+    float red=.82f+.18f*warmth, green=.928f-.07f*warmth, blue=1-.36f*warmth;
+    int left=(int)x-reach, top=(int)y-reach;
+    for (int j=top;j<=top+2*reach;++j) {
+        if (j<0 || j>=height) continue;
+        float dy=square(j+.5f-y)*scale;
+        if (dy>=1) continue;
+        for (int i=left;i<=left+2*reach;++i) {
+            if (i<0 || i>=width) continue;
+            float q=1-dy-square(i+.5f-x)*scale;
+            if (q<=0) continue;
+            Pixel *p=out+j*width+i;
+            float a=unit(energy*q*q), remain=1-a, ink=255*a;
+            *p=(Pixel){byte(p->r*remain+red*ink),byte(p->g*remain+green*ink),
+                       byte(p->b*remain+blue*ink),byte(p->a*remain+ink)};
+        }
+    }
+}
+
+// Sow the screen once. The same cloud exists whether one or seven days are
+// visible. A grain picks a destination only after it has a place in the sky.
+void sky_scatter_dust(SkyGrain *field,int grains,int w,int h,
+                      const SkyDustAnchor *anchors,int count,uint32_t seed) {
+    if (!field || grains<1 || w<1 || h<1 || !anchors || count<1 || count>7) return;
+    for (int i=0;i<grains;++i) {
+        uint32_t s=scatter(seed+0x9e3779b9u*(uint32_t)(i+1));
+        SkyGrain g;
+        g.x=random01(&s);
+        g.y=random01(&s);
+        // Overlapping catchments avoid hard boundaries. A few grains cross
+        // the whole sky and give even a small, distant entry its share.
+        float cumulative[7], total=0;
+        for (int k=0;k<count;++k) {
+            float d2=square(g.x-anchors[k].x/w)+square((g.y*h-anchors[k].y)/w);
+            total+=(.42f+.58f*anchors[k].weight)/square(.155f+d2);
+            cumulative[k]=total;
+        }
+        float pick=random01(&s)*total;
+        int n=0;
+        while (n+1<count && cumulative[n]<pick) ++n;
+        g.destination=(i%5==0) ? (i/5)%count : n;
+        g.along=.105f*(random01(&s)+random01(&s)-1);
+        g.across=.046f*(random01(&s)+random01(&s)-1);
+        g.warmth=random01(&s);
+        g.depth=random01(&s);
+        g.fire=square(square(random01(&s)));
+        g.birth=.213f*random01(&s);
+        g.launch=g.birth+.013f+.164f*random01(&s);
+        g.arrival=.61f+.21f*random01(&s)+.094f*(1-g.depth)+.33f*g.birth;
+        // Long trips gather speed sooner. The arc and its apex are fixed for
+        // each grain, with equal chances of bending to either side.
+        const SkyDustAnchor a=anchors[g.destination];
+        float distance=hypotf(a.x-g.x*w,a.y-g.y*h)/w;
+        g.pace=limit((.30f+1.82f*square(random01(&s)))/(.56f+1.6f*distance),.20f,2.f);
+        g.bend=(2*random01(&s)-1)*.32f/(.82f+.27f*distance);
+        g.bias=random01(&s)-.32f;
+        field[i]=g;
+    }
+}
+
+// Each grain eases along its own cubic arc. Both velocity endpoints are
+// zero and the projection onto the chord always advances toward the day.
+void sky_paint_dust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
+                    int count,const SkyGrain *field,int grains,float phase) {
+    if (!rgba || w<1 || h<1 || !anchors || count<1 || count>7 || !field || phase<=0 || phase>=1) return;
+    Pixel *out=(Pixel *)rgba;
+    const float pixel=w/768.f;
+    float ca[7],sa[7];
+    for (int k=0;k<count;++k) { ca[k]=cosf(anchors[k].angle); sa[k]=sinf(anchors[k].angle); }
+    for (int i=0;i<grains;++i) {
+        const SkyGrain g=field[i];
+        const int k=g.destination;
+        if (phase<=g.birth || phase>=g.arrival || k<0 || k>=count) continue;
+        const SkyDustAnchor a=anchors[k];
+        const float t=unit((phase-g.launch)/(g.arrival-g.launch));
+        const float ease=curve(t);
+        const float travel=ease/(ease+(1-ease)*g.pace);
+        const float dx=a.x+w*(ca[k]*g.along-sa[k]*g.across)-g.x*w;
+        const float dy=a.y+w*(sa[k]*g.along+ca[k]*g.across)-g.y*h;
+        const float span=travel*(1-travel);
+        const float slope=1+g.bias*(2*travel-1);
+        const float side=4*g.bend*span*slope;
+        const float x=g.x*w+travel*dx-side*dy, y=g.y*h+travel*dy+side*dx;
+        float fade=smooth(0,.122f,phase-g.birth)*smooth(1,.63f,t);
+        float light=.77f+.23f*bell((t-.18f-.38f*g.depth)*6);
+        float power=a.weight*fade*light*(.42f+1.02f*g.fire)*(.72f+.43f*g.depth);
+        float radius=pixel*(1.04f+g.depth*.48f+g.fire*.66f);
+        if (g.fire>.12f) {
+            float tangent=4*g.bend*((1-2*travel)*slope+2*g.bias*span);
+            float trail=.016f*span;
+            dustPoint(out,w,h,x,y,radius*3.74f,power*.15f,g.warmth);
+            dustPoint(out,w,h,x-trail*(dx-tangent*dy),y-trail*(dy+tangent*dx),
+                      radius*1.11f,power*.37f,g.warmth);
+        }
+        dustPoint(out,w,h,x,y,radius,power,g.warmth);
+    }
+}
+
+// Screen white light over a sunlit field. R=G=B=alpha is premultiplied
+// white, so even the edge of a grain can only brighten what lies below.
+void sky_white_dust(uint8_t *rgba, int count) {
+    Pixel *pixels = (Pixel *)rgba;
+    for (int i=0; i<count; i++) {
+        unsigned a = pixels[i].a;
+        if (!a) continue;
+        uint8_t energy = (uint8_t)(255 - ((255-a)*(255-a)*(255-a)+32512)/65025);
+        pixels[i] = (Pixel){energy,energy,energy,energy};
+    }
+}

@@ -2,6 +2,16 @@ import SwiftUI
 import ImageIO
 import UniformTypeIdentifiers
 
+extension MediaVault {
+    func imageSource(_ file: MediaFile) throws -> CGImageSource? {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        if try session.read() == nil {
+            return CGImageSourceCreateWithURL(url(for: file) as CFURL, options)
+        }
+        return CGImageSourceCreateWithData(try load(file) as CFData, options)
+    }
+}
+
 enum DiaryImages {
     /// Keep the provider's bytes, including the original orientation and color profile.
     @concurrent static func store(_ data: Data, in vault: MediaVault, drawing: Bool = false) async throws -> MediaFile {
@@ -29,8 +39,7 @@ enum DiaryImages {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true
         ]
-        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(vault.url(for: file) as CFURL, sourceOptions) else {
+        guard let source = try vault.imageSource(file) else {
             throw CocoaError(.fileReadCorruptFile)
         }
         try Task.checkCancellation()

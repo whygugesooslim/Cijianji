@@ -243,20 +243,18 @@ enum DiaryPDF {
             }
         }
 
-        private func mediaURL(_ file: MediaFile) throws -> URL {
+        private func requireMedia(_ file: MediaFile) throws {
             let url = media.url(for: file)
-            guard let info = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  info[.type] as? FileAttributeType == .typeRegular, (info[.size] as? NSNumber)?.intValue ?? 0 > 0
+            guard let size = try? FileFrames.regularSize(url), size > 0
             else { throw JournalFailure.unavailableMedia }
-            return url
         }
 
         private func picture(_ file: MediaFile, drawing: Bool) throws -> CGImage {
             let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                             kCGImageSourceCreateThumbnailWithTransform: true,
                                             kCGImageSourceThumbnailMaxPixelSize: 1100]
-            let url = try mediaURL(file)
-            guard let input = CGImageSourceCreateWithURL(url as CFURL, nil),
+            try requireMedia(file)
+            guard let input = try media.imageSource(file),
                   let image = CGImageSourceCreateThumbnailAtIndex(input, 0, options as CFDictionary)
             else { throw JournalFailure.invalid }
             guard drawing else { return image }
@@ -307,7 +305,8 @@ enum DiaryPDF {
         }
 
         private func audio(_ file: MediaFile, tail: CGFloat) throws {
-            _ = try mediaURL(file)
+            try requireMedia(file)
+            if try media.session.read() != nil { _ = try media.digest(media.url(for: file)) }
             guard file.duration.isFinite, file.duration >= 0, file.duration < Double(Int32.max) else {
                 throw JournalFailure.invalid
             }

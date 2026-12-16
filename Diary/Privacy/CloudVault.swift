@@ -123,15 +123,15 @@ actor CloudVault {
         // Private CKAsset content is encrypted by CloudKit with the user's iCloud Keychain.
         // A one-byte encrypted discriminator also handles inline ↔ asset replacements.
         let useAsset = zone == .media || data.count > 128 * 1024
-        let file = URL.temporaryDirectory.appending(path: "upload-" + UUID().uuidString)
-        defer { if useAsset { try? FileManager.default.removeItem(at: file) } }
-        if useAsset { try data.write(to: file, options: [.atomic, .completeFileProtection]) }
+        let upload = try useAsset ? TransferFile(name: "Upload") : nil
+        defer { upload?.discard() }
+        if let upload { try data.write(to: upload.file, options: [.atomic, .completeFileProtection]) }
         try await access(zone) { database, zoneID in
             let key = CKRecord.ID(recordName: id, zoneID: zoneID)
             let record = CKRecord(recordType: "DiaryObject", recordID: key)
-            if useAsset {
+            if let upload {
                 record.encryptedValues["payload"] = Data([1]) as NSData
-                record["file"] = CKAsset(fileURL: file)
+                record["file"] = CKAsset(fileURL: upload.file)
             } else {
                 record.encryptedValues["payload"] = (Data([0]) + data) as NSData
                 record["file"] = nil

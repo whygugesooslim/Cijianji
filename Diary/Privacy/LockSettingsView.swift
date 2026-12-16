@@ -101,6 +101,9 @@ struct CredentialPanel: View {
         .foregroundStyle(Color.primary.opacity(0.95))
         .tint(moon)
         .privacySensitive()
+        .onAppear {
+            if !inDrawer, let notice = lock.unlockNotice { errorText = notice }
+        }
         .onDisappear {
             operationTask?.cancel()
             lock.discardChallenge()
@@ -147,8 +150,8 @@ struct CredentialPanel: View {
 
     @ViewBuilder private var options: some View {
         Text(lock.enabled
-             ? "切出时立即遮住日记。检测到锁屏或离开满一分钟后，需要再次验证。"
-             : "开启后，每次解锁都需要面容 ID 和独立的日记密码。")
+             ? "本机日记和附件已加密。切出即遮挡，检测到锁屏或离开满一分钟后需重新验证。"
+             : "本机日记和附件将加密，解锁需面容 ID 和独立密码。换机前请另存 .diary 备份。")
             .lineSpacing(5).font(.subheadline).foregroundStyle(.secondary)
         if lock.enabled {
             Button("更改日记密码") { reset(to: .change) }
@@ -162,6 +165,9 @@ struct CredentialPanel: View {
     }
 
     @ViewBuilder private var form: some View {
+        if action == .disable {
+            Text("关闭后，本机日记和附件将仅由系统保护。").font(.footnote).foregroundStyle(.secondary)
+        }
         if action != .enable {
             let title = action == .recover ? "恢复密钥" : (action == .change ? "原日记密码" : "日记密码")
             secret(title, text: $proof, input: .proof, kind: action == .recover ? .phrase : lock.kind)
@@ -256,6 +262,7 @@ struct CredentialPanel: View {
             errorText = ""
             operationTask = Task {
                 do { try await operation() }
+                catch is CancellationError {}
                 catch { errorText = error.localizedDescription }
             }
         } label: {

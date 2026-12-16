@@ -98,37 +98,81 @@ struct RecoveryCode: Sendable {
     }
 }
 
-// Only salted verification tags reach the device-only Keychain.
+// Version 1 stored two HMACs. Version 2 keeps only the master key sealed separately under each HMAC.
 struct LockCredential: Codable, Sendable {
     let kind: PasswordKind
+    private let version: UInt8?
     private let salt: Data
     private let passwordTag: Data
     private let recoveryTag: Data
     private static let context = Data("diary.lock.password.v1".utf8)
     private static let recoveryContext = Data("diary.lock.recovery.v1".utf8)
 
-    init(password: String, kind: PasswordKind, recovery: RecoveryCode) throws {
+    init(password: String, kind: PasswordKind, recovery: RecoveryCode,
+         master: SymmetricKey = SymmetricKey(size: .bits256)) throws {
         guard kind.accepts(password) else { throw BackupCipher.Failure.invalidPassword }
-        self.kind = kind
-        salt = PasswordKey.salt()
+        let salt = PasswordKey.salt()
         let key = try PasswordKey.derive(password, salt: salt)
-        passwordTag = Data(HMAC<SHA256>.authenticationCode(for: Self.context, using: key))
         let secret = SymmetricKey(data: Data(recovery.groups.joined().utf8))
-        recoveryTag = Data(HMAC<SHA256>.authenticationCode(for: Self.recoveryContext + salt, using: secret))
+        try self.init(kind: kind, salt: salt, master: master,
+                      password: Data(HMAC<SHA256>.authenticationCode(for: Self.context, using: key)),
+                      recovery: Data(HMAC<SHA256>.authenticationCode(for: Self.recoveryContext + salt, using: secret)))
     }
 
-    func accepts(password: String) throws -> Bool {
-        guard kind.accepts(password) else { return false }
-        let key = try PasswordKey.derive(password, salt: salt)
-        return HMAC<SHA256>.isValidAuthenticationCode(passwordTag, authenticating: Self.context, using: key)
+    private static func header(_ kind: PasswordKind, _ salt: Data) -> Data {
+        Data("diary.lock.master.v2.\(kind.rawValue)".utf8) + salt
     }
 
-    func accepts(recovery value: String) -> Bool {
+    private init(kind: PasswordKind, salt: Data, master: SymmetricKey, password: Data, recovery: Data) throws {
+        guard master.bitCount == 256 else { throw BackupCipher.Failure.invalidData }
+        self.kind = kind
+        self.salt = salt
+        version = 2
+        func wrap(_ tag: Data, _ context: Data) throws -> Data {
+            let key = SymmetricKey(data: tag)
+            let header = Self.header(kind, salt) + context
+            let box = try master.withUnsafeBytes { try AES.GCM.seal($0, using: key, authenticating: header) }
+            guard let data = box.combined else { throw BackupCipher.Failure.derivation }
+            return data
+        }
+        passwordTag = try wrap(password, Self.context)
+        recoveryTag = try wrap(recovery, Self.recoveryContext)
+    }
+
+    var needsUpgrade: Bool {
+        version == nil && salt.count == 16 && passwordTag.count == 32 && recoveryTag.count == 32
+    }
+
+    func upgraded(master: SymmetricKey) throws -> LockCredential {
+        guard needsUpgrade else { throw BackupCipher.Failure.invalidData }
+        return try Self(kind: kind, salt: salt, master: master, password: passwordTag, recovery: recoveryTag)
+    }
+
+    func master(password: String) throws -> SymmetricKey? {
+        guard kind.accepts(password) else { return nil }
+        return try unwrap(passwordTag, using: PasswordKey.derive(password, salt: salt), context: Self.context)
+    }
+
+    func master(recovery value: String) throws -> SymmetricKey? {
         let normalized = RecoveryCode.normalized(value)
-        guard normalized.utf8.count == 32 else { return false }
+        guard normalized.utf8.count == 32 else { return nil }
         let secret = SymmetricKey(data: Data(normalized.utf8))
-        return HMAC<SHA256>.isValidAuthenticationCode(
-            recoveryTag, authenticating: Self.recoveryContext + salt, using: secret
-        )
+        return try unwrap(recoveryTag, using: secret, context: Self.recoveryContext)
+    }
+
+    private func unwrap(_ stored: Data, using secret: SymmetricKey, context: Data) throws -> SymmetricKey? {
+        let input = context == Self.recoveryContext ? context + salt : context
+        if needsUpgrade {
+            guard HMAC<SHA256>.isValidAuthenticationCode(stored, authenticating: input, using: secret) else { return nil }
+            return SymmetricKey(size: .bits256)
+        }
+        guard version == 2, salt.count == 16, stored.count == 12 + 32 + 16 else { throw BackupCipher.Failure.invalidData }
+        let key = SymmetricKey(data: HMAC<SHA256>.authenticationCode(for: input, using: secret))
+        let box = try AES.GCM.SealedBox(combined: stored)
+        do {
+            var bytes = try AES.GCM.open(box, using: key, authenticating: Self.header(kind, salt) + context)
+            defer { bytes.resetBytes(in: bytes.indices) }
+            return SymmetricKey(data: bytes)
+        } catch CryptoKitError.authenticationFailure { return nil }
     }
 }

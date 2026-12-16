@@ -315,11 +315,13 @@ final class SkyUITests: XCTestCase {
         wait(app.buttons["sky.search"]).tap()
         let field = wait(app.searchFields.firstMatch)
         let keyboard = app.keyboards.firstMatch
-        if keyboard.exists && keyboard.frame.height > 100 {
-            let gap = keyboard.frame.minY - field.frame.maxY
-            XCTAssertGreaterThanOrEqual(gap, -3)
-            XCTAssertLessThan(gap, 90)
-        }
+        // With a hardware keyboard XCTest can expose a full software keyboard
+        // below the screen. The drawer then rests against the window itself.
+        let window = app.frame
+        let visible = keyboard.exists ? keyboard.frame.intersection(window) : .null
+        let gap = (visible.isEmpty ? window.maxY : visible.minY) - field.frame.maxY
+        XCTAssertGreaterThanOrEqual(gap, -3)
+        XCTAssertLessThan(gap, 90)
         // Direct typing exercises autofocus. The separate diary test opens a real hit.
         field.typeText("741902")
         let notice = wait(app.staticTexts["没有找到"])

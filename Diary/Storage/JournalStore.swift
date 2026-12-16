@@ -14,7 +14,8 @@ struct Match: Identifiable, Sendable {
 }
 
 actor JournalStore {
-    let db: JournalDatabase
+    let folder: URL
+    var db: JournalDatabase
     nonisolated let media: MediaVault
     private(set) var session: EditSession?
     private var lastRevision = -1
@@ -25,9 +26,11 @@ actor JournalStore {
         let observed: Date
     }
 
-    init(folder: URL) throws {
-        db = try JournalDatabase(folder: folder)
-        media = MediaVault(directory: folder.appendingPathComponent("Media", isDirectory: true))
+    init(folder: URL, access: VaultSession = VaultSession()) throws {
+        self.folder = folder
+        db = try LibraryProtection.open(folder, access: access)
+        db.access = access
+        media = MediaVault(directory: folder.appendingPathComponent("Media", isDirectory: true), session: access)
         // A process restart ends the old session, even if we have travelled
         // west and that date is again yesterday in the new time zone.
         if let prior = try db.metadata("closing", as: Closing.self) {
@@ -170,33 +173,33 @@ actor JournalStore {
         }
     }
 
-    func matches(_ term: String) throws -> [Match] {
-        let word = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !word.isEmpty else { return [] }
-        var matches: [Match] = []
-        for day in try db.days() {
+    func prepareIndex() async throws {
+        while try db.indexBatch() {
+            await Task.yield()
             try Task.checkCancellation()
-            guard let diary = try db.entry(day) else { continue }
-            for (index, passage) in (diary.passages + diary.late).enumerated() {
-                let text = passage.plainText
-                guard let range = text.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]) else { continue }
-                let left = text[..<range.lowerBound].suffix(8)
-                let right = text[range.lowerBound...].prefix(58)
-                let snippet = String(left + right).replacingOccurrences(of: "\n", with: " ")
-                matches.append(Match(id: day, excerpt: snippet, late: index >= diary.passages.count))
-                break
-            }
         }
-        return matches
     }
 
-    /// Deferred collection keeps in-flight editor attachments intact.
-    func pruneMedia() throws {
-        guard session == nil, FileManager.default.fileExists(atPath: media.directory.path) else { return }
-        var retained = Set<String>()
-        for day in try db.days() {
-            if let item = try db.entry(day) { retained.formUnion(item.media.map(\.fileName)) }
+    func matches(_ term: String) async throws -> [Match] {
+        let word = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !word.isEmpty else { return [] }
+        try Task.checkCancellation()
+        var indexed = true
+        do {
+            try await prepareIndex()
+        } catch JournalFailure.storage {
+            // A failed upgrade write (e.g. low disk space) must not make a
+            // readable old library unsearchable. Never return a partial index.
+            indexed = false
         }
+        try Task.checkCancellation()
+        return try db.matches(word, indexed: indexed)
+    }
+
+    /// Only collect before exposing the store to the editor and cloud downloads.
+    func pruneMedia() throws {
+        guard session == nil, FileManager.default.fileExists(atPath: media.directory.path),
+              let retained = try db.mediaReferences() else { return }
         for file in try FileManager.default.contentsOfDirectory(at: media.directory, includingPropertiesForKeys: nil) {
             guard UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil else { continue }
             if !retained.contains(file.lastPathComponent) { try FileManager.default.removeItem(at: file) }

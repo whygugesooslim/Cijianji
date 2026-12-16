@@ -20,13 +20,25 @@ struct Day: Hashable, Comparable, Codable, CustomStringConvertible, Sendable {
     }
 
     init?(_ key: String) {
-        let parts = key.split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3, (1...9999).contains(parts[0]), (1...12).contains(parts[1]),
-              (1...31).contains(parts[2]) else { return nil }
-        year = parts[0]
-        month = parts[1]
-        number = parts[2]
-        guard description == key, Day(date(in: .gmt), zone: .gmt) == self else { return nil }
+        // Parse canonical YYYY-MM-DD keys without formatting every date on launch.
+        guard key.utf8.count == 10 else { return nil }
+        var digits = 0
+        for (i, byte) in key.utf8.enumerated() {
+            if i == 4 || i == 7 {
+                guard byte == 45 else { return nil }
+            } else {
+                guard (48...57).contains(byte) else { return nil }
+                digits = digits * 10 + Int(byte - 48)
+            }
+        }
+        year = digits / 10_000
+        month = digits / 100 % 100
+        number = digits % 100
+        guard year > 0, (1...12).contains(month), (1...31).contains(number) else { return nil }
+        // Preserve Foundation's handling of month ends and the Gregorian cutover.
+        if number > 28 || year <= 1582 {
+            guard Day(date(in: .gmt), zone: .gmt) == self else { return nil }
+        }
     }
 
     var description: String { String(format: "%04d-%02d-%02d", year, month, number) }

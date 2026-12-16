@@ -57,7 +57,7 @@ final class PDFTests: XCTestCase {
 
     func testMediaPagesAndLateNotesRemainDistinct() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        let vault = MediaVault(directory: root)
+        let vault = MediaVault(directory: root, session: VaultSession(.init(size: .bits256)))
         let url = root.appending(path: "声音和照片.pdf")
         defer { try? FileManager.default.removeItem(at: root) }
         let photos = [MediaFile(name: "a.png"), MediaFile(name: "b.png")]

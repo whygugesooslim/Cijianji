@@ -83,7 +83,7 @@ final class DiaryUITests: XCTestCase {
 
     func testPlaceExpansionMoveAndSearch() {
         launch()
-        let day = start("314159")
+        let day = start("睡前洗了个脚")
         see("entry.stamp").tap()
         let city = see("stamp.city")
         city.tap()
@@ -114,9 +114,10 @@ final class DiaryUITests: XCTestCase {
         let field = app.searchFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 8))
         field.tap()
-        field.typeText("1415")
+        field.typeText("洗脚")
         let hit = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'search.20'")).firstMatch
         XCTAssertTrue(hit.waitForExistence(timeout: 5))
+        XCTAssertTrue(hit.label.contains("洗了个脚"))
         XCTAssertFalse(hit.identifier.hasSuffix(day))
         hit.tap()
         XCTAssertTrue(see("reader.stamp").label.contains("Cape Town"))

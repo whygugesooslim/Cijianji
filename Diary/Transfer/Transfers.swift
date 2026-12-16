@@ -29,7 +29,7 @@ struct TransferFile: Sendable {
     private let folder: URL
     private static var scratch: URL { URL.temporaryDirectory.appending(path: "DiaryTransfer", directoryHint: .isDirectory) }
 
-    fileprivate init(name: String, directory: Bool = false) throws {
+    init(name: String, directory: Bool = false) throws {
         folder = Self.scratch.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         file = folder.appending(path: name, directoryHint: directory ? .isDirectory : .notDirectory)
         try FileManager.default.createDirectory(at: directory ? file : folder, withIntermediateDirectories: true,
@@ -38,13 +38,33 @@ struct TransferFile: Sendable {
 
     func discard() { try? FileManager.default.removeItem(at: folder) }
 
-    static func removeAbandoned() {
+    static func removeAbandoned() { _ = cleanAtLaunch }
+
+    // Never sweep active recorders or uploads on a subsequent unlock.
+    private static let cleanAtLaunch: Void = {
+        #if os(iOS)
         let fm = FileManager.default
-        guard let dirs = try? fm.contentsOfDirectory(at: scratch, includingPropertiesForKeys: nil) else { return }
-        for item in dirs where UUID(uuidString: item.lastPathComponent) != nil {
-            try? fm.removeItem(at: item)
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath()
+        let root = URL.temporaryDirectory.resolvingSymlinksInPath()
+        guard root.lastPathComponent == "tmp", root.deletingLastPathComponent().path == home.path else { return }
+        for folder in [scratch, MediaVault.scratch] {
+            guard let info = try? fm.attributesOfItem(atPath: folder.path),
+                  info[.type] as? FileAttributeType == .typeDirectory,
+                  let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
+            for item in files {
+                guard let attrs = try? fm.attributesOfItem(atPath: item.path),
+                      let type = attrs[.type] as? FileAttributeType else { continue }
+                if folder == scratch {
+                    guard type == .typeDirectory, UUID(uuidString: item.lastPathComponent) != nil else { continue }
+                } else {
+                    guard type == .typeRegular, item.pathExtension == "m4a",
+                          UUID(uuidString: item.deletingPathExtension().lastPathComponent) != nil else { continue }
+                }
+                try? fm.removeItem(at: item)
+            }
         }
-    }
+        #endif
+    }()
 }
 
 extension JournalStore {
@@ -75,7 +95,7 @@ extension JournalStore {
         defer { if scope { file.stopAccessingSecurityScopedResource() } }
         let stage = try TransferFile(name: "Records", directory: true)
         defer { stage.discard() }
-        let staging = MediaVault(directory: stage.file)
+        let staging = MediaVault(directory: stage.file, session: media.session)
         var coordinationError: NSError?
         var decoded: Result<[JournalEntry], Error>?
         NSFileCoordinator().coordinate(readingItemAt: file, options: .withoutChanges, error: &coordinationError) { source in
@@ -110,7 +130,7 @@ extension JournalStore {
                         let from = staging.url(for: item)
                         let to = media.url(for: item)
                         if fm.fileExists(atPath: to.path) {
-                            guard fm.contentsEqual(atPath: from.path, andPath: to.path) else {
+                            guard try staging.digest(from) == media.digest(to) else {
                                 throw JournalFailure.invalid
                             }
                         } else {
@@ -157,7 +177,9 @@ extension JournalStore {
                         // Untrusted original names can never select a different directory.
                         let suffix = (asset.fileName as NSString).pathExtension
                         let target = folder.appending(path: String(format: "%03d.", index + 1) + suffix)
-                        try FileManager.default.copyItem(at: media.url(for: asset), to: target)
+                        try media.withInput(media.url(for: asset)) { size, read in
+                            try MediaVault(directory: folder).write(target, size: size, read: read)
+                        }
                     }
                 }
             }

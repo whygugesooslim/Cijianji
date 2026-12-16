@@ -1,8 +1,10 @@
 import CloudKit
+import CryptoKit
+import LocalAuthentication
 import XCTest
 @testable import Diary
 
-private actor TestCredentials: CredentialStorage {
+actor TestCredentials: CredentialStorage {
     var stored: LockCredential?
     var failure = false
     func load() throws -> LockCredential? {
@@ -105,6 +107,57 @@ final class PrivacyTests: XCTestCase {
         }
     }
 
+    func testLockUpgradeAndRewrapKeepOneMaster() throws {
+        let fixture = """
+        {"kind":"sixDigits","salt":"AAECAwQFBgcICQoLDA0ODw==",
+         "passwordTag":"8wZvSbVKc8E/dW3Z8fnMIv0q8ZqXzAMuutZLA7rzkFQ=",
+         "recoveryTag":"Y5ba4RyByyonFPMYuTPq4BhC4v5nZwUVbK0sfvvc7pY="}
+        """
+        let recovery = String(repeating: "0123456789ABCDEF", count: 2)
+        let old = try JSONDecoder().decode(LockCredential.self, from: Data(fixture.utf8))
+        XCTAssertTrue(old.needsUpgrade)
+        XCTAssertNil(try old.master(password: "012346"))
+        XCTAssertNotNil(try old.master(password: "012345"))
+        let key = try XCTUnwrap(old.master(recovery: recovery))
+        XCTAssertEqual(key.bitCount, 256)
+        XCTAssertThrowsError(try old.upgraded(master: SymmetricKey(size: .bits128)))
+        let bytes = try JSONEncoder().encode(old.upgraded(master: key))
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        for field in ["passwordTag", "recoveryTag"] {
+            let encoded = try XCTUnwrap(fields[field] as? String)
+            XCTAssertFalse(fixture.contains(encoded))
+            XCTAssertEqual(Data(base64Encoded: encoded)?.count, 12 + 32 + 16)
+        }
+        let upgraded = try JSONDecoder().decode(LockCredential.self, from: bytes)
+        XCTAssertFalse(upgraded.needsUpgrade)
+        XCTAssertEqual(try upgraded.master(password: "012345"), key)
+        XCTAssertEqual(try upgraded.master(recovery: recovery), key)
+        XCTAssertThrowsError(try upgraded.upgraded(master: key))
+        let code = RecoveryCode()
+        let changed = try LockCredential(password: "654321", kind: .sixDigits, recovery: code, master: key)
+        XCTAssertEqual(try changed.master(password: "654321"), key)
+        XCTAssertEqual(try changed.master(recovery: code.groups.joined()), key)
+        XCTAssertNil(try changed.master(recovery: recovery))
+        XCTAssertNil(try changed.master(password: "012345"))
+    }
+
+    func testDamagedLockCannotYieldAMaster() throws {
+        let code = RecoveryCode()
+        let lock = try LockCredential(password: "012345", kind: .sixDigits, recovery: code)
+        let data = try JSONEncoder().encode(lock)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        func edited(_ name: String, _ value: Any) throws -> LockCredential {
+            var copy = fields
+            copy[name] = value
+            return try JSONDecoder().decode(LockCredential.self, from: JSONSerialization.data(withJSONObject: copy))
+        }
+        let recovery = code.groups.joined()
+        XCTAssertNil(try edited("kind", "digits").master(recovery: recovery))
+        XCTAssertNil(try edited("recoveryTag", XCTUnwrap(fields["passwordTag"])).master(recovery: recovery))
+        XCTAssertThrowsError(try edited("version", 3).master(recovery: recovery))
+        XCTAssertThrowsError(try edited("recoveryTag", "").master(recovery: recovery))
+    }
+
     func testPasswordTypesAndRecoveryCode() throws {
         XCTAssertFalse(PasswordKind.sixDigits.accepts("abc123"))
         XCTAssertFalse(PasswordKind.sixDigits.accepts("12345"))
@@ -115,13 +168,26 @@ final class PrivacyTests: XCTestCase {
         let code = RecoveryCode()
         let phrase = "星海 2087🌒!"
         let lock = try LockCredential(password: phrase, kind: .phrase, recovery: code)
-        XCTAssertTrue(try lock.accepts(password: phrase))
-        XCTAssertFalse(try lock.accepts(password: " " + phrase))
-        XCTAssertTrue(lock.accepts(recovery: code.groups.joined(separator: "-").lowercased()))
-        XCTAssertFalse(lock.accepts(recovery: "0000"))
+        XCTAssertNotNil(try lock.master(password: phrase))
+        XCTAssertNil(try lock.master(password: " " + phrase))
+        XCTAssertNotNil(try lock.master(recovery: code.groups.joined(separator: "-").lowercased()))
+        XCTAssertNil(try lock.master(recovery: "0000"))
         let bytes = try JSONEncoder().encode(lock)
         XCTAssertNil(bytes.range(of: Data(phrase.utf8)))
         XCTAssertNil(bytes.range(of: Data(code.groups.joined().utf8)))
+    }
+
+    @MainActor
+    func testFaceCancellationAndTemporaryLockout() {
+        func failure(_ code: LAError.Code) -> Error {
+            PrivacyLock.faceError(NSError(domain: LAError.errorDomain, code: code.rawValue), fallback: .faceFailed)
+        }
+        for code: LAError.Code in [.userCancel, .appCancel, .systemCancel] {
+            XCTAssertTrue(failure(code) is CancellationError)
+        }
+        XCTAssertEqual(failure(.biometryLockout) as? LockIssue, .faceLocked)
+        XCTAssertEqual(failure(.biometryNotEnrolled) as? LockIssue, .faceUnavailable)
+        XCTAssertEqual(failure(.authenticationFailed) as? LockIssue, .faceFailed)
     }
 
     @MainActor
@@ -185,7 +251,7 @@ final class PrivacyTests: XCTestCase {
         try await restarted.confirm(next.groups[next.challenge])
         XCTAssertTrue(restarted.mounted)
         let credential = try await storage.load()
-        XCTAssertFalse(try XCTUnwrap(credential).accepts(recovery: first.groups.joined()))
+        XCTAssertNil(try XCTUnwrap(credential).master(recovery: first.groups.joined()))
         try await restarted.disable(password: "测试 + 12")
         XCTAssertFalse(restarted.enabled)
     }

@@ -4,6 +4,23 @@
 	classes = {};
 	objectVersion = 77;
 	objects = {
+		DA7A00000000000000000400 /* SQLCipher.swift */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sqlcipher/SQLCipher.swift.git";
+			requirement = {kind = exactVersion; version = 4.22.0;};
+		};
+		DA7A00000000000000000401 /* SQLCipher */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = DA7A00000000000000000400 /* SQLCipher.swift */;
+			productName = SQLCipher;
+		};
+		DA7A00000000000000000411 /* SQLCipher in Frameworks */ = {isa = PBXBuildFile; productRef = DA7A00000000000000000401 /* SQLCipher */; };
+		DA7A00000000000000000402 /* SQLCipher */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = DA7A00000000000000000400 /* SQLCipher.swift */;
+			productName = SQLCipher;
+		};
+		DA7A00000000000000000412 /* SQLCipher in Frameworks */ = {isa = PBXBuildFile; productRef = DA7A00000000000000000402 /* SQLCipher */; };
 		DA7A00000000000000000001 = {
 			isa = PBXProject;
 			attributes = {BuildIndependentTargetsInParallel = 1; LastSwiftUpdateCheck = 2630; LastUpgradeCheck = 2630; TargetAttributes = { DA7A00000000000000000011 = {CreatedOnToolsVersion = 26.3; }; DA7A00000000000000000012 = {CreatedOnToolsVersion = 26.3; TestTargetID = DA7A00000000000000000011;}; DA7A00000000000000000013 = {CreatedOnToolsVersion = 26.3; TestTargetID = DA7A00000000000000000011;}; }; };
@@ -17,6 +34,7 @@
 			preferredProjectObjectVersion = 77;
 			productRefGroup = DA7A00000000000000000003;
 			projectDirPath = "";
+			packageReferences = (DA7A00000000000000000400,);
 			projectRoot = "";
 			targets = (DA7A00000000000000000011, DA7A00000000000000000012, DA7A00000000000000000013,);
 		};
@@ -44,7 +62,7 @@
 		};
 		DA7A00000000000000000006 = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
-			additionalCompilerFlagsByRelativePath = { "Sky/SkyPaint.c" = "-O3"; };
+			additionalCompilerFlagsByRelativePath = { "Sky/SkyDaylight.c" = "-O3"; "Sky/SkyMarks.c" = "-O3"; "Sky/SkyPaint.c" = "-O3"; };
 			target = DA7A00000000000000000011;
 		};
 		DA7A00000000000000000011 = {
@@ -55,7 +73,7 @@
 			dependencies = ();
 			fileSystemSynchronizedGroups = (DA7A00000000000000000021,);
 			name = Diary;
-			packageProductDependencies = ();
+			packageProductDependencies = (DA7A00000000000000000401,);
 			productName = Diary;
 			productReference = DA7A00000000000000000031;
 			productType = "com.apple.product-type.application";
@@ -82,7 +100,7 @@
 		DA7A00000000000000000051 = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (DA7A00000000000000000411,);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		DA7A00000000000000003000 /* ArcCloud.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002000 /* ArcCloud.jpg */; };
@@ -176,7 +194,7 @@
 			dependencies = (DA7A00000000000000000072,);
 			fileSystemSynchronizedGroups = (DA7A00000000000000000022,);
 			name = DiaryTests;
-			packageProductDependencies = ();
+			packageProductDependencies = (DA7A00000000000000000402,);
 			productName = DiaryTests;
 			productReference = DA7A00000000000000000032;
 			productType = "com.apple.product-type.bundle.unit-test";
@@ -202,7 +220,7 @@
 		DA7A00000000000000000052 = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (DA7A00000000000000000412,);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		DA7A00000000000000000062 = {
@@ -304,6 +322,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
+				OTHER_SWIFT_FLAGS = ("$(inherited)", "-Xcc", "-DSQLITE_HAS_CODEC",);
 				SWIFT_VERSION = 6.0;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
@@ -336,6 +355,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				ONLY_ACTIVE_ARCH = NO;
 				SDKROOT = iphoneos;
+				OTHER_SWIFT_FLAGS = ("$(inherited)", "-Xcc", "-DSQLITE_HAS_CODEC",);
 				SWIFT_VERSION = 6.0;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
@@ -360,8 +380,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = NO;
-				CURRENT_PROJECT_VERSION = 24;
-				MARKETING_VERSION = 1.6.0;
+				CURRENT_PROJECT_VERSION = 25;
+				MARKETING_VERSION = 1.7.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Diary/Sky/SkyBridge.h";
@@ -379,8 +399,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = NO;
-				CURRENT_PROJECT_VERSION = 24;
-				MARKETING_VERSION = 1.6.0;
+				CURRENT_PROJECT_VERSION = 25;
+				MARKETING_VERSION = 1.7.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Diary/Sky/SkyBridge.h";
@@ -404,8 +424,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 24;
-				MARKETING_VERSION = 1.6.0;
+				CURRENT_PROJECT_VERSION = 25;
+				MARKETING_VERSION = 1.7.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).tests";
 				BUNDLE_LOADER = "$(TEST_HOST)";
@@ -420,8 +440,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 24;
-				MARKETING_VERSION = 1.6.0;
+				CURRENT_PROJECT_VERSION = 25;
+				MARKETING_VERSION = 1.7.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).tests";
 				BUNDLE_LOADER = "$(TEST_HOST)";
@@ -442,8 +462,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 24;
-				MARKETING_VERSION = 1.6.0;
+				CURRENT_PROJECT_VERSION = 25;
+				MARKETING_VERSION = 1.7.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).uitests";
 				TEST_TARGET_NAME = Diary;
@@ -457,8 +477,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 24;
-				MARKETING_VERSION = 1.6.0;
+				CURRENT_PROJECT_VERSION = 25;
+				MARKETING_VERSION = 1.7.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).uitests";
 				TEST_TARGET_NAME = Diary;

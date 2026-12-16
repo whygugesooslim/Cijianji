@@ -7,6 +7,11 @@
 typedef struct { uint8_t r, g, b, a; } Pixel;
 static const float tau = 6.28318530718f;
 
+static inline int light(const Pixel *pixels,int w,int h,int x,int y) {
+    int row=y<0 ? 0 : y>=h ? h-1 : y;
+    return pixels[row*w + (x<0 ? 0 : x>=w ? w-1 : x)].g;
+}
+
 static inline float limit(float a, float low, float high) { return fmaxf(low, fminf(high, a)); }
 static inline float unit(float a) { return limit(a, 0, 1); }
 static inline uint8_t byte(float v) { return (uint8_t)limit(v + .5f, 0, 255); }
@@ -20,13 +25,13 @@ static inline float random01(uint32_t *seed) {
     *seed = 1664525u * *seed + 1013904223u;
     return (float)*seed * (1.f/4294967296.f);
 }
-static uint32_t scatter(uint32_t x) {
+static inline uint32_t scatter(uint32_t x) {
     x = (x ^ (x >> 16)) * 0x7feb352du;
     x = (x ^ (x >> 15)) * 0x846ca68bu;
     return x ^ (x >> 16);
 }
 
-static float *grainTable(uint32_t seed) {
+static inline float *grainTable(uint32_t seed) {
     float *values = malloc(65536 * sizeof(float));
     if (values) for (int i = 0; i < 65536; ++i) values[i] = 2*random01(&seed)-1;
     return values;

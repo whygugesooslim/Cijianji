@@ -97,6 +97,22 @@ final class SkyTests: XCTestCase {
         XCTAssertEqual(hold.release, .read(1))
     }
 
+    func testStationaryLiftPreservesMomentumUntilDriftTakesOver() throws {
+        let book = try timeline([0, 2])
+        var scroll = SkyScroll()
+        scroll.move(to: 0.02, in: book, sample: 0.05)
+        scroll.move(to: 0.02, in: book)
+        XCTAssertFalse(scroll.advance(0.05, theme: .whiteNebula, in: book))
+        XCTAssertEqual(scroll.position, 0.02734, accuracy: 1e-9)
+        XCTAssertTrue(scroll.advance(0.05, theme: .whiteNebula, in: book))
+        XCTAssertFalse(scroll.fast)
+        scroll.stop()
+        scroll.move(to: book.last + 2, in: book)
+        XCTAssertEqual(scroll.position, book.last + 1.04)
+        XCTAssertFalse(scroll.advance(0.05, theme: .whiteNebula, in: book))
+        XCTAssertLessThan(scroll.position, book.last + 1.04)
+    }
+
     func testThermalBudgetPrefersTouchOverDrift() {
         for limited in [false, true] {
             XCTAssertEqual(SkyFrame.rate(peak: 120, constrained: limited, interacting: false, zoom: false), limited ? 15 : 30)
@@ -813,10 +829,10 @@ final class SkyTests: XCTestCase {
         XCTAssertEqual(seed, SkyIdentity.load(from: try XCTUnwrap(UserDefaults(suiteName: suite))))
         XCTAssertNotEqual(seed, 0)
         for plate in [SkyNebula, SkyGalaxy, SkyFragments] {
-            func sample(_ key: UInt64, _ row: Int64) -> Data {
-                var data = Data(count: 192 * 180 * 4)
+            func sample(_ key: UInt64, _ row: Int64, height: Int = 180) -> Data {
+                var data = Data(count: 192 * height * 4)
                 let painted = data.withUnsafeMutableBytes {
-                    sky_paint_strip($0.bindMemory(to: UInt8.self).baseAddress, 192, 180, 160,
+                    sky_paint_strip($0.bindMemory(to: UInt8.self).baseAddress, 192, Int32(height), 160,
                                     plate, key, row, nil)
                 }
                 XCTAssertEqual(painted, 1)
@@ -825,7 +841,13 @@ final class SkyTests: XCTestCase {
             let start = sample(seed, -90)
             XCTAssertNotEqual(start, sample(seed ^ (1 << 60), -90))
             XCTAssertNotEqual(start, sample(seed, -90 + Int64((160.0 * 2.0625 * 2.555).rounded())))
-            XCTAssertEqual(start, sample(seed, -90))
+            // Compare independent windows spanning both joins, including a short last batch.
+            let strip = sample(seed, -672, height: 1380)
+            for top in [582, 1200] {
+                let offset = top * 192 * 4
+                let expected = top == 582 ? start : sample(seed, Int64(top - 672))
+                XCTAssertEqual(strip[offset..<(offset + expected.count)], expected)
+            }
         }
     }
 

@@ -1,133 +1,6 @@
 import UIKit
 
-struct SkySpot {
-    let index: Int
-    let center: CGPoint
-    let radius: CGFloat
-
-    func distance(to point: CGPoint) -> CGFloat {
-        hypot(point.x - center.x, point.y - center.y)
-    }
-}
-
-struct SkyFrame {
-    let size: CGSize
-    let time: CGFloat
-    let timeline: SkyTimeline
-    var scroll: CGFloat
-    let level: SkyLevel
-    var zoom: CGFloat
-    let focus: Int?
-    var touched: Int?
-    let swipe: CGFloat
-    var finger: CGPoint?
-    var dustPhase: CGFloat = 0
-    var innerLight: CGFloat = 0
-    var constrained = false
-    var dragging = false
-    var reveal: CGFloat = 0
-    var motion = true
-    var calendarScroll: CGFloat?
-    var calendarField: SkyTexture?
-    var landings: [Int: CGPoint] = [:]
-    var pivot = CGPoint(x: 0.5, y: 0.5)
-
-    static func rate(peak: Float, constrained: Bool, interacting: Bool, zoom: Bool) -> Float {
-        if zoom && !constrained { return peak }
-        if interacting || zoom { return min(peak, 60) }
-        return constrained ? 15 : 30
-    }
-
-    var width: CGFloat { size.width }
-    var height: CGFloat { size.height }
-    var worldScroll: CGFloat { scroll - timeline.last }
-    var home: CGFloat { smooth(zoom - 1) }
-    var month: CGFloat { smooth(zoom) }
-    var lift: CGFloat { zoom > 2 ? 0.43 * tanh((zoom - 2) / 0.43) : 0 }
-    var scale: CGFloat { 1 + lift - 0.15 * max(0, 1 - 0.5 * zoom) }
-
-    func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-        CGPoint(x: (x + (x - pivot.x) * lift) * width, y: (y + (y - pivot.y) * lift) * height)
-    }
-
-    func fieldOrigin(_ texture: SkyTexture, at phase: CGFloat) -> CGPoint {
-        let center = point(0.5, 0.5)
-        let y = center.y + (texture.start + texture.bounded(phase) - 0.5) * height * scale
-        return CGPoint(x: center.x - width * scale * SkyArt.coverage / 2, y: y)
-    }
-
-    /// A calendar date and its home light follow the same path, including drift.
-    /// Faraway days disappear just past the edge instead of racing across many screens.
-    func dayCenter(_ index: Int, theme: SkyTheme, slot: Int? = nil) -> CGPoint {
-        let target = projected(index, theme: theme).spot.center
-        guard home < 1, let focus else { return target }
-        let chosen = timeline.entries[focus]
-        guard timeline.entries[index].period == chosen.period,
-              let days = timeline.byMonth[chosen.period],
-              let position = slot ?? days.firstIndex(of: index).map({ days.count - $0 - 1 }) else { return target }
-        let day = SkyTimeline.dayPoint(month: chosen.month, index: position, total: days.count)
-        let anchor = timeline.monthPoint(chosen.period)
-        let factor = 1 + month * 2.34
-        let x = mix(anchor.x, 0.5, month) + (day.x - 0.5) * 0.256 * factor
-        let y = mix(anchor.y, 0.5, month) + (day.y - 0.5) * 0.171 * factor
-        let start = point(mix(x, day.x, month) + swipe, mix(y, day.y, month))
-        let endY = min(height * 1.42, max(-height * 0.42, target.y))
-        return CGPoint(x: mix(start.x, target.x, home), y: mix(start.y, endY, home))
-    }
-
-    // Rendering and hit testing sample the same instant, including a fragment's drift.
-    func spot(_ index: Int, theme: SkyTheme) -> (spot: SkySpot, fade: CGFloat) {
-        let (target, fade) = projected(index, theme: theme)
-        guard home < 1 else { return (target, fade) }
-        return (SkySpot(index: index, center: dayCenter(index, theme: theme), radius: target.radius), fade)
-    }
-
-    func projected(_ index: Int, theme: SkyTheme) -> (spot: SkySpot, fade: CGFloat) {
-        let phase = CGFloat(timeline.rank(index)) * 2.17
-        let site = landings[index] ?? timeline.suggested(index, theme: theme)
-        let x = site.x
-        var y = site.y + worldScroll
-        var drift: CGFloat = 0
-        if theme.isRiver {
-            drift = 0.021 * (sin(time * 0.23 + phase) + 0.32 * cos(time * 0.32 + 2 * phase))
-            y += 0.0064 * sin(time * 0.28 + phase) + 0.003 * cos(time * 0.131 + phase)
-        } else if theme == .fragments {
-            drift = 0.036 * sin(time * 0.19 + phase)
-            y += 0.008 * sin(time * 0.26 + phase)
-        }
-        let fade = smooth((min(y, 1 - y) - 0.035) / 0.076)
-        let center = point(0.5, 0.5)
-        let position = CGPoint(x: center.x + (x + drift - 0.5) * width * scale,
-                               y: center.y + (y - 0.5) * height * scale)
-        let spot = SkySpot(index: index, center: position,
-                           radius: max(34, width * (theme == .galaxy ? 0.117 : 0.16)))
-        return (spot, fade)
-    }
-
-    func proximity(to spot: SkySpot) -> CGFloat {
-        guard let finger, level == .home else { return 0 }
-        return 1 - smooth((spot.distance(to: finger) - 45) / 105)
-    }
-
-    func targets(for theme: SkyTheme) -> [SkySpot] {
-        guard home > 0 else { return [] }
-        return timeline.visible(at: scroll).compactMap { index in
-            let value = spot(index, theme: theme)
-            return value.fade > 0.17 ? value.spot : nil
-        }
-    }
-}
-
-func smooth(_ t: CGFloat) -> CGFloat {
-    let value = min(1, max(0, t))
-    return value * value * (3 - 2 * value)
-}
-
-private func mix(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {
-    a + (b - a) * t
-}
-
-private extension CALayer {
+extension CALayer {
     func place(_ center: CGPoint, _ width: CGFloat, _ alpha: CGFloat, _ angle: CGFloat = 0,
                height: CGFloat? = nil) {
         bounds = CGRect(x: 0, y: 0, width: width, height: height ?? width)
@@ -235,7 +108,7 @@ final class SkyRenderer {
         let visible = frame.timeline.visible(at: frame.scroll)
         for index in sites.keys where !visible.contains(index) { sites[index] = nil }
         for index in visible where sites[index] == nil {
-            let proposed = frame.timeline.suggested(index, theme: art.theme, seed: art.seed)
+            let proposed = frame.timeline.suggested(index, theme: art.theme)
             sites[index] = art.field.landing(proposed, theme: art.theme, freedom: frame.timeline.freedom(index))
         }
         frame.landings = sites
@@ -247,6 +120,7 @@ final class SkyRenderer {
         layer.frame = CGRect(origin: .zero, size: frame.size)
         var spots: [SkySpot] = []
         let visible = frame.timeline.visible(at: frame.scroll)
+        let calendar = frame.overview
         // Record only the visible pieces, once, as they reach their hover brightness.
         let lit = art.theme.isRiver && frame.innerLight == 1 && !frame.dragging && frame.zoom == 2
         if lit && !lightSettled {
@@ -265,19 +139,23 @@ final class SkyRenderer {
             for beacon in beacons.values { beacon.body.isHidden = true }
             spots = openings
         } else if frame.home > 0 {
+            let size = frame.scale * frame.width * mix(0.46, 1, frame.home)
             for index in visible {
-                // Locate just offscreen, but cut out the full halo only after
-                // the surrounding texture is inside the painting margin.
-                if beacons[index] == nil, let location = sites[index] {
-                    guard frame.spot(index, theme: art.theme).fade > 0 else { continue }
-                    let beacon = Beacon(art: art, index: frame.timeline.rank(index), location: location,
-                                        entry: frame.timeline.entries[index])
+                let (spot, fade) = frame.spot(index, theme: art.theme, overview: calendar)
+                // A new mask needs the full painting margin. Keep existing lights
+                // alive while they fade, even after they stop accepting touches.
+                let beacon: Beacon
+                if let current = beacons[index] {
+                    beacon = current
+                } else {
+                    guard fade > 0, let location = sites[index] else { continue }
+                    beacon = Beacon(art: art, index: frame.timeline.rank(index), location: location,
+                                    entry: frame.timeline.entries[index])
                     beacons[index] = beacon
                     layer.addSublayer(beacon.body)
                 }
-                if let spot = beacons[index]?.draw(frame, index: index) {
-                    spots.append(spot)
-                }
+                beacon.draw(frame, spot: spot, fade: fade, size: size)
+                if fade > SkySpot.hitThreshold { spots.append(spot) }
             }
         } else {
             for beacon in beacons.values { beacon.body.isHidden = true }
@@ -295,9 +173,7 @@ final class SkyRenderer {
         if frame.level != .home { spots.removeAll(keepingCapacity: true) }
         let previous = count
         count = 0
-        if frame.home < 1, let index = frame.focus {
-            drawOverview(frame, focal: index, spots: &spots)
-        }
+        if let calendar { drawOverview(calendar, spots: &spots) }
         if previous > 0 || count > 0 { lettering.finish() }
         if previous > count {
             for globe in globes[count..<previous] { globe.isHidden = true }
@@ -405,24 +281,18 @@ final class SkyRenderer {
         if mirror { layer.setAffineTransform(layer.affineTransform().scaledBy(x: -1, y: 1)) }
     }
 
-    private func emblem(_ f: SkyFrame, index: Int, month: Bool, center: CGPoint, size: CGFloat, alpha: CGFloat) {
+    private func emblem(_ f: SkyFrame, index: Int, monthOffset: Int? = nil, angle: CGFloat,
+                        center: CGPoint, size: CGFloat, alpha: CGFloat) {
         guard alpha > 0.004 else { return }
+        let month = monthOffset != nil
         let date = f.timeline.entries[index]
         let key = month ? SkyIdentity.mix(art.seed ^ UInt64(date.period)) : date.lightKey(seed: art.seed)
         let phase = CGFloat((key >> 14) & 255) * (.pi / 128)
-        let offset = Int(SkyIdentity.mix(art.seed ^ UInt64(date.year)) % 6)
-        var variant = month ? (date.month + offset) % 6 : Int(key % 6)
+        var variant = monthOffset.map { (date.month + $0) % 6 } ?? Int(key % 6)
         if art.theme == .cloudDream && !month {
             variant = (date.cloudTone == .night ? 0 : 2) + (variant / 3) * 3
         }
         let image = (month ? art.emblems.months : art.emblems.days)[variant]
-        let angle: CGFloat = switch art.theme {
-        case .cloudDream: month ? 0.23 : 0.36
-        case .nebula, .whiteNebula: month ? 0.61 : .pi
-        case .galaxy: month ? 0.77 : 0.47
-        case .mist: month ? 0.22 : 0.48
-        default: month ? 0.74 : 0.46
-        }
         let pulse = f.motion ? sin(f.time * 0.71 + phase) * 0.036 : 0
         let broken = art.theme == .fragments || art.theme.isRiver
         let light: CGFloat = month ? (broken ? 0.83 : 0.89) : (broken ? 0.76 : 0.78)
@@ -435,24 +305,25 @@ final class SkyRenderer {
               mirror: mirror, aspect: aspect)
     }
 
-    private func drawOverview(_ f: SkyFrame, focal: Int, spots: inout [SkySpot]) {
-        let chosen = f.timeline.entries[focal]
-        let anchor = f.timeline.monthPoint(chosen.period)
-        let factor = 1 + f.month * 2.34
-        let midX = mix(anchor.x, 0.5, f.month) + f.swipe
-        let midY = mix(anchor.y, 0.5, f.month)
-
+    private func drawOverview(_ calendar: SkyFrame.Overview, spots: inout [SkySpot]) {
+        let f = calendar.frame
+        let chosen = calendar.chosen
+        let angle: (month: CGFloat, day: CGFloat) = switch art.theme {
+        case .cloudDream: (0.23, 0.36)
+        case .nebula, .whiteNebula: (0.61, .pi)
+        case .galaxy: (0.77, 0.47)
+        case .mist: (0.22, 0.48)
+        case .glass, .fragments: (0.74, 0.46)
+        }
         if f.month < 1 {
+            let offset = Int(SkyIdentity.mix(art.seed ^ UInt64(chosen.year)) % 6)
             for period in f.timeline.byYear[chosen.year] ?? [] {
                 guard let days = f.timeline.byMonth[period], let index = days.first else { continue }
                 let m = period % 100
-                let p = f.timeline.monthPoint(period)
-                let x = midX + (p.x - anchor.x) * factor
-                let y = midY + (p.y - anchor.y) * factor
-                let center = f.point(x, y)
+                let center = calendar.monthCenter(period)
                 let alpha = 1 - smooth(f.month * (m == chosen.month ? 1 : 1.5))
-                let size = (0.309 + 0.016 * sqrt(CGFloat(days.count))) * factor * f.width
-                emblem(f, index: index, month: true, center: center, size: size, alpha: alpha)
+                let size = (0.309 + 0.016 * sqrt(CGFloat(days.count))) * calendar.factor * f.width
+                emblem(f, index: index, monthOffset: offset, angle: angle.month, center: center, size: size, alpha: alpha)
                 lettering.place(SkyTimeline.monthMarks[m - 1], at: center, month: true,
                                  frame: f, touched: f.touched == index)
                 if f.level == .year { spots.append(SkySpot(index: index, center: center, radius: f.width * 0.14)) }
@@ -460,18 +331,20 @@ final class SkyRenderer {
         }
 
         guard f.month > 0 else { return }
-        let days = f.timeline.byMonth[chosen.period] ?? []
+        let days = calendar.days
         let broad = art.theme.isRiver || art.theme == .fragments
         let extent: CGFloat = broad ? 0.61 : 0.695
         let scale = min(0.414, extent / pow(CGFloat(days.count), 0.326))
+        let size = f.width * mix(0.083, scale, f.month) * (1 + f.home * 0.71)
+        let alpha = f.month * (1 - f.home)
+        let radius = min(50, max(26, size * 0.41))
         for (position, index) in days.reversed().enumerated() {
-            let center = f.dayCenter(index, theme: art.theme, slot: position)
-            let size = f.width * mix(0.083, scale, f.month) * (1 + f.home * 0.71)
-            emblem(f, index: index, month: false, center: center, size: size, alpha: f.month * (1 - f.home))
+            let center = calendar.dayCenter(index, theme: art.theme, slot: position)
+            emblem(f, index: index, angle: angle.day, center: center, size: size, alpha: alpha)
             lettering.place(SkyTimeline.dayNames[f.timeline.entries[index].day - 1], at: center, month: false,
                              frame: f, touched: f.touched == index, sparse: days.count < 7)
             if f.level == .month {
-                spots.append(SkySpot(index: index, center: center, radius: min(50, max(26, size * 0.41))))
+                spots.append(SkySpot(index: index, center: center, radius: radius))
             }
         }
     }
@@ -603,276 +476,5 @@ private final class Mote {
         let shine = 0.78 + 0.22 * sin(wave * 1.84 + glint)
         sprite.place(center, f.width * size * distance * f.scale, shine * opacity * (1 - f.lift),
                      star ? 0 : phase + 0.53 * sin(wave))
-    }
-}
-
-/// The nebula's illuminated shape is cut from that exact patch of cloud.
-/// Only the light travels. The field and mask always share the same scroll offset.
-@MainActor
-private final class Beacon {
-    let body = CALayer()
-    private let core = CALayer()
-    private let glow = CAGradientLayer()
-    private let theme: SkyTheme
-    private let angle: CGFloat
-    private var touch: CGFloat = 0
-    private var guideLight: CGFloat = 0
-    private var previous: CGFloat?
-    private let rim = CALayer()
-    private static let focusedEdge: CGFloat = 0.87
-    private let haze = CALayer()
-    private let surface: CGImage?
-    private let variant: Int
-    private var radiance: CGFloat = 0
-    private let glint: CAGradientLayer?
-    let riverKey: UInt64?
-
-    init(art: SkyArt, index: Int, location: CGPoint, entry: SkyTimeline.Entry) {
-        riverKey = art.theme.isRiver ? entry.lightKey(seed: art.seed) : nil
-        glint = art.theme.isRiver || art.theme == .whiteNebula ? CAGradientLayer() : nil
-        theme = art.theme
-        if art.theme.isRiver {
-            variant = SkyIdentity.riverSlot(index, seed: art.seed)
-        } else {
-            let count = max(1, art.chips.count)
-            let order = SkyIdentity.mix(art.seed &+ UInt64(index / count))
-            variant = (index + Int(order % UInt64(count))) % count
-        }
-        angle = art.theme == .fragments ? sin(CGFloat(index) * 2.39 + 0.35) * 1.1
-                                         : sin(CGFloat(index) * 6.89 + 1.1) * 0.78
-        haze.isHidden = true
-        haze.name = "sky.afterglow"
-        rim.name = "sky.rim"
-        body.addSublayer(haze)
-        body.addSublayer(core)
-        body.addSublayer(glow)
-        body.addSublayer(rim)
-        switch theme {
-        case .nebula, .cloudDream:
-            let mask = CALayer()
-            surface = art.field.glowMask(position: location, angle: angle, seed: index)
-            mask.contents = surface
-            glow.mask = mask
-            if theme == .cloudDream {
-                // Without a drawable, let the trace carry the light. A moving
-                // white stop would put a separate bright spot under the cloud.
-                let color = entry.cloudTone.colors.0 / 255
-                glow.backgroundColor = UIColor(red: CGFloat(color.x), green: CGFloat(color.y),
-                                               blue: CGFloat(color.z), alpha: 0.74).cgColor
-            } else {
-                let pearl = UIColor(red: 0.9, green: 0.95, blue: 1, alpha: 1)
-                let amber = UIColor(red: 1, green: 0.87, blue: 0.66, alpha: 1)
-                let hue = index.isMultiple(of: 3) ? amber : pearl
-                glow.colors = [hue.withAlphaComponent(0.49).cgColor, hue.cgColor, UIColor.white.cgColor,
-                               hue.cgColor, hue.withAlphaComponent(0.49).cgColor]
-                glow.locations = [0, 0.35, 0.5, 0.65, 1]
-            }
-        case .galaxy:
-            surface = art.stars[index % 2]
-            glow.contents = art.stars[(index + 1) % 2]
-        case .fragments:
-            surface = art.chips[index % art.chips.count]
-            glow.contents = art.stars[index % 2]
-        case .whiteNebula:
-            surface = art.chips[variant]
-            glow.contents = surface
-            if let glint {
-                glint.name = "sky.starlight"
-                glint.opacity = 0
-                glint.type = .radial
-                glint.startPoint = CGPoint(x: 0.5, y: 0.5)
-                glint.endPoint = CGPoint(x: 1, y: 1)
-                glint.colors = [1, 0.76, 0.36, 0.10, 0].map { UIColor(white: 1, alpha: $0).cgColor }
-                glint.locations = [0, 0.09, 0.28, 0.58, 1]
-                body.addSublayer(glint)
-            }
-        case .glass, .mist:
-            surface = art.chips[variant]
-            glow.contents = art.sunlit[variant]
-            glow.name = "sky.sunlit"
-            if let glint {
-                let mask = CALayer()
-                mask.contents = surface
-                glint.mask = mask
-                glint.colors = [UIColor.clear.cgColor,
-                                UIColor(red: 1, green: 0.97, blue: 0.84, alpha: 0.72).cgColor,
-                                UIColor.white.cgColor,
-                                UIColor(red: 1, green: 0.96, blue: 0.80, alpha: 0.58).cgColor,
-                                UIColor.clear.cgColor]
-                glint.locations = [0, 0.29, 0.49, 0.74, 1]
-                body.insertSublayer(glint, below: rim)
-            }
-            core.shadowColor = UIColor(red: 0.68, green: 0.45, blue: 0.20, alpha: 1).cgColor
-            core.shadowOpacity = 0.14
-            core.shadowOffset = CGSize(width: 0, height: 2)
-            core.shadowRadius = 5
-        }
-        core.contents = surface
-        if let surface {
-            let kind = (theme == .nebula || theme == .cloudDream) ? SkyCloudEdge
-                : (theme == .galaxy || theme == .whiteNebula) ? SkyRayEdge : SkyFacetEdge
-            rim.contents = SkyTexture.rim(surface, stamp: kind)
-        }
-    }
-
-    func anchor(_ index: Int, scale: CGFloat) -> SkyDustAnchor {
-        let direction = (theme == .fragments || theme.isRiver) ? atan2(core.transform.m12, core.transform.m11) : angle
-        return SkyDustAnchor(x: Float(body.position.x * scale), y: Float(body.position.y * scale),
-                             angle: Float(direction), weight: body.opacity, day: UInt32(index))
-    }
-
-    func draw(_ f: SkyFrame, index: Int) -> SkySpot? {
-        body.isHidden = false
-        let phase = CGFloat(f.timeline.rank(index)) * 2.17
-        let size = f.scale * f.width * mix(0.46, 1, f.home)
-        let (spot, fade) = f.spot(index, theme: theme)
-        let focus = f.touched == index && f.level == .home
-        let dt = max(0, f.time - (previous ?? f.time))
-        previous = f.time
-        let response = f.motion ? 1 - exp(-dt * 16) : 1
-        // A press reveals every visible entry. A moving thumb only catches
-        // the nearest contours, leaving the world and the landing points fixed.
-        body.position = spot.center
-        body.opacity = Float(fade * f.home * (1 - f.lift * 0.86))
-        let nearby = f.proximity(to: spot)
-        let reach = f.dragging && theme.isDaylight ? Self.focusedEdge : 0.58
-        let edge = focus ? Self.focusedEdge : reach * nearby
-        touch = mix(touch, edge, response)
-        if touch < 0.004 { touch = 0 }
-        let hint = f.level == .home && !f.dragging ? f.reveal : 0
-        guideLight = mix(guideLight, hint * (0.40 + 0.16 * nearby), response)
-        let held = riverKey.map(SkyCache.brightRiverDays.contains) ?? false
-        let hover = held ? Self.focusedEdge : max(touch, f.dragging ? 0 : Self.focusedEdge * f.innerLight)
-        let peak = max(hover / Self.focusedEdge, guideLight * 0.50)
-        // A remembered pearl keeps its face lit. Its edge can still answer a passing finger.
-        let accent = theme.isRiver ? touch / Self.focusedEdge : 0
-        let edgeLight: CGFloat
-        var starlight: CGFloat = 0
-        if theme == .whiteNebula {
-            let flight = f.dustPhase < 1 ? smooth(f.dustPhase / 0.42) : 0
-            let press = f.dragging ? 0 : max(f.innerLight, flight, guideLight * 0.65)
-            let linger = f.motion ? CGFloat(glint?.opacity ?? 0) * exp(-dt * (f.dragging ? 12 : 3.6)) : 0
-            if f.zoom == 2 {
-                starlight = max(f.dragging ? touch / Self.focusedEdge : 0.48 * touch, press, linger)
-                if starlight < 0.002 { starlight = 0 }
-            }
-            radiance = f.zoom == 2 ? 0.84 + 0.16 * starlight : 0
-            edgeLight = 0.87 + 0.13 * max(starlight, touch)
-        } else if theme.isDaylight {
-            // Only the material itself brightens. Nothing is emitted into open space.
-            let warm = 0.19 + 0.05 * sin(f.time * 0.89 + phase)
-            if f.zoom == 2 && fade > 0.17 {
-                let intensity = warm + peak * (0.84 - warm) + 0.16 * accent
-                radiance = f.motion ? max(intensity, radiance * exp(-dt * 4.5)) : intensity
-            } else { radiance = 0 }
-            edgeLight = theme.isRiver ? 0.78 * hover + 0.32 * accent : hover
-        } else {
-            edgeLight = max(touch, illuminate(f, visible: fade > 0.17, dt: dt))
-        }
-        let light = max(guideLight, 0.89 * radiance)
-        let drift = 1 - smooth(radiance / 0.74)
-        let flux = sin(f.time * 0.91 + phase) * drift
-
-        switch theme {
-        case .nebula, .cloudDream:
-            let width = size * 0.52
-            let height = width * f.height / f.width / 2.0625
-            core.place(.zero, width, 0.27 + 0.055 * flux + 0.39 * light, height: height)
-            glow.place(.zero, width, 0.86 + 0.115 * flux + 0.23 * light, height: height)
-            glow.mask?.frame = glow.bounds
-            if theme == .nebula {
-                let u = cos(angle), v = sin(angle)
-                let mid = 0.5 + 0.21 * sin(f.time * 0.92 + phase) * drift
-                glow.startPoint = CGPoint(x: mid - 0.29 * u, y: 0.5 - 0.29 * v)
-                glow.endPoint = CGPoint(x: mid + 0.29 * u, y: 0.5 + 0.29 * v)
-            }
-        case .galaxy:
-            core.place(.zero, size * 0.37, 0.96 + 0.04 * flux + 0.04 * light)
-            glow.place(.zero, size * 0.22, 0.66 + 0.13 * flux + 0.32 * light, -0.64)
-        case .fragments:
-            let shape = 0.387 + 0.094 * cos(phase * 5.11)
-            let tilt = -angle - 0.17 + 0.11 * sin(f.time * 0.22 + phase)
-            core.place(.zero, size * shape, 0.98, tilt)
-            let spot = CGPoint(x: cos(tilt) * size * shape * 0.137 * flux, y: sin(tilt) * size * shape * 0.137 * flux)
-            glow.place(spot, size * 0.15, 0.49 + 0.21 * flux + 0.43 * light)
-        case .whiteNebula:
-            let slot = variant
-            let shapes: [CGFloat] = [0.78, 1.18, 0.92, 1.02, 0.72, 1.1]
-            let tilt: [CGFloat] = [-0.155, 0.873, -0.023, 0.252, 0.053, -1.367]
-            let width = size * 0.3686 * shapes[slot]
-            core.place(.zero, width, 0.94 + 0.06 * flux + 0.08 * light, tilt[slot])
-            // The core is nearly white already. Extend its own fine rays and
-            // bring white light into the surrounding gold without lifting the sky.
-            glow.place(.zero, width * (0.84 + 1.08 * starlight),
-                       0.18 + 0.11 * flux + 0.68 * light + 0.21 * starlight, tilt[slot])
-            glint?.place(.zero, width * (0.64 + 0.62 * starlight), starlight)
-        case .glass, .mist:
-            let shapes: [CGFloat] = [1, 0.72, 1.23, 0.76, 1.04, 0.85, 0.97, 0.81, 1.07]
-            let tilts: [CGFloat] = [-0.6, 0.77, -0.84, 0.56, 0.11, 1.02, -0.35, 0.68, -0.69]
-            let slot = variant
-            let tilt = tilts[slot] + 0.1365 * sin(f.time * 0.212 + phase)
-            let side = size * 0.3143 * shapes[slot]
-            core.place(.zero, side, 1, tilt)
-            glow.place(.zero, side, mix(0.24 + 0.055 * flux, 1, peak), tilt)
-            if let glint {
-                glint.place(.zero, side, 0.35 + 0.37 * peak + 0.28 * accent, tilt)
-                glint.mask?.frame = glint.bounds
-                let x = 0.5 + 0.19 * sin(phase + f.time * 0.48) * (1 - peak)
-                let span = 0.25 + 0.35 * accent
-                glint.startPoint = CGPoint(x: x - span, y: 0.37)
-                glint.endPoint = CGPoint(x: x + span, y: 0.63)
-            }
-        }
-        haze.isHidden = radiance == 0
-        if !haze.isHidden, let surface {
-            let star = theme == .galaxy || theme == .whiteNebula
-            if haze.contents == nil {
-                haze.contents = star ? SkyArt.halo : SkyTexture.afterglow(surface, warm: f.timeline.rank(index).isMultiple(of: 3),
-                                                                             sunlight: theme.isDaylight)
-            }
-            let spread: CGFloat = star ? 1.24 + 0.46 * starlight : 1.5 + 0.24 * accent
-            let power: CGFloat = star ? 0.38 + 0.24 * starlight : 0.84 + 0.16 * accent
-            haze.place(.zero, core.bounds.width * spread, power * radiance, height: core.bounds.height * spread)
-            haze.transform = core.transform
-        }
-        rim.isHidden = edgeLight == 0
-        if !rim.isHidden {
-            rim.bounds = core.bounds
-            rim.position = core.position
-            rim.transform = core.transform
-            rim.opacity = Float(min(1, edgeLight))
-        }
-        return fade > 0.17 ? spot : nil
-    }
-
-    // A short glint settles into steady light on the existing mask. A day
-    // drifting in after the flight never inherits another entry's light.
-    private func illuminate(_ f: SkyFrame, visible: Bool, dt: CGFloat) -> CGFloat {
-        let p = f.dragging ? 0 : f.dustPhase
-        guard f.zoom == 2, visible, surface != nil else {
-            radiance = 0
-            return 0
-        }
-        // The outline also works without particles or a running display link.
-        let quiet = theme == .fragments && !f.dragging ? f.innerLight : 0
-        guard f.motion else {
-            radiance = 0
-            return Self.focusedEdge * quiet
-        }
-        let steady: CGFloat = 0.78
-        if quiet > 0 {
-            if quiet < 1 || radiance > 0 { radiance = quiet * steady }
-            return Self.focusedEdge * radiance / steady
-        }
-        guard radiance > 0 || (p > 0.43 && p < 1) else { return 0 }
-        let flash = smooth((p - 0.49) / 0.23) * smooth((0.98 - p) / 0.23)
-        let settled = smooth((p - 0.43) / 0.35) * (steady + (1 - steady) * flash)
-        radiance = max(settled, radiance * exp(-dt * 16))
-        if radiance < 0.003 { radiance = 0 }
-        // The flare passes. A collected shard keeps exactly the outline of a direct hold.
-        if theme == .fragments {
-            return Self.focusedEdge * min(1, radiance / steady) + (1 - Self.focusedEdge) * flash
-        }
-        return theme == .galaxy ? 0.30 * flash + 0.16 * radiance : 0.74 * flash + 0.41 * radiance
     }
 }

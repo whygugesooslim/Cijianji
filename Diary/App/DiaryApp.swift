@@ -183,10 +183,12 @@ private struct LibraryRoot: View {
     @State private var book: Notebook?
     @State private var problem: String?
     @State private var launch = 0
+    @State private var interrupted = false
     @State private var visit = 1
     @State private var opening = true
     @State private var entrance: ColorScheme?
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduced
     @AppStorage("visits") private var count = 0
     @State private var themes = ThemePreferences(defaults: DiaryApp.preferences)
@@ -216,6 +218,12 @@ private struct LibraryRoot: View {
                 }
                     .environment(themes)
                     .accessibilityHidden(opening)
+                    .task(id: !opening && phase == .active && !lock.covered, priority: .utility) {
+                        guard !opening, phase == .active, !lock.covered else { return }
+                        // Upgrade old libraries after the first sky. Searching can
+                        // finish any outstanding batches, even after suspension.
+                        try? await book.store.prepareIndex()
+                    }
                     .onChange(of: book.page == nil) { _, home in
                         if !home { paintedDaylight = nil }
                     }
@@ -249,8 +257,16 @@ private struct LibraryRoot: View {
             }
         }
         .task(priority: .utility) { await JournalFace.prepare([.current]) }
+        .onChange(of: lock.status) { _, status in
+            if interrupted, status == .open {
+                interrupted = false
+                launch += 1
+            }
+        }
         .task(id: first ? -1 : launch) {
             guard !first, book == nil else { return }
+            guard lock.status == .open else { interrupted = true; return }
+            let revision = lock.revision
             do {
                 var directory = "Notebook"
                 var locate = true
@@ -263,10 +279,11 @@ private struct LibraryRoot: View {
                 }
                 #endif
                 let root = URL.applicationSupportDirectory.appending(path: directory, directoryHint: .isDirectory)
+                let access = lock.access
                 let store = try await Task.detached {
-                    TransferFile.removeAbandoned()
-                    return try JournalStore(folder: root)
+                    return try JournalStore(folder: root, access: access)
                 }.value
+                lock.store = store
                 let notebook = Notebook(store: store, locate: locate)
                 try await notebook.load()
                 guard !Task.isCancelled else { return }
@@ -274,6 +291,14 @@ private struct LibraryRoot: View {
                 count = visit
                 book = notebook
             } catch {
+                guard !Task.isCancelled else { return }
+                // Let the first open finish before starting another conversion.
+                // A storage failure without an intervening lock still needs explicit retry.
+                if lock.enabled, lock.revision != revision {
+                    if lock.status == .open { launch += 1 }
+                    else { interrupted = true }
+                    return
+                }
                 entrance = nil
                 problem = error.localizedDescription
             }

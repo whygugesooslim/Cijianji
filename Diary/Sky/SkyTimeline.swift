@@ -100,6 +100,7 @@ struct SkyTimeline {
     let years: [Int]
     let byMonth: [Int: [Int]]
     let byYear: [Int: [Int]]
+    private let seed: UInt64
 
     // Keep a diary's civil date stable across time zones.
     init(days: [Day], cloudHours: [Day: Int]? = nil) {
@@ -110,6 +111,7 @@ struct SkyTimeline {
 
     init(_ dates: [Date], calendar: Calendar = Calendar(identifier: .gregorian),
          cloudHours: [Day: Int]? = nil, seed: UInt64 = SkyIdentity.local) {
+        self.seed = seed
         var records: [Entry] = []
         var monthMap: [Int: [Int]] = [:]
         var yearMap: [Int: [Int]] = [:]
@@ -163,7 +165,8 @@ struct SkyTimeline {
 
     func rank(_ index: Int) -> Int { entries.count - 1 - index }
 
-    func suggested(_ index: Int, theme: SkyTheme, seed: UInt64 = SkyIdentity.local) -> CGPoint {
+    // The same seed positions both visible lights and dates entering during a pinch.
+    func suggested(_ index: Int, theme: SkyTheme) -> CGPoint {
         let slot = rank(index)
         var x = Self.pointX(theme == .cloudDream ? entries[index].opening : slot, theme: theme, seed: seed)
         if theme == .fragments {
@@ -272,7 +275,7 @@ struct SkyTimeline {
         return CGPoint(x: x, y: y)
     }
 
-    static func pointX(_ index: Int, theme: SkyTheme, seed: UInt64 = SkyIdentity.local) -> CGFloat {
+    private static func pointX(_ index: Int, theme: SkyTheme, seed: UInt64) -> CGFloat {
         let points: [CGFloat]
         switch theme {
         case .nebula: points = [0.688,0.30,0.704,0.482,0.23,0.654,0.323,0.496,0.722,0.34,0.55,0.278]
