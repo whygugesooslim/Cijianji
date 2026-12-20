@@ -194,6 +194,7 @@ final class PerformanceTests: XCTestCase {
                 XCTAssertNotNil(oldest?.sealedAt)
                 XCTAssertEqual(late.first?.late, true)
                 XCTAssertEqual(try destination.media.load(second), Data([4, 5]))
+                try await measureChecks("3650天", store: store, archive: archive.file, days: count, files: 2)
             }
             #endif
         }
@@ -221,6 +222,48 @@ final class PerformanceTests: XCTestCase {
             } while !Task.isCancelled
             return peak
         }
+    }
+
+    private func measureChecks(_ sample: String, store: JournalStore, archive: URL, days: Int, files: Int) async throws {
+        for local in [false, true] {
+            let usage = try await store.storageUsage()
+            let progress = Progress(totalUnitCount: -1)
+            let initial = Self.footprint()
+            let monitor = Self.monitorFootprint(from: initial)
+            defer { monitor.cancel() }
+            let start = ContinuousClock.now
+            if local {
+                let result = try await store.checkLibrary(progress: progress)
+                XCTAssertEqual(result, LibraryCheck(days: days, originals: files))
+            } else {
+                let result = try await store.verifyBackup(archive, password: "往日", progress: progress)
+                XCTAssertEqual(result, BackupSummary(days: days, attachments: files))
+            }
+            let elapsed = ContinuousClock.now - start
+            monitor.cancel()
+            let delta = await monitor.value - initial
+            print("[BENCH] \(sample) \(local ? "本机检查" : "只读验证") 耗时=\(elapsed) 进程峰值增量=\(delta)B")
+            XCTAssertTrue(progress.isFinished)
+            let after = try await store.storageUsage()
+            XCTAssertEqual(after, usage)
+        }
+    }
+
+    func testLargeOriginalVerificationAndInspection() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root, access: VaultSession(.init(size: .bits256)))
+        let audio = MediaFile(name: "样本.m4a")
+        let size = UInt64(64 * FileFrames.chunk + 13)
+        let original = store.media.url(for: audio)
+        try store.media.write(original, size: size) { Data(repeating: 0x27, count: $0) }
+        var passage = Sample.note("合成字节，验证流程无需解码媒体")
+        passage.blocks.append(DiaryBlock(kind: .audio, assets: [audio]))
+        try await Sample.write(store, [passage])
+        let archive = try await store.backup(password: "往日")
+        defer { archive.discard() }
+        try await measureChecks("64MiB附件", store: store, archive: archive.file, days: 1, files: 1)
+        XCTAssertEqual(try FileFrames.regularSize(original), try FileFrames.encryptedSize(size))
     }
 
     func testEncrypted48MPPhotoPreviewAndDetail() async throws {

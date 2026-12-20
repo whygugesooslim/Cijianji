@@ -3,6 +3,8 @@ import Foundation
 struct RestoreReport: Equatable, Sendable {
     var added = 0
     var unchanged = 0
+    var repaired = 0
+    var recoveryFingerprint: Data?
     var conflicts = [Day]()
 
     var message: String {
@@ -77,7 +79,32 @@ extension Progress {
     }
 }
 
+private func readArchive<T>(_ file: URL, _ body: (URL) throws -> T) throws -> T {
+    try Task.checkCancellation()
+    let scope = file.startAccessingSecurityScopedResource()
+    defer { if scope { file.stopAccessingSecurityScopedResource() } }
+    let coordinator = NSFileCoordinator()
+    var failure: NSError?
+    var result: Result<T, Error>?
+    coordinator.coordinate(readingItemAt: file, options: .withoutChanges, error: &failure) { source in
+        result = Result {
+            try Task.checkCancellation()
+            return try body(source)
+        }
+    }
+    if let result { return try result.get() }
+    if let failure { throw failure }
+    throw JournalFailure.invalid
+}
+
 extension JournalStore {
+    @concurrent nonisolated func verifyBackup(_ file: URL, password: String,
+                                              progress: Progress? = nil) async throws -> BackupSummary {
+        try readArchive(file) {
+            try DiaryBackup.verify(from: $0, password: password, session: media.session, progress: progress)
+        }
+    }
+
     // The store stays on its actor throughout the write. Retain the dates
     // for a consistent snapshot and load just one day's content at a time.
     private func transferEntry(_ day: Day) throws -> JournalEntry {
@@ -87,80 +114,110 @@ extension JournalStore {
     }
 
     func backup(password: String, progress: Progress? = nil) throws -> TransferFile {
-        guard session == nil else { throw JournalFailure.busy }
-        let days = Array(try db.days().reversed())
-        let result = try TransferFile(name: "日记-\(Day(.now)).diary")
-        do {
-            try DiaryBackup.write(count: days.count, media: media, password: password, to: result.file,
-                                   progress: progress) { try transferEntry(days[$0]) }
-            return result
-        } catch {
-            result.discard()
-            throw error
+        try LibraryLog.backup.recordFailure {
+            guard session == nil else { throw JournalFailure.busy }
+            let days = Array(try db.days().reversed())
+            let result = try TransferFile(name: "日记-\(Day(.now)).diary")
+            do {
+                try DiaryBackup.write(count: days.count, media: media, password: password, to: result.file,
+                                       progress: progress) { index in
+                    let day = days[index]
+                    do { return try transferEntry(day) }
+                    catch JournalFailure.invalid, is DecodingError { throw BackupSourceIssue.entry(day) }
+                }
+                return result
+            } catch {
+                result.discard()
+                throw error
+            }
         }
     }
 
-    func restore(_ file: URL, password: String, progress: Progress? = nil) throws -> RestoreReport {
-        guard session == nil else { throw JournalFailure.busy }
-        beginTransfer()
-        defer { endTransfer() }
-        let scope = file.startAccessingSecurityScopedResource()
-        defer { if scope { file.stopAccessingSecurityScopedResource() } }
-        let stage = try TransferFile(name: "Records", directory: true)
-        defer { stage.discard() }
-        let staging = MediaVault(directory: stage.file, session: media.session)
-        // Wait for the file provider before opening a write transaction.
-        var coordinationError: NSError?
-        var result: Result<RestoreReport, Error>?
-        NSFileCoordinator().coordinate(readingItemAt: file, options: .withoutChanges, error: &coordinationError) { source in
-            result = Result { try restoreContents(of: source, password: password, staging: staging, progress: progress) }
+    func restore(_ file: URL, password: String, progress: Progress? = nil,
+                 repairOnly: Bool = false) throws -> RestoreReport {
+        try LibraryLog.restore.recordFailure {
+            guard session == nil, !repairOnly || (canMaintainLibrary && !synchronizing) else { throw JournalFailure.busy }
+            beginTransfer()
+            defer { endTransfer() }
+            let stage = try TransferFile(name: "Records", directory: true)
+            defer { stage.discard() }
+            let staging = MediaVault(directory: stage.file, session: media.session)
+            return try readArchive(file) { source in
+                try restoreContents(of: source, password: password, staging: staging, progress: progress, repairOnly: repairOnly)
+            }
         }
-        if let result { return try result.get() }
-        if let coordinationError { throw coordinationError }
-        throw JournalFailure.invalid
     }
 
     private func restoreContents(of source: URL, password: String, staging: MediaVault,
-                                 progress: Progress?) throws -> RestoreReport {
+                                 progress: Progress?, repairOnly: Bool) throws -> RestoreReport {
         var report = RestoreReport()
         var created = [URL]()
-        do {
-            try db.transaction {
-                // Keep only one decoded day at a time. Its rows stay private
-                // to this transaction until the whole archive is verified.
-                let files = try DiaryBackup.read(from: source, password: password, staging: staging, progress: progress) { entry in
-                    try entry.validate()
-                    guard !entry.isEmpty else { return false }
-                    let current = try db.entry(entry.day)
-                    if let current, !current.isEmpty {
-                        if current.sameContent(as: entry) { report.unchanged += 1 }
-                        else { report.conflicts.append(entry.day) }
+        try media.checkDirectory()
+        // If a digest is already available locally, require it too. Never create an index
+        // or contact a service just to check or repair a backup.
+        let checkDigests = try repairOnly && db.query(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_files'") == 1
+        var expected = [String: Data]()
+        func check() throws {
+            if Task.isCancelled || progress?.isCancelled == true { throw CancellationError() }
+            try db.checkAccess()
+        }
+        func perform() throws {
+            let vault = media
+            let select: ((String) throws -> Bool)? = repairOnly ? { try vault.isMissing($0) } : nil
+            let files = try DiaryBackup.read(from: source, password: password, staging: staging,
+                                             progress: progress, select: select, onVerified: {
+                report.recoveryFingerprint = $0.recoveryFingerprint
+            }) { entry in
+                guard !entry.isEmpty else { return false }
+                let current = try db.entry(entry.day)
+                if let current, !current.isEmpty {
+                    guard current.sameContent(as: entry) else {
+                        report.conflicts.append(entry.day)
                         return false
                     }
-                    var restored = entry
-                    restored.reinstating(over: current, at: .now)
-                    try db.put(restored)
-                    report.added += 1
-                    return true
-                }
-
-                // Publish files only after authenticating the archive through its
-                // final frame. A failure here rolls back the rows and new files.
-                let fm = FileManager.default
-                for from in files {
-                    try Task.checkCancellation()
-                    let to = media.directory.appendingPathComponent(from.lastPathComponent)
-                    if fm.fileExists(atPath: to.path) {
-                        guard try staging.digest(from) == media.digest(to) else { throw JournalFailure.invalid }
-                    } else {
-                        try fm.createDirectory(at: media.directory, withIntermediateDirectories: true)
-                        try fm.moveItem(at: from, to: to)
-                        created.append(to)
+                    report.unchanged += 1
+                    if checkDigests {
+                        for file in current.media where try vault.isMissing(file.fileName) {
+                            expected[file.fileName] = try db.verified(file)?.proof.digest
+                        }
                     }
+                    return repairOnly
                 }
-                try Task.checkCancellation()
-                try db.checkAccess()
+                guard !repairOnly else { return false }
+                var restored = entry
+                restored.reinstating(over: current, at: .now)
+                try db.put(restored)
+                report.added += 1
+                return true
             }
+
+            // Only publish after the authenticated terminator AND physical EOF.
+            let fm = FileManager.default
+            for from in files {
+                try check()
+                let name = from.lastPathComponent
+                let to = media.directory.appendingPathComponent(name)
+                if try !media.isMissing(name) {
+                    if repairOnly { continue }
+                    guard try staging.digest(from) == media.digest(to) else { throw JournalFailure.invalid }
+                } else {
+                    if let digest = expected[name], try Data(staging.digest(from)) != digest {
+                        throw JournalFailure.invalid
+                    }
+                    try fm.createDirectory(at: media.directory, withIntermediateDirectories: true)
+                    try media.checkDirectory()
+                    try fm.moveItem(at: from, to: to)
+                    created.append(to)
+                    if repairOnly { report.repaired += 1 }
+                }
+            }
+            try check()
+        }
+        do {
+            // Repair holds the store actor but never opens a database write transaction.
+            if repairOnly { try perform() }
+            else { try db.transaction(perform) }
         } catch {
             for item in created { try? FileManager.default.removeItem(at: item) }
             throw error

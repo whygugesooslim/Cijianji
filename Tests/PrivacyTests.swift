@@ -1,6 +1,7 @@
 import CloudKit
 import CryptoKit
 import LocalAuthentication
+import Security
 import XCTest
 @testable import Diary
 
@@ -66,7 +67,12 @@ final class PrivacyTests: XCTestCase {
         try fm.removeItem(at: source.url(for: audio))
         let failed = Progress(totalUnitCount: -1)
         XCTAssertThrowsError(try DiaryBackup.write(count: entries.count, media: source, password: password,
-                                                    to: archive, progress: failed) { entries[$0] })
+                                                    to: archive, progress: failed) { entries[$0] }) { error in
+            XCTAssertEqual(error as? BackupSourceIssue, .original(second.day))
+            XCTAssertEqual(LibraryLog.category(error), "media")
+            XCTAssertTrue(error.localizedDescription.contains(second.day.description))
+            XCTAssertFalse(error.localizedDescription.contains(audio.fileName))
+        }
         XCTAssertFalse(failed.isFinished)
         XCTAssertEqual(try Data(contentsOf: archive), bytes)
         XCTAssertFalse(try fm.contentsOfDirectory(atPath: root.path).contains { $0.hasSuffix(".partial") })
@@ -105,6 +111,43 @@ final class PrivacyTests: XCTestCase {
             XCTAssertThrowsError(try DiaryBackup.read(from: archive, password: password, staging: stage) { _ in needed })
             XCTAssertFalse(fm.fileExists(atPath: stage.url(for: file).path))
         }
+    }
+
+    func testVerificationRequiresValidContentInsideAuthenticatedFrames() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let archive = root.appending(path: "early.diary")
+        let password = "旧备份样本"
+        let key = SymmetricKey(size: .bits256)
+        let wrapped = try key.withUnsafeBytes { try BackupCipher.seal(Data($0), password: password) }
+        let header = Data("DIARYAR".utf8) + [1] + FileFrames.word(UInt64(wrapped.count)) + wrapped
+        try header.write(to: archive)
+        let file = try FileHandle(forWritingTo: archive)
+        try file.seekToEnd()
+        let frames = FileFrames(file: file, key: key, header: header)
+        let wrong = JournalEntry(day: Day(Sample.midday), late: [Sample.note("没有封存的补记")])
+        let data = try JSONEncoder().encode(wrong)
+        for part in [FileFrames.word(1), FileFrames.word(UInt64(data.count)), data, Data("finished".utf8)] {
+            try frames.write(part)
+        }
+        try file.close()
+        XCTAssertThrowsError(try DiaryBackup.verify(from: archive, password: password)) { error in
+            guard case JournalFailure.invalid = error else { return XCTFail("应由日记内容检查拒绝") }
+        }
+    }
+
+    func testIdempotentCredentialDeletionAndFixedDiagnosticCodes() throws {
+        try DeviceCredentials.checkDeletion(errSecSuccess)
+        try DeviceCredentials.checkDeletion(errSecItemNotFound)
+        XCTAssertThrowsError(try DeviceCredentials.checkDeletion(errSecInteractionNotAllowed))
+        XCTAssertThrowsError(try DeviceCredentials.checkDeletion(errSecAuthFailed))
+        XCTAssertNil(LibraryLog.category(CancellationError()))
+        XCTAssertNil(LibraryLog.category(JournalFailure.busy))
+        XCTAssertEqual(LibraryLog.category(JournalFailure.storage("私人正文")), "storage")
+        XCTAssertEqual(LibraryLog.category(CocoaError(.fileWriteOutOfSpace, userInfo: [NSFilePathErrorKey: "地点"])), "space")
+        XCTAssertEqual(LibraryLog.category(BackupCipher.Failure.invalidData), "archive")
+        XCTAssertEqual(LibraryLog.category(LibraryProtection.Failure.committed), "reopen")
     }
 
     func testEncryptedEnvelopeRejectsCorruptData() throws {
@@ -270,7 +313,8 @@ final class PrivacyTests: XCTestCase {
         gate.deactivate()
         XCTAssertTrue(gate.covered)
         gate.activate(protectedData: true)
-        let first = try await gate.prepare(.firstSetup, password: "012345", kind: .sixDigits)
+        let issued = try await gate.prepare(.firstSetup, password: "012345", kind: .sixDigits)
+        let first = try XCTUnwrap(issued)
         do {
             try await gate.confirm("----")
             XCTFail("未核对密钥就已开启")
@@ -330,10 +374,11 @@ final class PrivacyTests: XCTestCase {
         let next = try await restarted.prepare(
             .recovery(first.groups.joined()), password: "测试 + 123", kind: .phrase
         )
-        try await restarted.confirm(next.groups[next.challenge])
+        XCTAssertNil(next)
         XCTAssertTrue(restarted.mounted)
         let credential = try await storage.load()
-        XCTAssertNil(try XCTUnwrap(credential).master(recovery: first.groups.joined()))
+        XCTAssertEqual(try XCTUnwrap(credential).master(recovery: first.groups.joined()),
+                       try XCTUnwrap(credential).master(password: "测试 + 123"))
         try await restarted.disable(password: "测试 + 123")
         XCTAssertFalse(restarted.enabled)
     }

@@ -147,6 +147,11 @@ final class IntegrationTests: XCTestCase {
         see("settings.storage").tap()
         see("storage.total")
         XCTAssertTrue(app.staticTexts["手绘"].exists)
+        see("storage.check").tap()
+        let result = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '已核对 1 天、1 份附件'")).firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 5))
+        app.alerts.buttons["好"].tap()
+        XCTAssertFalse(any["storage.repair"].exists)
         app.navigationBars.buttons.element(boundBy: 0).tap()
         see("settings.export").tap()
         let export = see("export.go")
@@ -265,37 +270,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(see("settings.lock").frame.minY, start, accuracy: 3)
     }
 
-    func testEncryptedBackupPickerAndRestore() throws {
-        // An earlier backup in Recents must not make this run pass.
-        let password = String(Int.random(in: 100_000...999_999))
-        let tag = String(Int.random(in: 100_000_000...999_999_999))
-        try open()
-        see("sky.surface").pinch(withScale: 2.5, velocity: 2)
-        let input = see("editor.text")
-        input.tap()
-        input.typeText("413512")
-        see("entry.finish").tap()
-        see("reader.close").tap()
-        settings()
-        see("settings.backup").tap()
-        for id in ["backup.password", "backup.confirm"] {
-            let field = see(id)
-            field.tap()
-            field.typeText(password)
-        }
-        see("backup.proceed").tap()
-        saveInFiles(tag: tag)
-
-        app.terminate()
-        try open()
-        settings()
-        see("settings.backup").tap()
-        app.buttons["恢复"].tap()
-        XCTAssertTrue(app.buttons["恢复"].isSelected)
-        let field = see("backup.password")
-        field.tap()
-        field.typeText(password)
-        see("backup.proceed").tap()
+    private func chooseBackup(tag: String, retry: Bool) {
         let current = NSPredicate(format: "label CONTAINS %@", tag)
         let backup = any.matching(current).firstMatch
         // File Provider can take over ten seconds to start on a new simulator.
@@ -303,15 +278,17 @@ final class IntegrationTests: XCTestCase {
         let locations = NSPredicate(format: "label IN %@", ["浏览", "Browse", "最近项目", "Recents"])
         let provider = any.matching(NSCompoundPredicate(orPredicateWithSubpredicates: [current, locations, localStorage])).firstMatch
         XCTAssertTrue(provider.waitForExistence(timeout: 30))
-        // Re-enter the same restore panel without changing the type or password.
-        let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "关闭", "Cancel", "Close"])).firstMatch
-        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
-        cancel.tap()
-        XCTAssertTrue(provider.waitForNonExistence(timeout: 5))
-        let reopen = see("backup.proceed")
-        XCTAssertTrue(reopen.isEnabled)
-        reopen.tap()
-        XCTAssertTrue(provider.waitForExistence(timeout: 30))
+        if retry {
+            // Re-enter the same restore panel without changing the type or password.
+            let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "关闭", "Cancel", "Close"])).firstMatch
+            XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+            cancel.tap()
+            XCTAssertTrue(provider.waitForNonExistence(timeout: 5))
+            let reopen = see("backup.proceed")
+            XCTAssertTrue(reopen.isEnabled)
+            reopen.tap()
+            XCTAssertTrue(provider.waitForExistence(timeout: 30))
+        }
         if !backup.waitForExistence(timeout: 3) {
             let browse = app.tabBars.buttons.matching(NSPredicate(format: "label IN %@", ["浏览", "Browse"])).firstMatch
             if browse.exists, browse.isHittable { browse.tap() }
@@ -330,8 +307,55 @@ final class IntegrationTests: XCTestCase {
         backup.tap()
         let openDocument = app.buttons.matching(NSPredicate(format: "label IN %@", ["打开", "Open"])).firstMatch
         if openDocument.waitForExistence(timeout: 2) && openDocument.isEnabled { openDocument.tap() }
-        let report = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '补入 1 天'")).firstMatch
-        XCTAssertTrue(report.waitForExistence(timeout: 9))
+    }
+
+    func testEncryptedBackupPickerAndRestore() throws {
+        // An earlier backup in Recents must not make this run pass.
+        let tag = String(Int.random(in: 100_000_000...999_999_999))
+        try open()
+        see("sky.surface").pinch(withScale: 2.5, velocity: 2)
+        let input = see("editor.text")
+        input.tap()
+        input.typeText("413512")
+        see("entry.finish").tap()
+        see("reader.close").tap()
+        settings()
+        see("settings.backup").tap()
+        let proceed = see("backup.proceed")
+        proceed.tap()
+        let groups = (0..<2).flatMap { see("recovery.row.\($0)").label.split(separator: " ").map(String.init) }
+        XCTAssertEqual(groups.count, 8)
+        XCTAssertTrue(groups.allSatisfy { $0.count == 4 })
+        proceed.tap()
+        let challenge = see("backup.password")
+        let label = challenge.placeholderValue ?? challenge.label
+        let index = try XCTUnwrap(Int(label.filter(\.isNumber)))
+        XCTAssertTrue((1...8).contains(index))
+        challenge.tap()
+        challenge.typeText(groups[index - 1])
+        proceed.tap()
+        saveInFiles(tag: tag)
+
+        app.terminate()
+        try open()
+        settings()
+        see("settings.backup").tap()
+        for mode in ["验证", "恢复"] {
+            app.buttons[mode].tap()
+            XCTAssertTrue(app.buttons[mode].isSelected)
+            let field = see("backup.password")
+            field.tap()
+            field.typeText(groups.joined())
+            see("backup.proceed").tap()
+            chooseBackup(tag: tag, retry: mode == "恢复")
+            let text = mode == "验证" ? "验证通过。共 1 天" : "补入 1 天"
+            let report = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+            XCTAssertTrue(report.waitForExistence(timeout: 9))
+            app.alerts.buttons[mode == "验证" ? "暂不使用" : "沿用这把密钥"].tap()
+        }
+        app.buttons["备份"].tap()
+        XCTAssertTrue(see("backup.password").isHittable)
+        XCTAssertFalse(any["recovery.row.0"].exists)
     }
 
     func testAutomaticOrUnavailableCityDoesNotBlockWriting() throws {

@@ -54,6 +54,178 @@ final class TransferTests: XCTestCase {
         XCTAssertEqual(budget(.milliseconds(1500)), cold)
     }
 
+    func testVerifyDoesNotRestoreAndRejectsInvalidSourceBeforeReplacement() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try JournalStore(folder: root.appending(path: "source"))
+        let access = VaultSession(.init(size: .bits256))
+        let target = try JournalStore(folder: root.appending(path: "target"), access: access)
+        let photo = MediaFile(name: "纸.jpg")
+        try source.media.save(Data(repeating: 7, count: (1 << 20) + 19), as: photo)
+        var p = Sample.note("原文")
+        p.blocks.append(DiaryBlock(kind: .photo, assets: [photo]))
+        let entry = try await Sample.write(source, [p])
+        let code = RecoveryCode()
+        let saved = try await source.backup(password: code.compact)
+        defer { saved.discard() }
+        let progress = Progress(totalUnitCount: -1)
+        let report = try await target.verifyBackup(saved.file, password: code.groups.joined(separator: "-").lowercased(),
+                                                   progress: progress)
+        XCTAssertEqual(report, BackupSummary(days: 1, attachments: 1, recoveryFingerprint: code.fingerprint))
+        XCTAssertTrue(progress.isFinished)
+        let days = try await target.days()
+        XCTAssertTrue(days.isEmpty)
+        XCTAssertTrue(try target.media.storedFiles().isEmpty)
+        let original = try Data(contentsOf: saved.file)
+        var bad = entry
+        bad.passages[0].blocks[0].assets = [photo]
+        XCTAssertThrowsError(try DiaryBackup.write(count: 1, media: source.media,
+            password: code.compact, to: saved.file) { _ in bad }) { error in
+            XCTAssertEqual(error as? BackupSourceIssue, .entry(entry.day))
+        }
+        XCTAssertEqual(try Data(contentsOf: saved.file), original)
+        let cancelled = Progress(totalUnitCount: -1)
+        cancelled.cancel()
+        XCTAssertThrowsError(try DiaryBackup.verify(from: saved.file, password: code.compact, progress: cancelled))
+        access.lock()
+        do {
+            _ = try await target.verifyBackup(saved.file, password: code.compact)
+            XCTFail("上锁后不能继续核验")
+        } catch JournalFailure.storage {}
+        for broken in [Data(original.dropLast()), original + [0]] {
+            try broken.write(to: saved.file)
+            XCTAssertThrowsError(try DiaryBackup.verify(from: saved.file, password: code.compact))
+        }
+    }
+
+    func testCheckAndRepairOnlyMissingMatchingOriginals() async throws {
+        let root = Sample.root()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let a = try JournalStore(folder: root.appending(path: "a"))
+        let b = try JournalStore(folder: root.appending(path: "b"), access: VaultSession(.init(size: .bits256)))
+        let missing = MediaFile(name: "画.png"), kept = MediaFile(name: "照片.jpg")
+        let conflict = MediaFile(name: "录音.m4a")
+        let payload = Data(repeating: 9, count: (2 << 20) + 7)
+        for file in [missing, kept, conflict] {
+            try a.media.save(payload, as: file)
+            try b.media.save(Data([1, 2, 3]), as: file)
+        }
+        var first = Sample.note("封存")
+        first.blocks.append(DiaryBlock(kind: .drawing, assets: [missing]))
+        first.blocks.append(DiaryBlock(kind: .photo, assets: [kept]))
+        let day2 = Sample.midday + 86_400, day3 = day2 + 86_400
+        var second = Sample.note("备份", at: day2)
+        second.blocks.append(DiaryBlock(kind: .audio, assets: [conflict]))
+        try await Sample.write(a, [first], mode: .seal)
+        try await Sample.write(a, [second], at: day2, mode: .seal)
+        try await Sample.write(a, [Sample.note("不应新增", at: day3)], at: day3)
+        let local = try await Sample.write(b, [first], mode: .seal)
+        second.blocks[0].text = "本机"
+        let other = try await Sample.write(b, [second], at: day2, mode: .seal)
+        for file in [missing, conflict] { try fm.removeItem(at: b.media.url(for: file)) }
+        let before = try await b.checkLibrary()
+        XCTAssertEqual(before, LibraryCheck(days: 2, originals: 3, missing: 2, firstIssue: local.day))
+        let backup = try await a.backup(password: "样本")
+        defer { backup.discard() }
+        let bytes = try Data(contentsOf: backup.file)
+        try Data(bytes.dropLast()).write(to: backup.file)
+        do {
+            _ = try await b.restore(backup.file, password: "样本", repairOnly: true)
+            XCTFail("尾帧损坏时不发布已暂存的原件")
+        } catch BackupCipher.Failure.invalidData {}
+        XCTAssertTrue(try b.media.isMissing(missing.fileName))
+        try bytes.write(to: backup.file)
+        let progress = Progress(totalUnitCount: -1)
+        let result = try await b.restore(backup.file, password: "样本", progress: progress, repairOnly: true)
+        XCTAssertEqual(result.repaired, 1)
+        XCTAssertTrue(progress.isFinished)
+        XCTAssertEqual(try b.media.load(missing), payload)
+        XCTAssertEqual(try b.media.load(kept), Data([1, 2, 3]))
+        XCTAssertTrue(try b.media.isMissing(conflict.fileName))
+        let unchanged = try await b.entry(local.day), original = try await b.entry(other.day)
+        let count = try await b.days().count
+        XCTAssertEqual(unchanged, local)
+        XCTAssertEqual(original, other)
+        XCTAssertEqual(count, 2)
+        let bad = b.media.url(for: missing)
+        var damaged = try Data(contentsOf: bad)
+        damaged[damaged.endIndex - 1] ^= 1
+        try damaged.write(to: bad)
+        let checked = try await b.checkLibrary()
+        XCTAssertEqual(checked, LibraryCheck(days: 2, originals: 3, missing: 1, unreadable: 1, firstIssue: local.day))
+        let repeated = try await b.restore(backup.file, password: "样本", repairOnly: true)
+        XCTAssertEqual(repeated.repaired, 0)
+        XCTAssertEqual(try Data(contentsOf: bad), damaged)
+    }
+
+    func testRepairRollsBackEarlierMovesWhenLaterOriginalDoesNotMatch() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let files = [MediaFile(name: "初.png"), MediaFile(name: "末.png")].sorted { $0.fileName < $1.fileName }
+        var note = Sample.note("两份原件")
+        note.blocks.append(DiaryBlock(kind: .photo, assets: files))
+        for file in files { try store.media.save(Data([1, 2, 3]), as: file) }
+        let entry = try await Sample.write(store, [note], mode: .seal)
+        let backup = try await store.backup(password: "样本")
+        defer { backup.discard() }
+
+        // A prior local fingerprint exists only for the last original in publication order.
+        let database = try JournalDatabase(folder: root)
+        try database.prepareSync(reset: false)
+        let last = files[1]
+        let earlier = AttachmentProof(fileName: last.fileName, size: 3, digest: Data(repeating: 0, count: 32))
+        try database.confirm(last, proof: earlier, stamp: LocalMediaStamp(store.media.url(for: last)))
+        for file in files { try FileManager.default.removeItem(at: store.media.url(for: file)) }
+        let progress = Progress(totalUnitCount: -1)
+        do {
+            _ = try await store.restore(backup.file, password: "样本", progress: progress, repairOnly: true)
+            XCTFail("后一个原件不符时必须撤回前一个")
+        } catch JournalFailure.invalid {}
+        XCTAssertEqual(progress.completedUnitCount, progress.totalUnitCount - 1)
+        for file in files { XCTAssertTrue(try store.media.isMissing(file.fileName)) }
+        XCTAssertEqual(try database.verified(last)?.proof, earlier)
+        let current = try await store.entry(entry.day)
+        XCTAssertEqual(current, entry)
+    }
+
+    func testCheckCatchesMalformedRowAndPlainEmptyFileWithoutWriting() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try JournalStore(folder: root)
+        let file = MediaFile(name: "空.png")
+        var note = Sample.note("字")
+        note.blocks.append(DiaryBlock(kind: .drawing, assets: [file]))
+        try library.media.save(Data([4]), as: file)
+        try await Sample.write(library, [note])
+        try Data().write(to: library.media.url(for: file))
+        let database = try JournalDatabase(folder: root)
+        try database.execute("INSERT INTO days VALUES ('2025-12-01', x'7B', 1, 1, 0)")
+        let progress = Progress(totalUnitCount: -1)
+        let checked = try await library.checkLibrary(progress: progress)
+        XCTAssertTrue(progress.isFinished)
+        let brokenDay = try XCTUnwrap(Day("2025-12-01"))
+        XCTAssertEqual(checked, LibraryCheck(days: 1, unreadableDays: 1, originals: 1,
+                                             unreadable: 1, firstIssue: brokenDay))
+        XCTAssertTrue(checked.message.contains(brokenDay.description))
+        do {
+            let file = try await library.backup(password: "样本")
+            file.discard()
+            XCTFail("含损坏日记的库不应生成备份")
+        } catch let issue as BackupSourceIssue {
+            XCTAssertEqual(issue, .entry(brokenDay))
+            XCTAssertTrue(issue.localizedDescription.contains(brokenDay.description))
+            XCTAssertEqual(LibraryLog.category(issue), "invalid")
+        }
+        let usage = try await library.storageUsage()
+        XCTAssertTrue(usage.incomplete)
+        XCTAssertEqual(try database.query("SELECT 1 FROM days WHERE entry=x'7B'"), 1)
+        let cancelled = Progress(totalUnitCount: -1)
+        cancelled.cancel()
+        do { _ = try await library.checkLibrary(progress: cancelled); XCTFail() } catch is CancellationError {}
+    }
+
     func testDatePrecisionSurvivesRestoreAndExport() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }

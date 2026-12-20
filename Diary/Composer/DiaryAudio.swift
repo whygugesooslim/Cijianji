@@ -1,5 +1,6 @@
 import AudioToolbox
 import AVFAudio
+import Synchronization
 import SwiftUI
 
 private func audioTime(_ seconds: TimeInterval) -> String {
@@ -32,7 +33,11 @@ private struct Waveform: View {
 
 private final class AudioStreamContext {
     let reader: MediaSliceReader
-    var failure: Error?
+    private let firstFailure = Mutex<Error?>(nil)
+    var failure: Error? { firstFailure.withLock { $0 } }
+    func fail(_ error: Error) {
+        firstFailure.withLock { if $0 == nil { $0 = error } }
+    }
     init(reader: MediaSliceReader) { self.reader = reader }
 }
 
@@ -75,7 +80,7 @@ private final class AudioStreamDecoder: @unchecked Sendable {
                 ctx.reader.prefetchChunk(nextChunk)
                 return noErr
             } catch {
-                ctx.failure = error
+                ctx.fail(error)
                 actualCount.pointee = 0
                 return kAudioFileUnspecifiedError
             }
@@ -231,22 +236,62 @@ private final class AudioStreamDecoder: @unchecked Sendable {
     }
 }
 
+// The main actor owns a live player. Once paused, only the cleanup queue
+// touches the node until drained. Waiting for scheduled buffer callbacks in
+// AVAudioPlayerNode.stop on the main thread can stall a drag for several frames.
+private final class PlaybackOutput: @unchecked Sendable {
+    let engine = AVAudioEngine()
+    let player = AVAudioPlayerNode()
+    private let cleanup = DispatchQueue(label: "Diary.AudioOutput", qos: .default)
+
+    init(format: AVAudioFormat) {
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+        engine.prepare()
+    }
+
+    func silence() {
+        player.pause()
+        cleanup.async { self.player.stop() }
+    }
+
+    func drained() async {
+        await withCheckedContinuation { done in cleanup.async { done.resume() } }
+    }
+
+    func retire() { cleanup.async { self.engine.stop() } }
+}
+
 private final class PlaybackResources {
     var observers: [NSObjectProtocol] = []
     var pauseRetention: Task<Void, Never>?
     var seekTask: Task<Void, Never>?
     var pumpTask: Task<Void, Never>?
-    var engine: AVAudioEngine?
-    var player: AVAudioPlayerNode?
+    var output: PlaybackOutput?
+    var paused: PlaybackOutput?
     var stream: AudioStreamDecoder?
+
+    func silence(suspending: Bool = true) {
+        // Seeking reuses the running engine. Pause the device only when playback ends.
+        if suspending { (output ?? paused)?.engine.pause() }
+        guard let output else { return }
+        self.output = nil
+        paused = output
+        output.silence()
+    }
+
+    func stopOutput() {
+        silence()
+        paused?.retire()
+        paused = nil
+    }
 
     deinit {
         for token in observers { NotificationCenter.default.removeObserver(token) }
         pauseRetention?.cancel()
         seekTask?.cancel()
         pumpTask?.cancel()
-        player?.stop()
-        engine?.stop()
+        stopOutput()
         if let stream { stream.queue.async { stream.closeSync() } }
     }
 }
@@ -255,14 +300,7 @@ private final class PlaybackResources {
 @MainActor @Observable
 final class DiaryPlayback {
     @ObservationIgnored private let resources = PlaybackResources()
-    private var engine: AVAudioEngine? {
-        get { resources.engine }
-        set { resources.engine = newValue }
-    }
-    private var player: AVAudioPlayerNode? {
-        get { resources.player }
-        set { resources.player = newValue }
-    }
+    private var player: AVAudioPlayerNode? { resources.output?.player }
     private var stream: AudioStreamDecoder? {
         get { resources.stream }
         set { resources.stream = newValue }
@@ -336,7 +374,7 @@ final class DiaryPlayback {
         if playing || opening {
             applyCacheBudget()
         } else {
-            stopEngine()
+            resources.stopOutput()
             releaseStream()
         }
     }
@@ -396,6 +434,7 @@ final class DiaryPlayback {
                 try Task.checkCancellation()
                 startFrame = Int64((progress * Double(totalFrames)).rounded())
                 initialBuffers = try await decoder.prime(at: startFrame)
+                try await resumeOutput(generation: gen)
                 guard gen == streamGeneration else { throw CancellationError() }
                 try Task.checkCancellation()
             } while startFrame != Int64((progress * Double(totalFrames)).rounded())
@@ -404,8 +443,7 @@ final class DiaryPlayback {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
-            try ensureEngine(format: decoder.clientFormat)
-            player?.stop()
+            ensureEngine(format: decoder.clientFormat)
             baseFrame = startFrame
             progress = totalFrames > 0 ? Double(startFrame) / Double(totalFrames) : targetFraction
             inFlight = 0
@@ -417,8 +455,7 @@ final class DiaryPlayback {
                 stop()
                 return
             }
-            if engine?.isRunning != true { try engine?.start() }
-            player?.play()
+            try playOutput()
             playing = true
         } catch {
             guard gen == streamGeneration else { throw CancellationError() }
@@ -439,7 +476,7 @@ final class DiaryPlayback {
         pumping = false
         streamGeneration &+= 1
         let gen = streamGeneration
-        player?.stop()
+        resources.silence(suspending: false)
         inFlight = 0
         reachedEOF = false
         let target = baseFrame
@@ -448,12 +485,16 @@ final class DiaryPlayback {
                 try Task.checkCancellation()
                 let initial = try await decoder.prime(at: target)
                 guard !Task.isCancelled, let self, gen == self.streamGeneration, self.playing else { return }
+                try await self.resumeOutput(generation: gen)
+                guard gen == self.streamGeneration, self.playing else { return }
+                guard let session = self.streamSession else { throw JournalFailure.busy }
+                _ = try session.read()
                 self.reachedEOF = initial.eof
                 for buf in initial.buffers { self.schedule(buf, generation: gen) }
                 if initial.buffers.isEmpty {
                     self.stop()
                 } else {
-                    self.player?.play()
+                    try self.playOutput()
                 }
             } catch {
                 guard let self, gen == self.streamGeneration else { return }
@@ -480,7 +521,7 @@ final class DiaryPlayback {
         pumpTask = nil
         pumping = false
         streamGeneration &+= 1
-        player?.stop()
+        resources.silence()
         inFlight = 0
         playing = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -494,7 +535,7 @@ final class DiaryPlayback {
     }
 
     func stop() {
-        let wasActive = playing || engine != nil
+        let wasActive = playing || resources.output != nil || resources.paused != nil
         opening = false
         failedFileID = nil
         streamGeneration &+= 1
@@ -504,7 +545,7 @@ final class DiaryPlayback {
         seekTask = nil
         pumpTask?.cancel()
         pumpTask = nil
-        stopEngine()
+        resources.stopOutput()
         releaseStream()
         playing = false
         progress = 0
@@ -526,26 +567,25 @@ final class DiaryPlayback {
         progress = min(1, max(0, Double(current) / Double(totalFrames)))
     }
 
-    private func ensureEngine(format: AVAudioFormat) throws {
-        if let engine, let player, player.outputFormat(forBus: 0) == format {
-            _ = engine
-            return
-        }
-        stopEngine()
-        let nextEngine = AVAudioEngine()
-        let nextPlayer = AVAudioPlayerNode()
-        nextEngine.attach(nextPlayer)
-        nextEngine.connect(nextPlayer, to: nextEngine.mainMixerNode, format: format)
-        nextEngine.prepare()
-        engine = nextEngine
-        player = nextPlayer
+    private func resumeOutput(generation: UInt64) async throws {
+        guard let paused = resources.paused else { return }
+        await paused.drained()
+        try Task.checkCancellation()
+        guard generation == streamGeneration, resources.paused === paused else { throw CancellationError() }
+        resources.paused = nil
+        resources.output = paused
     }
 
-    private func stopEngine() {
-        player?.stop()
-        engine?.stop()
-        engine = nil
-        player = nil
+    private func ensureEngine(format: AVAudioFormat) {
+        if player?.outputFormat(forBus: 0) == format { return }
+        resources.stopOutput()
+        resources.output = PlaybackOutput(format: format)
+    }
+
+    private func playOutput() throws {
+        guard let output = resources.output else { throw JournalFailure.busy }
+        if !output.engine.isRunning { try output.engine.start() }
+        output.player.play()
     }
 
     private func releaseStream() {
@@ -563,6 +603,7 @@ final class DiaryPlayback {
         pauseRetention = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
             guard let self, !self.playing else { return }
+            self.resources.stopOutput()
             self.releaseStream()
         }
     }

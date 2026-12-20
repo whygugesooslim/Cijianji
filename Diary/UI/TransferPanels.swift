@@ -216,12 +216,14 @@ private struct TransferProgress: ViewModifier {
     @Binding var message: String?
     let anticipatedType: UTType?
     var didOpen: ((URL) -> Void)? = nil
+    var cancellable = false
+    var adopt: (() -> Void)? = nil
     @Environment(\.measuringDrawer) private var measuring
 
     func body(content: Content) -> some View {
         let active = busy || (request != nil && phase != .inFiles)
         content
-            .allowsHitTesting(!busy && request == nil)
+            .allowsHitTesting((!busy || cancellable) && request == nil)
             .interactiveDismissDisabled(busy)
             .task(id: active) {
                 guard active else {
@@ -238,60 +240,102 @@ private struct TransferProgress: ViewModifier {
                 }
             }
             .alert(DiaryApp.displayName, isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
-                Button("好") {}
+                if let adopt {
+                    Button("沿用这把密钥", action: adopt)
+                    Button("暂不使用", role: .cancel) {}
+                } else { Button("好") {} }
             } message: { Text(message ?? "") }
     }
 }
 
 struct BackupPanel: View {
     let book: Notebook
+    var repaired: ((LibraryUsage) -> Void)? = nil
+    @Environment(PrivacyLock.self) private var lock
+    @Environment(\.measuringDrawer) private var measuring
+    @ScaledMetric(relativeTo: .footnote) private var noteHeight = 35
+    @ScaledMetric(relativeTo: .body) private var fieldHeight = 62
+    @State private var mode = Mode.backup
     @State private var password = ""
-    @State private var confirmation = ""
-    private let backupType = UTType(exportedAs: (Bundle.main.bundleIdentifier ?? "app.diary.local") + ".backup",
-                                    conformingTo: .data)
-    @State private var restoring = false
-    @Binding var busy: Bool
+    @State private var card: RecoveryCard?
+    @State private var confirming = false
+    @State private var replace = false
+    @State private var replacingKey = false
+    @State private var adoption: Data?
+    @State private var operation: Task<Void, Never>?
     @State private var progress = Progress(totalUnitCount: -1)
     @State private var message: String?
     @State private var request: FileRequest?
     @State private var phase = TransferPhase.idle
 
+    private enum Mode: String, CaseIterable { case backup = "备份", verify = "验证", restore = "恢复" }
+    private let backupType = UTType(exportedAs: (Bundle.main.bundleIdentifier ?? "app.diary.local") + ".backup",
+                                    conformingTo: .data)
+    private var busy: Bool { operation != nil }
+    private var writing: Bool { repaired == nil && mode == .backup }
+    private var creating: Bool { writing && (!lock.hasRecoveryKey || card != nil) }
+    private var showingCard: Bool { card != nil && !confirming }
+    private var feedback: Bool { busy && phase == .showingProgress }
+
+    private var title: String {
+        if feedback { return progress.isCancelled ? "正在取消" : "取消" }
+        if repaired != nil { return "选择备份并补回" }
+        if mode == .verify { return "选择备份并验证" }
+        if mode == .restore { return "选择备份并恢复" }
+        if showingCard { return "已记下，开始核对" }
+        if creating && card == nil { return "生成恢复密钥" }
+        return "导出加密备份"
+    }
+
+    private var allowed: Bool {
+        if busy { return feedback && !progress.isCancelled }
+        if !writing { return !password.isEmpty }
+        if book.days.isEmpty { return false }
+        if creating { return !confirming || RecoveryCode.normalized(password).count == 4 }
+        return RecoveryCode(parsing: password) != nil
+    }
+
+    private var hint: String {
+        if repaired != nil { return "仅补回本机缺失且日记内容一致的附件。已有原件和日记保持原样。" }
+        if mode == .restore { return "仅补入空缺的日期。有差异时保留本机原文。" }
+        if mode == .verify { return "核对整份备份中的日记和附件，不写入本机日记库。" }
+        if showingCard { return "只展示这一次。请另行保存，换机恢复和重设日记密码都用它。" }
+        if confirming { return "请输入指定组的四个字符。" }
+        if creating { return "新备份与应用锁共用一把恢复密钥。换机时，先验证原备份即可沿用原密钥。" }
+        return "备份包含日记和原始媒体。请输入或粘贴八组恢复密钥。"
+    }
+
     var body: some View {
         Form {
-            GlassSegments(name: "备份方式", options: [false, true], selected: restoring,
-                          title: { $0 ? "恢复" : "备份" }) { restoring = $0 }
+            if repaired == nil {
+                GlassSegments(name: "备份方式", options: Mode.allCases, selected: mode,
+                              title: \.rawValue) { value in
+                    guard value != mode else { return }
+                    endEditing()
+                    clear()
+                    mode = value
+                }
                 .listRowBackground(Color.clear)
-
-            Section {
-                SecureField("备份密码", text: $password)
-                    .textContentType(restoring ? .password : .newPassword)
-                    .accessibilityIdentifier("backup.password")
-                if !restoring {
-                    SecureField("再次输入", text: $confirmation)
-                        .textContentType(.newPassword)
-                        .accessibilityIdentifier("backup.confirm")
-                }
-            } footer: {
-                if restoring { Text("仅补入空缺的日期。有差异时保留本机原文。") }
-                else { Text("完整备份包含所有日记和原始媒体。请单独保管备份密码，换机恢复时需要它。") }
+                .disabled(busy)
             }
-            Button {
-                guard !busy, request == nil else { return }
-                if !restoring && password != confirmation {
-                    message = "两次密码不一致。"
-                    return
-                }
-                // Ending editing from updateUIViewController re-enters SwiftUI
-                // while the password field is updating its focus.
-                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                if restoring {
-                    request = .restore(backupType)
-                } else {
-                    transfer(from: nil)
-                }
-            } label: {
+            // The key, its confirmation and the secure field share a footprint.
+            // Change only the contents of this row, not the Form or drawer geometry.
+            Section {
+                // A moving secure field can outlive its list cell in UIKit. Switch the
+                // row atomically so the secret never overlaps the next prompt, even for one frame.
+                input
+                    .frame(maxWidth: .infinity, minHeight: fieldHeight)
+                    .transition(.identity)
+                    .transaction { $0.animation = nil; $0.disablesAnimations = true }
+            } footer: {
+                Text(hint).fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: noteHeight, alignment: .topLeading)
+            }
+            .disabled(busy)
+
+            Button(action: proceed) {
                 HStack {
-                    Text(restoring ? "选择备份并恢复" : "导出加密备份")
+                    Text(title)
                     Spacer()
                     Color.clear.frame(width: 20, height: 20).overlay {
                         if phase == .showingProgress {
@@ -301,34 +345,165 @@ struct BackupPanel: View {
                 }
             }
             .accessibilityIdentifier("backup.proceed")
-            .disabled(password.isEmpty || (!restoring && (confirmation.isEmpty || book.days.isEmpty)))
+            .disabled(!allowed)
         }
-        .onChange(of: restoring) { _, _ in password = ""; confirmation = "" }
-        .navigationTitle("加密备份与恢复")
+        .privacySensitive()
+        .navigationTitle(repaired == nil ? "加密备份与恢复" : "补回缺失附件")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("更换恢复密钥", isPresented: $replace) {
+            Button("生成新密钥") { generate(replacing: true) }
+            Button("取消", role: .cancel) {}
+        } message: { Text("已有备份仍需原密钥或原密码。新密钥核对后，用它创建新备份和开启应用锁。") }
         .modifier(TransferProgress(busy: busy, phase: $phase, request: $request, message: $message,
-                                   anticipatedType: restoring ? backupType : (book.days.isEmpty ? nil : .folder),
-                                   didOpen: { transfer(from: $0) }))
+                                   anticipatedType: writing ? (book.days.isEmpty ? nil : .folder) : backupType,
+                                   didOpen: { transfer(from: $0) }, cancellable: true,
+                                   adopt: adoption.map { id in { adopt(id) } }))
+        .onAppear { if !measuring { lock.settingUp = true } }
+        .onChange(of: lock.revision) { cancel(); clear() }
+        .onDisappear {
+            guard !measuring else { return }
+            lock.settingUp = false
+            if request == nil { cancel(); clear() }
+        }
+    }
+
+    @ViewBuilder private var input: some View {
+        if let card, showingCard {
+            RecoveryKeyRows(card: card).foregroundStyle(.tint)
+        } else if let card, confirming {
+            secret("第 \(card.challenge + 1) 组")
+        } else if creating {
+            Text("完整备份包含所有日记和原始媒体。")
+                .font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack {
+                secret(writing ? "恢复密钥" : "恢复密钥或旧备份密码")
+                if writing && !lock.enabled {
+                    Button("更换密钥") { replace = true }
+                        .buttonStyle(.borderless).font(.footnote)
+                }
+            }
+        }
+    }
+
+    private func secret(_ title: String) -> some View {
+        SecureField(title, text: $password)
+            .textContentType(confirming ? nil : .password)
+            .autocorrectionDisabled().textInputAutocapitalization(.never)
+            .accessibilityIdentifier("backup.password")
+    }
+
+    private func clear() {
+        password = ""
+        card = nil
+        confirming = false
+        replacingKey = false
+        adoption = nil
+    }
+
+    private func endEditing() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func cancel() {
+        progress.cancel()
+        operation?.cancel()
+    }
+
+    private func generate(replacing: Bool = false) {
+        endEditing()
+        clear()
+        replacingKey = replacing
+        card = RecoveryCard(RecoveryCode())
+    }
+
+    private func proceed() {
+        guard request == nil else { return }
+        if busy { cancel(); return }
+        endEditing()
+        if !writing { request = .restore(backupType) }
+        else if creating && card == nil { generate() }
+        else if showingCard { confirming = true }
+        else { transfer(from: nil) }
+    }
+
+    private func adopt(_ fingerprint: Data) {
+        guard !busy else { return }
+        adoption = nil
+        operation = Task {
+            defer { operation = nil }
+            do { try await lock.registerBackupKey(fingerprint) }
+            catch { if !Task.isCancelled { message = error.localizedDescription } }
+        }
     }
 
     private func transfer(from input: URL?) {
-        guard !busy, request == nil else { return }
+        guard !busy, request == nil, lock.status == .open, !password.isEmpty else { return }
+        adoption = nil
         progress = Progress(totalUnitCount: -1)
-        busy = true
-        Task {
-            defer { busy = false }
+        let ticket = lock.revision
+        operation = Task {
+            defer { operation = nil }
             do {
                 if let input {
-                    let report = try await book.store.restore(input, password: password, progress: progress)
-                    try await book.refresh()
-                    message = report.message
-                    Task { await book.updateCloud() }
+                    var result: String
+                    var fingerprint: Data?
+                    if let repaired {
+                        let report = try await book.store.restore(input, password: password,
+                                                                  progress: progress, repairOnly: true)
+                        result = "已补回 \(report.repaired) 份原件。日记和已有附件保持原样。"
+                        if let usage = try? await book.store.storageUsage() { repaired(usage) }
+                    } else if mode == .verify {
+                        let report = try await book.store.verifyBackup(input, password: password, progress: progress)
+                        result = "验证通过。共 \(report.days) 天、\(report.attachments) 份原始附件。"
+                        fingerprint = report.recoveryFingerprint
+                    } else {
+                        let report = try await book.store.restore(input, password: password, progress: progress)
+                        try await book.refresh()
+                        result = report.message
+                        fingerprint = report.recoveryFingerprint
+                        Task { await book.updateCloud() }
+                    }
+                    guard !Task.isCancelled, lock.revision == ticket else { return }
+                    clear()
+                    if !lock.hasRecoveryKey, let fingerprint {
+                        adoption = fingerprint
+                        result += "\n可将这把密钥用于本机应用锁和新备份。"
+                    }
+                    message = result
                 } else {
-                    request = .export(try await book.store.backup(password: password, progress: progress))
+                    let key: RecoveryCode
+                    if let card {
+                        guard RecoveryCode.normalized(password) == card.groups[card.challenge],
+                              let code = RecoveryCode(parsing: card.groups.joined()) else { throw LockIssue.wrongGroup }
+                        key = code
+                    } else {
+                        key = try await lock.backupKey(password)
+                    }
+                    let item = try await book.store.backup(password: key.compact, progress: progress)
+                    do {
+                        try Task.checkCancellation()
+                        guard ticket == lock.revision else { throw CancellationError() }
+                        if card != nil { try await lock.registerBackupKey(key.fingerprint, replacing: replacingKey) }
+                        try Task.checkCancellation()
+                        clear()
+                        request = .export(item)
+                    } catch {
+                        item.discard()
+                        throw error
+                    }
                 }
-                password = ""
-                confirmation = ""
-            } catch { message = error.localizedDescription }
+            } catch is CancellationError {}
+            catch {
+                guard !Task.isCancelled, ticket == lock.revision else { return }
+                switch error {
+                case JournalFailure.unavailableMedia, JournalFailure.invalid, is DecodingError:
+                    message = writing ? "有日记或原件未通过检查。请在「本机储存空间」检查完整性。"
+                        : "日记或原件未通过核对。已有内容已保留。"
+                default:
+                    message = error.localizedDescription
+                }
+            }
         }
     }
 }

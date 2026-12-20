@@ -4,6 +4,93 @@ import XCTest
 
 @MainActor
 final class ProtectedLibraryTests: XCTestCase {
+    func testBackupFirstOneCardAcrossDevicesDisableAndExplicitReplacement() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let start = PrivacyLock(storage: TestCredentials(), verifyFace: { true })
+        await start.start()
+        let source = try JournalStore(folder: root.appending(path: "source"), access: start.access)
+        start.store = source
+        let card = RecoveryCode()
+        let grouped = card.groups.joined(separator: "-").lowercased()
+        XCTAssertFalse(start.hasRecoveryKey)
+        try await start.registerBackupKey(card.fingerprint)
+        let key = try await start.backupKey(grouped)
+        try await Sample.write(source, [Sample.note("起笔")], mode: .seal)
+        let file = try await source.backup(password: key.compact)
+        defer { file.discard() }
+        let credentials = TestCredentials()
+        let next = PrivacyLock(storage: credentials, verifyFace: { true })
+        await next.start()
+        let library = try JournalStore(folder: root.appending(path: "target"), access: next.access)
+        next.store = library
+        let report = try await library.verifyBackup(file.file, password: grouped)
+        XCTAssertFalse(next.hasRecoveryKey)
+        let restored = try await library.restore(file.file, password: grouped)
+        XCTAssertEqual(restored.recoveryFingerprint, report.recoveryFingerprint)
+        XCTAssertFalse(next.hasRecoveryKey)
+        try await next.registerBackupKey(XCTUnwrap(report.recoveryFingerprint))
+        do {
+            _ = try await next.prepare(.firstSetup, password: "493216", kind: .sixDigits, using: RecoveryCode().compact)
+            XCTFail("先备份时已登记的密钥不可替换")
+        } catch LockIssue.invalidKey {}
+        let issued = try await next.prepare(.firstSetup, password: "493216", kind: .sixDigits, using: grouped)
+        XCTAssertNil(issued)
+        XCTAssertTrue(next.enabled)
+        let current = try await credentials.load()
+        let bytes = try JSONEncoder().encode(current)
+        XCTAssertNil(bytes.range(of: Data(card.compact.utf8)))
+        let oldPassword = try await next.backupKey(grouped)
+        XCTAssertEqual(oldPassword.compact, key.compact)
+        try await next.disable(password: "493216")
+        let reboot = PrivacyLock(storage: credentials, verifyFace: { true })
+        await reboot.start()
+        let reopened = try JournalStore(folder: root.appending(path: "target"), access: reboot.access)
+        reboot.store = reopened
+        XCTAssertTrue(reboot.hasRecoveryKey)
+        do { _ = try await reboot.backupKey("493216"); XCTFail() } catch LockIssue.invalidKey {}
+        let again = try await reboot.prepare(.firstSetup, password: "123456", kind: .sixDigits, using: grouped)
+        XCTAssertNil(again)
+        let rotation = try await reboot.prepare(.password("123456"), password: "123456", kind: .sixDigits, replacing: true)
+        let rotated = try XCTUnwrap(rotation)
+        _ = try await reboot.backupKey(grouped)
+        try await reboot.confirm(rotated.groups[rotated.challenge])
+        do { _ = try await reboot.backupKey(grouped); XCTFail() } catch LockIssue.invalidKey {}
+        _ = try await reboot.backupKey(rotated.groups.joined())
+        let old = try await reopened.verifyBackup(file.file, password: grouped)
+        XCTAssertEqual(report, old)
+    }
+
+    func testLegacyCredentialRetainsCardAndOriginalBackupPasswords() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = TestCredentials()
+        let code = RecoveryCode()
+        let original = try LockCredential(password: "028461", kind: .sixDigits, recovery: code)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        fields.removeValue(forKey: "recoveryFingerprint")
+        let legacy = try JSONDecoder().decode(LockCredential.self, from: JSONSerialization.data(withJSONObject: fields))
+        await storage.set(legacy)
+        let gate = PrivacyLock(storage: storage, verifyFace: { true })
+        await gate.start()
+        try await gate.unlock(password: "028461")
+        let store = try JournalStore(folder: root, access: gate.access)
+        gate.store = store
+        try await Sample.write(store, [Sample.note("老日记")])
+        let phrase = " " + code.groups.joined(separator: "-").lowercased() + " "
+        let archive = try await store.backup(password: phrase)
+        defer { archive.discard() }
+        let read = try await store.verifyBackup(archive.file, password: phrase)
+        XCTAssertNil(read.recoveryFingerprint)
+        let change = try await gate.prepare(.password("028461"), password: "密码改成另一种形式", kind: .phrase)
+        XCTAssertNil(change)
+        let key = try await gate.backupKey(code.compact)
+        XCTAssertEqual(key.fingerprint, code.fingerprint)
+        try await gate.disable(password: "密码改成另一种形式")
+        let retained = try await gate.backupKey(code.compact)
+        XCTAssertEqual(retained.compact, code.compact)
+    }
+
     func testLockRecoveryAndRemovalKeepSealsAttachmentsAndIndex() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -24,7 +111,8 @@ final class ProtectedLibraryTests: XCTestCase {
         let file = root.appending(path: "Journal.sqlite")
         let plain = try Data(contentsOf: file)
         XCTAssertNotNil(plain.range(of: Data(text.utf8)))
-        let card = try await gate.prepare(.firstSetup, password: "013579", kind: .sixDigits)
+        let issued = try await gate.prepare(.firstSetup, password: "013579", kind: .sixDigits)
+        let card = try XCTUnwrap(issued)
         try await gate.confirm(card.groups[card.challenge])
 
         let protected = try Data(contentsOf: file)
@@ -52,10 +140,10 @@ final class ProtectedLibraryTests: XCTestCase {
         XCTAssertEqual(hits.map(\.id), [page.day])
 
         let changed = try await gate.prepare(.password("013579"), password: "换个测试密码23", kind: .phrase)
-        try await gate.confirm(changed.groups[changed.challenge])
+        XCTAssertNil(changed)
         gate.lockNow()
-        let next = try await gate.prepare(.recovery(changed.groups.joined()), password: "321654", kind: .sixDigits)
-        try await gate.confirm(next.groups[next.challenge])
+        let next = try await gate.prepare(.recovery(card.groups.joined()), password: "321654", kind: .sixDigits)
+        XCTAssertNil(next)
         XCTAssertEqual(try Data(contentsOf: file), protected)
         XCTAssertEqual(try Data(contentsOf: store.media.url(for: photo)), original)
         XCTAssertEqual(try store.media.load(photo), bytes)
@@ -197,7 +285,8 @@ final class ProtectedLibraryTests: XCTestCase {
         let clip = MediaFile(name: "录音.m4a")
         let bad = store.media.url(for: clip)
         try fm.createDirectory(at: bad, withIntermediateDirectories: true)
-        let card = try await gate.prepare(.firstSetup, password: "654321", kind: .sixDigits)
+        let issued = try await gate.prepare(.firstSetup, password: "654321", kind: .sixDigits)
+        let card = try XCTUnwrap(issued)
         do { try await gate.confirm(card.groups[card.challenge]); XCTFail("不能跳过附件") } catch {}
         XCTAssertFalse(gate.enabled)
         let value = try await storage.load()

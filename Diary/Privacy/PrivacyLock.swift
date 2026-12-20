@@ -29,7 +29,11 @@ protocol CredentialStorage: Actor {
     func set(_ credential: LockCredential?) throws
 }
 
-private actor DeviceCredentials: CredentialStorage {
+actor DeviceCredentials: CredentialStorage {
+    static func checkDeletion(_ status: OSStatus) throws {
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw LockIssue.unavailable }
+    }
+
     private var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "Diary") + ".applock",
@@ -49,7 +53,7 @@ private actor DeviceCredentials: CredentialStorage {
 
     func set(_ credential: LockCredential?) throws {
         guard let credential else {
-            guard SecItemDelete(query as CFDictionary) == errSecSuccess else { throw LockIssue.unavailable }
+            try Self.checkDeletion(SecItemDelete(query as CFDictionary))
             return
         }
         let attributes: [String: Any] = [
@@ -69,6 +73,11 @@ private actor DeviceCredentials: CredentialStorage {
 struct RecoveryCard {
     let groups: [String]
     let challenge: Int
+
+    init(_ code: RecoveryCode) {
+        groups = code.groups
+        challenge = Int.random(in: groups.indices)
+    }
 }
 
 enum LockProof: Sendable {
@@ -104,7 +113,11 @@ final class PrivacyLock {
     @ObservationIgnored private var restoring: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var awaySince: ContinuousClock.Instant?
     @ObservationIgnored let access = VaultSession()
-    @ObservationIgnored weak var store: JournalStore?
+    @ObservationIgnored weak var store: JournalStore? {
+        didSet { registered = store?.hadRecoveryKey == true }
+    }
+    private var registered = false
+    var hasRecoveryKey: Bool { enabled || registered }
     @ObservationIgnored private var pending: (credential: LockCredential, answer: String, master: SymmetricKey)?
     @ObservationIgnored private let storage: any CredentialStorage
     @ObservationIgnored private let now: @MainActor () -> Date
@@ -315,22 +328,86 @@ final class PrivacyLock {
         try await resume(master, ticket: ticket)
     }
 
-    func prepare(_ proof: LockProof, password: String, kind: PasswordKind) async throws -> RecoveryCard {
-        guard !busy, kind.accepts(password) else { throw LockIssue.invalidPassword }
+    // A fresh challenge is issued only for a new or explicitly replaced card.
+    func prepare(_ proof: LockProof, password: String, kind: PasswordKind,
+                 using card: String = "", replacing: Bool = false) async throws -> RecoveryCard? {
+        guard !busy, replacing || kind.accepts(password) else { throw LockIssue.invalidPassword }
         busy = true
         defer { busy = false }
         pending = nil
         let ticket = revision
         let master = try await require(proof)
         try validate(ticket)
-        let code = RecoveryCode()
-        let next = try await Task.detached(priority: .userInitiated) {
-            try LockCredential(password: password, kind: kind, recovery: code, master: master)
-        }.value
+        if let current = credential, !replacing {
+            let next = try await Task.detached(priority: .userInitiated) {
+                try current.changingPassword(to: password, kind: kind, master: master)
+            }.value
+            try validate(ticket)
+            try await install(next, master: master, ticket: ticket)
+            return nil
+        }
+        if replacing {
+            guard case .password = proof, enabled, status == .open else { throw LockIssue.expired }
+        }
+        let reuse = registered && !enabled
+        let code: RecoveryCode
+        if reuse {
+            guard let prior = RecoveryCode(parsing: card), try await store?.matchesRecovery(prior.fingerprint) == true
+            else { throw LockIssue.invalidKey }
+            code = prior
+        } else { code = RecoveryCode() }
+        let next: LockCredential
+        if replacing, let credential {
+            next = try credential.changingRecovery(to: code, master: master)
+        } else {
+            next = try await Task.detached(priority: .userInitiated) {
+                try LockCredential(password: password, kind: kind, recovery: code, master: master)
+            }.value
+        }
         try validate(ticket)
-        let group = Int.random(in: code.groups.indices)
-        pending = (next, code.groups[group], master)
-        return RecoveryCard(groups: code.groups, challenge: group)
+        if reuse {
+            try await install(next, master: master, ticket: ticket)
+            return nil
+        }
+        let challenge = RecoveryCard(code)
+        pending = (next, code.groups[challenge.challenge], master)
+        return challenge
+    }
+
+    // Confirm a newly generated card or explicitly adopt a verified backup on a new phone.
+    func registerBackupKey(_ fingerprint: Data, replacing: Bool = false) async throws {
+        guard !busy, !enabled, status == .open, let store, !registered || replacing else { throw LockIssue.expired }
+        busy = true
+        defer { busy = false }
+        let ticket = revision
+        try validate(ticket)
+        try await store.registerRecovery(fingerprint, replacing: replacing)
+        registered = true
+        try validate(ticket)
+    }
+
+    func backupKey(_ input: String) async throws -> RecoveryCode {
+        guard !busy, status == .open else { throw LockIssue.expired }
+        guard let code = RecoveryCode(parsing: input) else { throw LockIssue.invalidKey }
+        busy = true
+        defer { busy = false }
+        let ticket = revision
+        try validate(ticket)
+        if let credential {
+            guard let master = try credential.master(recovery: code.compact),
+                  master == (try access.read()) else { throw LockIssue.invalidKey }
+            // A pre-1.9 credential has no fingerprint. Remember only the verifier on first use.
+            if credential.recoveryFingerprint == nil, !registered, let store {
+                try await store.registerRecovery(code.fingerprint)
+                registered = true
+            }
+        } else {
+            guard registered, try await store?.matchesRecovery(code.fingerprint) == true else {
+                throw LockIssue.invalidKey
+            }
+        }
+        try validate(ticket)
+        return code
     }
 
     func cancelConversion() {
@@ -346,19 +423,22 @@ final class PrivacyLock {
         guard RecoveryCode.normalized(answer) == pending.answer else { throw LockIssue.wrongGroup }
         busy = true
         defer { busy = false }
-        let ticket = revision
+        try await install(pending.credential, master: pending.master, ticket: revision)
+    }
+
+    private func install(_ next: LockCredential, master: SymmetricKey, ticket: Int) async throws {
         let enabling = !enabled
         defer { conversion = nil }
         // Persist the wrapped key first. After an interruption we can open
         // either the untouched original or the already converted library.
-        try await storage.set(pending.credential)
-        credential = pending.credential
+        try await storage.set(next)
+        credential = next
         if enabling {
             do {
                 try validate(ticket)
                 let progress = Progress(totalUnitCount: -1)
                 conversion = progress
-                try await store?.protect(with: pending.master, progress: progress)
+                try await store?.protect(with: master, progress: progress)
             } catch LibraryProtection.Failure.committed {
                 lockNow(notice: LibraryProtection.Failure.committed.localizedDescription)
                 throw LibraryProtection.Failure.committed
@@ -376,7 +456,7 @@ final class PrivacyLock {
         // A rolled-back first setup may retry the same card until this view
         // closes or the app is interrupted. Both paths discard the challenge.
         self.pending = nil
-        try await resume(pending.master, ticket: ticket)
+        try await resume(master, ticket: ticket)
     }
 
     func disable(password: String) async throws {
@@ -388,6 +468,11 @@ final class PrivacyLock {
         try validate(ticket)
         do {
             if let store {
+                if let fingerprint = credential?.recoveryFingerprint {
+                    try await store.registerRecovery(fingerprint, replacing: true)
+                    registered = true
+                    try validate(ticket)
+                }
                 let progress = Progress(totalUnitCount: -1)
                 conversion = progress
                 defer { conversion = nil }

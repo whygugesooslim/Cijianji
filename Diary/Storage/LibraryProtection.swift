@@ -33,40 +33,42 @@ enum LibraryProtection {
     }
 
     static func open(_ folder: URL, access: VaultSession) throws -> JournalDatabase {
-        let key = try access.read()
-        let fm = FileManager.default
-        let area = workArea(folder)
-        let file = folder.appending(path: "Journal.sqlite")
-        let pending = fm.fileExists(atPath: area.path)
-        let exists = fm.fileExists(atPath: file.path)
-        let attachments = folder.appending(path: "Media")
-        guard exists || (!pending && !fm.fileExists(atPath: attachments.path)) else { throw Failure.unavailable }
-        if exists {
-            let input = try FileHandle(forReadingFrom: file)
-            let header = try input.read(upToCount: 16)
-            try input.close()
-            guard header?.count == 16 else { throw JournalFailure.invalid }
-            let plain = header == Data("SQLite format 3\0".utf8)
-            if plain, let key {
-                let previous = area.appending(path: "Disabling")
-                if pending, fm.fileExists(atPath: previous.appending(path: "Journal.sqlite").path) {
-                    // Killed between the swap and deletion of the Keychain item.
-                    try JournalDatabase(folder: previous, key: key).close()
-                    try rollbackDisable(folder)
-                } else {
-                    // The first open with an existing app lock, or an interrupted enable.
-                    let source = try JournalDatabase(folder: folder)
-                    let media = MediaVault(directory: attachments)
-                    return try convert(folder, source: source, media: media, to: key)
+        try LibraryLog.database.recordFailure {
+            let key = try access.read()
+            let fm = FileManager.default
+            let area = workArea(folder)
+            let file = folder.appending(path: "Journal.sqlite")
+            let pending = fm.fileExists(atPath: area.path)
+            let exists = fm.fileExists(atPath: file.path)
+            let attachments = folder.appending(path: "Media")
+            guard exists || (!pending && !fm.fileExists(atPath: attachments.path)) else { throw Failure.unavailable }
+            if exists {
+                let input = try FileHandle(forReadingFrom: file)
+                let header = try input.read(upToCount: 16)
+                try input.close()
+                guard header?.count == 16 else { throw JournalFailure.invalid }
+                let plain = header == Data("SQLite format 3\0".utf8)
+                if plain, let key {
+                    let previous = area.appending(path: "Disabling")
+                    if pending, fm.fileExists(atPath: previous.appending(path: "Journal.sqlite").path) {
+                        // Killed between the swap and deletion of the Keychain item.
+                        try JournalDatabase(folder: previous, key: key).close()
+                        try rollbackDisable(folder)
+                    } else {
+                        // The first open with an existing app lock, or an interrupted enable.
+                        let source = try JournalDatabase(folder: folder)
+                        let media = MediaVault(directory: attachments)
+                        return try convert(folder, source: source, media: media, to: key)
+                    }
+                } else if !plain && key == nil {
+                    throw JournalFailure.storage("本机缺少此日记库的解锁凭据。原件已保留，请在原设备上导出 .diary 备份。")
                 }
-            } else if !plain && key == nil {
-                throw JournalFailure.storage("本机缺少此日记库的解锁凭据。原件已保留，请在原设备上导出 .diary 备份。")
             }
+            let database = try JournalDatabase(folder: folder, key: key)
+            // Only discard the other generation after the live one authenticates.
+            if pending, fm.fileExists(atPath: area.path) { try fm.removeItem(at: area) }
+            return database
         }
-        let database = try JournalDatabase(folder: folder, key: key)
-        // Only discard the other generation after the live one authenticates.
-        if pending, fm.fileExists(atPath: area.path) { try fm.removeItem(at: area) }
-        return database
     }
 
     // Estimate the target generation. SQLite page encryption and the journal
@@ -101,56 +103,58 @@ enum LibraryProtection {
     static func convert(_ folder: URL, source: JournalDatabase, media: MediaVault,
                         to key: SymmetricKey?, holdingOriginal: Bool = false,
                         progress: Progress? = nil, availableBytes: UInt64? = nil) throws -> JournalDatabase {
-        let fm = FileManager.default
-        var area = workArea(folder)
-        let stage = area.appending(path: key == nil ? "Disabling" : "Enabling", directoryHint: .isDirectory)
-        let file = stage.appending(path: "Journal.sqlite")
-        let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.complete]
-        do {
-            let known = LibraryUsage.databaseFiles + ["Media", ".DS_Store"]
-            let contents = try fm.contentsOfDirectory(atPath: folder.path)
-            guard Set(contents).isSubset(of: known) else { throw Failure.unavailable }
-            if fm.fileExists(atPath: area.path) { try fm.removeItem(at: area) }
-            let files = try media.storedFiles()
-            let journal = try preflight(folder, files: files, encrypt: key != nil,
-                                        progress: progress, availableBytes: availableBytes)
-            try Task.checkCancellation()
-            if progress?.isCancelled == true { throw CancellationError() }
-            try fm.createDirectory(at: area, withIntermediateDirectories: false, attributes: protection)
-            var flags = URLResourceValues()
-            flags.isExcludedFromBackup = true
-            try area.setResourceValues(flags)
-            try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: protection)
-            try source.export(to: file, key: key)
-            try JournalDatabase(folder: stage, key: key).close()
-            let target = MediaVault(directory: stage.appending(path: "Media"), session: VaultSession(key))
-            progress?.completedUnitCount = Int64(clamping: journal)
-            try media.copyContents(to: target, files: files, progress: progress)
-            guard !media.hasActiveWrites, Set(files) == Set(try media.storedFiles()) else { throw Failure.unavailable }
-            _ = try media.session.read()
-            progress?.isCancellable = false
-            try Task.checkCancellation()
-            if progress?.isCancelled == true { throw CancellationError() }
-            try exchange(folder, stage)
-        } catch {
-            try? fm.removeItem(at: area)
-            if error is CancellationError { throw CancellationError() }
-            if (error as? CocoaError)?.code == .fileWriteOutOfSpace ||
-                (error as? POSIXError)?.code == .ENOSPC { throw Failure.full }
-            if let reason = error as? Failure { throw reason }
-            throw Failure.unavailable
-        }
+        try LibraryLog.protection.recordFailure {
+            let fm = FileManager.default
+            var area = workArea(folder)
+            let stage = area.appending(path: key == nil ? "Disabling" : "Enabling", directoryHint: .isDirectory)
+            let file = stage.appending(path: "Journal.sqlite")
+            let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.complete]
+            do {
+                let known = LibraryUsage.databaseFiles + ["Media", ".DS_Store"]
+                let contents = try fm.contentsOfDirectory(atPath: folder.path)
+                guard Set(contents).isSubset(of: known) else { throw Failure.unavailable }
+                if fm.fileExists(atPath: area.path) { try fm.removeItem(at: area) }
+                let files = try media.storedFiles()
+                let journal = try preflight(folder, files: files, encrypt: key != nil,
+                                            progress: progress, availableBytes: availableBytes)
+                try Task.checkCancellation()
+                if progress?.isCancelled == true { throw CancellationError() }
+                try fm.createDirectory(at: area, withIntermediateDirectories: false, attributes: protection)
+                var flags = URLResourceValues()
+                flags.isExcludedFromBackup = true
+                try area.setResourceValues(flags)
+                try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: protection)
+                try source.export(to: file, key: key)
+                try JournalDatabase(folder: stage, key: key).close()
+                let target = MediaVault(directory: stage.appending(path: "Media"), session: VaultSession(key))
+                progress?.completedUnitCount = Int64(clamping: journal)
+                try media.copyContents(to: target, files: files, progress: progress)
+                guard !media.hasActiveWrites, Set(files) == Set(try media.storedFiles()) else { throw Failure.unavailable }
+                _ = try media.session.read()
+                progress?.isCancellable = false
+                try Task.checkCancellation()
+                if progress?.isCancelled == true { throw CancellationError() }
+                try exchange(folder, stage)
+            } catch {
+                try? fm.removeItem(at: area)
+                if error is CancellationError { throw CancellationError() }
+                if (error as? CocoaError)?.code == .fileWriteOutOfSpace ||
+                    (error as? POSIXError)?.code == .ENOSPC { throw Failure.full }
+                if let reason = error as? Failure { throw reason }
+                throw Failure.unavailable
+            }
 
-        // After this point the key for the new copy must be retained. Reopen
-        // by the final path so SQLite never journals to the staging directory.
-        source.close()
-        do {
-            let result = try JournalDatabase(folder: folder, key: key)
-            if !holdingOriginal { try fm.removeItem(at: area) }
-            if let progress { progress.completedUnitCount = progress.totalUnitCount }
-            return result
-        } catch {
-            throw Failure.committed
+            // After this point the key for the new copy must be retained. Reopen
+            // by the final path so SQLite never journals to the staging directory.
+            source.close()
+            do {
+                let result = try JournalDatabase(folder: folder, key: key)
+                if !holdingOriginal { try fm.removeItem(at: area) }
+                if let progress { progress.completedUnitCount = progress.totalUnitCount }
+                return result
+            } catch {
+                throw Failure.committed
+            }
         }
     }
 }

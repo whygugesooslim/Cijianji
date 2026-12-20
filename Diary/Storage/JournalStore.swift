@@ -18,11 +18,13 @@ actor JournalStore {
     let folder: URL
     var db: JournalDatabase
     nonisolated let media: MediaVault
+    nonisolated let hadRecoveryKey: Bool
+    private static let recoveryID = "local-recovery-v1"
     private(set) var session: EditSession?
     private var lastRevision = -1
     private var closing = false
     private var activeTransfers = 0
-    private var transferRevision = 0
+    private(set) var transferRevision = 0
     var synchronizing = false
 
     private struct Closing: Codable {
@@ -35,6 +37,7 @@ actor JournalStore {
         db = try LibraryProtection.open(folder, access: access)
         db.access = access
         media = MediaVault(directory: folder.appendingPathComponent("Media", isDirectory: true), session: access)
+        hadRecoveryKey = try db.query("SELECT 1 FROM meta WHERE key=?", key: Self.recoveryID) == 1
         // A process restart ends the old session, even if we have travelled
         // west and that date is again yesterday in the new time zone.
         if let prior = try db.metadata("closing", as: Closing.self) {
@@ -45,6 +48,21 @@ actor JournalStore {
             }
             try db.clearClosing()
         }
+    }
+
+    // Local metadata is carried through protection swaps, never exported in a day or synchronized.
+    func registerRecovery(_ fingerprint: Data, replacing: Bool = false) throws {
+        try Task.checkCancellation()
+        guard fingerprint.count == 32 else { throw LockIssue.invalidKey }
+        if !replacing, let saved = try db.metadata(Self.recoveryID, as: Data.self) {
+            guard saved == fingerprint else { throw LockIssue.invalidKey }
+            return
+        }
+        try db.setMetadata(Self.recoveryID, fingerprint)
+    }
+
+    func matchesRecovery(_ fingerprint: Data) throws -> Bool {
+        try db.metadata(Self.recoveryID, as: Data.self) == fingerprint
     }
 
     func days() throws -> [Day] { try db.days() }

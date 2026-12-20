@@ -31,10 +31,10 @@ enum BackupCipher {
 
         var errorDescription: String? {
             switch self {
-            case .invalidPassword: "请填写备份密码。"
+            case .invalidPassword: "请填写恢复密钥或旧备份密码。"
             case .derivation: "这次未能加密，请重试。"
             case .unsupported: "无法识别这份备份的格式或版本。"
-            case .invalidData: "备份密码有误，或文件已损坏。"
+            case .invalidData: "密钥或原密码有误，或备份已损坏。"
             }
         }
     }
@@ -106,6 +106,17 @@ struct RecoveryCode: Sendable {
         groups = stride(from: 0, to: hex.count, by: 2).map { hex[$0] + hex[$0 + 1] }
     }
 
+    var compact: String { groups.joined() }
+
+    // Only this verifier, never the card, may survive in an unprotected library.
+    var fingerprint: Data { Data(SHA256.hash(data: Data(("diary.recovery.card.v1." + compact).utf8))) }
+
+    init?(parsing value: String) {
+        let bytes = Array(Self.normalized(value).utf8)
+        guard bytes.count == 32, bytes.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) }) else { return nil }
+        groups = stride(from: 0, to: 32, by: 4).map { String(decoding: bytes[$0..<($0 + 4)], as: UTF8.self) }
+    }
+
     static func normalized(_ value: String) -> String {
         value.uppercased().filter { !$0.isWhitespace && $0 != "-" }
     }
@@ -113,16 +124,24 @@ struct RecoveryCode: Sendable {
 
 // Version 1 stored two HMACs. Version 2 keeps only the master key sealed separately under each HMAC.
 struct LockCredential: Codable, Sendable {
-    let kind: PasswordKind
+    private(set) var kind: PasswordKind
     struct Attempts: Codable, Sendable {
         let failures: Int
         let until: Date?
     }
     var attempts: Attempts?
     private let version: UInt8?
-    private let salt: Data
-    private let passwordTag: Data
-    private let recoveryTag: Data
+    private var salt: Data
+    private var passwordTag: Data
+    private var recoveryTag: Data
+    // Version 2 bound both envelopes to the original salt and kind. Retain that
+    // context for the recovery envelope when rotating only the daily password.
+    private struct Binding: Codable, Sendable {
+        let kind: PasswordKind
+        let salt: Data
+    }
+    private var recoveryBinding: Binding?
+    private(set) var recoveryFingerprint: Data?
     private static let context = Data("diary.lock.password.v1".utf8)
     private static let recoveryContext = Data("diary.lock.recovery.v1".utf8)
 
@@ -135,6 +154,7 @@ struct LockCredential: Codable, Sendable {
         try self.init(kind: kind, salt: salt, master: master,
                       password: Data(HMAC<SHA256>.authenticationCode(for: Self.context, using: key)),
                       recovery: Data(HMAC<SHA256>.authenticationCode(for: Self.recoveryContext + salt, using: secret)))
+        recoveryFingerprint = recovery.fingerprint
     }
 
     private static func header(_ kind: PasswordKind, _ salt: Data) -> Data {
@@ -146,15 +166,41 @@ struct LockCredential: Codable, Sendable {
         self.kind = kind
         self.salt = salt
         version = 2
-        func wrap(_ tag: Data, _ context: Data) throws -> Data {
-            let key = SymmetricKey(data: tag)
-            let header = Self.header(kind, salt) + context
-            let box = try master.withUnsafeBytes { try AES.GCM.seal($0, using: key, authenticating: header) }
-            guard let data = box.combined else { throw BackupCipher.Failure.derivation }
-            return data
-        }
-        passwordTag = try wrap(password, Self.context)
-        recoveryTag = try wrap(recovery, Self.recoveryContext)
+        passwordTag = try Self.wrap(master, password, Self.context, kind, salt)
+        recoveryTag = try Self.wrap(master, recovery, Self.recoveryContext, kind, salt)
+    }
+
+    private static func wrap(_ master: SymmetricKey, _ tag: Data, _ context: Data,
+                             _ kind: PasswordKind, _ salt: Data) throws -> Data {
+        let key = SymmetricKey(data: tag)
+        let header = Self.header(kind, salt) + context
+        let box = try master.withUnsafeBytes { try AES.GCM.seal($0, using: key, authenticating: header) }
+        guard let data = box.combined else { throw BackupCipher.Failure.derivation }
+        return data
+    }
+
+    func changingRecovery(to code: RecoveryCode, master: SymmetricKey) throws -> Self {
+        var next = try needsUpgrade ? upgraded(master: master) : self
+        let key = SymmetricKey(data: Data(code.compact.utf8))
+        let tag = Data(HMAC<SHA256>.authenticationCode(for: Self.recoveryContext + salt, using: key))
+        next.recoveryTag = try Self.wrap(master, tag, Self.recoveryContext, kind, salt)
+        next.recoveryBinding = nil
+        next.recoveryFingerprint = code.fingerprint
+        next.attempts = nil
+        return next
+    }
+
+    func changingPassword(to value: String, kind: PasswordKind, master: SymmetricKey) throws -> Self {
+        guard kind.accepts(value) else { throw BackupCipher.Failure.invalidPassword }
+        var next = try needsUpgrade ? upgraded(master: master) : self
+        next.recoveryBinding = recoveryBinding ?? Binding(kind: self.kind, salt: salt)
+        next.kind = kind
+        next.salt = PasswordKey.salt()
+        let key = try PasswordKey.derive(value, salt: next.salt)
+        let tag = Data(HMAC<SHA256>.authenticationCode(for: Self.context, using: key))
+        next.passwordTag = try Self.wrap(master, tag, Self.context, kind, next.salt)
+        next.attempts = nil
+        return next
     }
 
     var needsUpgrade: Bool {
@@ -179,6 +225,9 @@ struct LockCredential: Codable, Sendable {
     }
 
     private func unwrap(_ stored: Data, using secret: SymmetricKey, context: Data) throws -> SymmetricKey? {
+        let binding = context == Self.recoveryContext ? recoveryBinding : nil
+        let salt = binding?.salt ?? self.salt
+        let kind = binding?.kind ?? self.kind
         let input = context == Self.recoveryContext ? context + salt : context
         if needsUpgrade {
             guard HMAC<SHA256>.isValidAuthenticationCode(stored, authenticating: input, using: secret) else { return nil }

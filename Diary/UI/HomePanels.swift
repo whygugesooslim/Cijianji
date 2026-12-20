@@ -3,7 +3,7 @@ import SwiftUI
 enum HomePanel { case themes(ScenePortraits), search }
 
 private enum Destination: Hashable {
-    case settings, fonts, lock, backup, export, storage(LibraryUsage)
+    case settings, fonts, lock, backup, repair, export, storage(LibraryUsage)
 }
 
 extension EnvironmentValues {
@@ -234,6 +234,7 @@ private struct ThemePanel: View {
     @State private var inSettings = false
     @State private var keyboard = CredentialKeyboard()
     @State private var path = [Destination]()
+    @State private var repairedUsage: LibraryUsage?
     @State private var sizes: [Destination: CGFloat] = [:]
     @State private var initialSizes: [Destination: CGFloat] = [:]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -277,7 +278,7 @@ private struct ThemePanel: View {
                 }
                 .padding(.bottom, size.height - available.height)
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-                    guard path.last == .backup || path.last == .lock,
+                    guard path.last == .backup || path.last == .repair || path.last == .lock,
                           let info = note.userInfo,
                           let begin = info[UIResponder.keyboardFrameBeginUserInfoKey] as? CGRect,
                           let end = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
@@ -307,7 +308,8 @@ private struct ThemePanel: View {
         }
         .onChange(of: size.width) { initialSizes.removeAll(); keyboard = CredentialKeyboard() }
         .onChange(of: typeSize) { initialSizes.removeAll() }
-        .onChange(of: lock.enabled) { initialSizes[.lock] = nil }
+        .onChange(of: lock.enabled) { initialSizes[.lock] = nil; initialSizes[.backup] = nil }
+        .onChange(of: lock.hasRecoveryKey) { initialSizes[.backup] = nil }
         .onChange(of: book.days.isEmpty) { initialSizes[.export] = nil }
     }
 
@@ -357,11 +359,15 @@ private struct ThemePanel: View {
     private func page(_ screen: Destination, measuring: Bool = false) -> some View {
         Group {
             switch screen {
-            case .settings: SettingsPanel(book: book, fingerGlow: $fingerGlow) { path.append(.storage($0)) }
-            case .storage(let usage): StoragePanel(usage: usage)
+            case .settings: SettingsPanel(book: book, fingerGlow: $fingerGlow) {
+                repairedUsage = nil
+                path.append(.storage($0))
+            }
+            case .storage(let usage): StoragePanel(usage: repairedUsage ?? usage, store: book.store)
+            case .repair: BackupPanel(book: book, repaired: { repairedUsage = $0 })
             case .fonts: FontPanel()
             case .lock: LockSettingsView()
-            case .backup: BackupPanel(book: book, busy: $busy)
+            case .backup: BackupPanel(book: book)
             case .export: ExportPanel(book: book, busy: $busy)
             }
         }
@@ -531,7 +537,14 @@ private struct SettingsPanel: View {
 
 private struct StoragePanel: View {
     let usage: LibraryUsage
+    let store: JournalStore
+    @Environment(PrivacyLock.self) private var lock
     @State private var memory = DiaryImages.cachedBytes
+    @State private var progress = Progress(totalUnitCount: -1)
+    @State private var operation: Task<Void, Never>?
+    @State private var showProgress = false
+    @State private var message: String?
+    @State private var check: LibraryCheck?
 
     var body: some View {
         Form {
@@ -545,6 +558,7 @@ private struct StoragePanel: View {
                     .accessibilityIdentifier("storage.total")
             } footer: {
                 Text("按本机文件大小统计，包含加密开销。多处引用的同一份原件只计算一次。")
+                if usage.incomplete { Text("部分内容无法统计。可检查完整性，原件会保留在本机。") }
                 if usage.missing > 0 { Text("有 \(usage.missing) 份附件在本机找不到，未计入合计。") }
             }
             Section {
@@ -558,9 +572,70 @@ private struct StoragePanel: View {
             } footer: {
                 Text("图片缓存仅占用运行内存，离开阅读页后会逐步释放。原件保留在本机，离线也能查看。")
             }
+            Section {
+                Button {
+                    if operation != nil { cancel() } else { inspect() }
+                } label: {
+                    HStack {
+                        Text(showProgress ? "取消检查" : "检查完整性")
+                        Spacer()
+                        if showProgress {
+                            ProgressView(progress).progressViewStyle(.circular).controlSize(.small)
+                        }
+                    }
+                }
+                .accessibilityIdentifier("storage.check")
+                if (check?.missing ?? usage.missing) > 0 {
+                    NavigationLink("补回缺失附件", value: Destination.repair)
+                        .accessibilityIdentifier("storage.repair")
+                        .disabled(operation != nil)
+                }
+            } footer: {
+                Text("检查日记库和原件是否可读。已加密的附件会逐块校验。")
+            }
         }
         .navigationTitle("本机储存空间")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("完整性检查", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
+            Button("好") {}
+        } message: { Text(message ?? "") }
+        .task(id: operation != nil) {
+            guard operation != nil else { showProgress = false; return }
+            do { try await Task.sleep(for: FilePickerTiming.progressDelay) } catch { return }
+            showProgress = true
+        }
+        .onChange(of: usage) { check = nil }
+        .onChange(of: lock.revision) { cancel(); message = nil }
+        .onDisappear { cancel() }
+    }
+
+    private func inspect() {
+        progress = Progress(totalUnitCount: -1)
+        operation = Task {
+            defer { operation = nil }
+            do {
+                let result = try await store.checkLibrary(progress: progress)
+                guard !Task.isCancelled else { return }
+                check = result
+                message = result.message
+            } catch is CancellationError {}
+            catch {
+                guard !Task.isCancelled else { return }
+                switch error {
+                case JournalFailure.invalid:
+                    message = "日记库或原件目录未通过检查。原件已保留，请保管好已有备份。"
+                case JournalFailure.busy:
+                    message = "日记库正在更新，请稍后重新检查。"
+                default:
+                    message = "检查未完成。请在日记库可用时重试，原件已保留。"
+                }
+            }
+        }
+    }
+
+    private func cancel() {
+        operation?.cancel()
+        progress.cancel()
     }
 }
 

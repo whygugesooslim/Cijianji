@@ -1,5 +1,21 @@
 import SwiftUI
 
+struct RecoveryKeyRows: View {
+    let card: RecoveryCard
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ForEach(0..<2, id: \.self) { row in
+                Text(card.groups[(row * 4)..<(row * 4 + 4)].joined(separator: " "))
+                    .accessibilityIdentifier("recovery.row.\(row)")
+            }
+        }
+        .font(.system(size: 19, weight: .regular, design: .monospaced))
+        .minimumScaleFactor(0.7).lineLimit(1)
+        .privacySensitive()
+    }
+}
+
 struct LockSettingsView: View {
     @Environment(PrivacyLock.self) private var lock
     @Environment(\.measuringDrawer) private var measuring
@@ -15,7 +31,7 @@ struct LockSettingsView: View {
 }
 
 enum LockAction {
-    case settings, unlock, enable, change, disable, recover
+    case settings, unlock, enable, change, disable, recover, replace
 
     var title: String {
         switch self {
@@ -25,6 +41,7 @@ enum LockAction {
         case .change: "更改日记密码"
         case .disable: "关闭应用锁"
         case .recover: "重设日记密码"
+        case .replace: "更换恢复密钥"
         }
     }
 }
@@ -65,6 +82,7 @@ struct CredentialPanel: View {
         _waitSeconds = State(initialValue: retryIn)
     }
 
+    private var asksForCard: Bool { action == .recover || (action == .enable && lock.hasRecoveryKey) }
     private var changesKey: Bool { action == .recover || action == .enable || action == .change }
     private var inDrawer: Bool { initial == .settings }
     // Fold the margins, leaving the type, field and button sizes unchanged.
@@ -186,6 +204,7 @@ struct CredentialPanel: View {
         if lock.enabled {
             Button("更改日记密码") { reset(to: .change) }
                 .buttonStyle(.glass).controlSize(.large)
+            Button("更换恢复密钥") { reset(to: .replace) }.font(.callout)
             Button("关闭应用锁") { reset(to: .disable) }.font(.callout)
         } else {
             Button("开启应用锁") { reset(to: .enable) }
@@ -198,9 +217,13 @@ struct CredentialPanel: View {
         if action == .disable {
             Text("关闭后，本机日记和附件将仅由系统保护。").font(.footnote).foregroundStyle(.secondary)
         }
-        if action != .enable {
-            let title = action == .recover ? "恢复密钥" : (action == .change ? "原日记密码" : "日记密码")
-            secret(title, text: $proof, input: .proof, kind: action == .recover ? .phrase : lock.kind)
+        if action == .replace {
+            Text("核对新密钥后，应用锁和新备份会改用它。已有备份仍需原密钥或原密码。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        if action != .enable || asksForCard {
+            let title = asksForCard ? "恢复密钥" : (action == .change ? "原日记密码" : "日记密码")
+            secret(title, text: $proof, input: .proof, kind: asksForCard ? .phrase : lock.kind)
         }
         if changesKey {
             GlassSegments(name: "密码类型", options: PasswordKind.allCases, selected: kind,
@@ -231,10 +254,14 @@ struct CredentialPanel: View {
             case .disable:
                 try await lock.disable(password: proof)
                 reset(to: initial)
+            case .replace:
+                card = try await lock.prepare(.password(proof), password: proof, kind: lock.kind, replacing: true)
+                proof = ""
             case .enable, .change, .recover:
                 let current: LockProof = action == .enable ? .firstSetup :
                     (action == .recover ? .recovery(proof) : .password(proof))
-                card = try await lock.prepare(current, password: password, kind: kind)
+                card = try await lock.prepare(current, password: password, kind: kind, using: proof)
+                if card == nil { reset(to: initial) }
                 proof = ""
                 password = ""
                 repeated = ""
@@ -247,29 +274,21 @@ struct CredentialPanel: View {
         }
     }
 
-    private var usesPassword: Bool { action == .unlock || action == .change || action == .disable }
+    private var usesPassword: Bool { action == .unlock || action == .change || action == .disable || action == .replace }
 
     private var canProceed: Bool {
         if usesPassword, waitSeconds > 0 { return false }
-        if action == .recover {
-            guard RecoveryCode.normalized(proof).count == 32 else { return false }
+        if asksForCard {
+            guard RecoveryCode(parsing: proof) != nil else { return false }
         } else if action != .enable && !lock.kind.acceptsExisting(proof) { return false }
         return !changesKey || (kind.accepts(password) && password == repeated)
     }
 
     private func recovery(_ code: RecoveryCard) -> some View {
         VStack(spacing: 22) {
-            Text(action == .enable
-                 ? "只展示这一次。请按顺序抄好，忘记密码时用于重设。"
-                 : "请按顺序抄好新密钥。它只展示这一次，核对后原密钥失效。")
+            Text("只展示这一次。请按顺序保存，用它重设日记密码和打开新备份。")
                 .font(.subheadline).lineSpacing(5).foregroundStyle(.secondary)
-            VStack(spacing: 12) {
-                ForEach(0..<2, id: \.self) { row in
-                    Text(code.groups[(row * 4)..<(row * 4 + 4)].joined(separator: " "))
-                }
-            }
-            .font(.system(size: 19, weight: .regular, design: .monospaced))
-            .minimumScaleFactor(0.7).lineLimit(1).foregroundStyle(moon)
+            RecoveryKeyRows(card: code).foregroundStyle(moon)
             Button("已记下，开始核对") {
                 challenge = code.challenge
                 card = nil

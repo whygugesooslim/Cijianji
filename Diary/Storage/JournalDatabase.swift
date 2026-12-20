@@ -178,6 +178,21 @@ final class JournalDatabase {
         }
     }
 
+    // Validate SQLite's structure on demand. JSON and referenced files need separate checks.
+    func quickCheck() throws {
+        try checkAccess()
+        try Task.checkCancellation()
+        sqlite3_progress_handler(db, 1000, { _ in Task.isCancelled ? 1 : 0 }, nil)
+        defer { sqlite3_progress_handler(db, 0, nil, nil) }
+        let rows = try query("PRAGMA quick_check(1)") { row in
+            guard let text = sqlite3_column_text(row, 0), String(cString: text) == "ok" else {
+                throw JournalFailure.invalid
+            }
+        }
+        guard rows == 1 else { throw JournalFailure.invalid }
+        try checkAccess()
+    }
+
     // Use SQLCipher's own logical export so a change of protection preserves
     // even tombstones, opaque JSON, sync cursors, triggers and search rows.
     func export(to file: URL, key: SymmetricKey?) throws {
