@@ -31,11 +31,13 @@ struct LockSettingsView: View {
 }
 
 enum LockAction {
-    case settings, unlock, enable, change, disable, recover, replace
+    case settings, unlock, enable, change, disable, recover, replace, emergency, configure
 
     var title: String {
         switch self {
-        case .settings: "面容 ID 与日记密码"
+        case .settings: "回看时解锁"
+        case .configure: "解锁方式与时间"
+        case .emergency: "使用恢复密钥"
         case .unlock: "解锁日记"
         case .enable: "开启应用锁"
         case .change: "更改日记密码"
@@ -54,6 +56,10 @@ struct CredentialPanel: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var action: LockAction
     @State private var kind = PasswordKind.sixDigits
+    @State private var preferences = LockOptions()
+    @State private var custom = false
+    @State private var customMinutes = ""
+    @State private var triedFace = false
     @State private var proof = ""
     @State private var password = ""
     @State private var repeated = ""
@@ -82,18 +88,25 @@ struct CredentialPanel: View {
         _waitSeconds = State(initialValue: retryIn)
     }
 
-    private var asksForCard: Bool { action == .recover || (action == .enable && lock.hasRecoveryKey) }
+    private var asksForCard: Bool { action == .emergency || action == .recover || (action == .enable && lock.hasRecoveryKey) }
     private var changesKey: Bool { action == .recover || action == .enable || action == .change }
     private var inDrawer: Bool { initial == .settings }
     // Fold the margins, leaving the type, field and button sizes unchanged.
     private var compact: Bool { inDrawer && drawerHasKeyboard && changesKey && card == nil && challenge == nil }
     private var spacing: CGFloat { compact ? 9 : (inDrawer ? 19 : 23) }
 
+    private var quick: Bool { action == .unlock && lock.options.method == .face }
+    private var symbol: String {
+        if asksForCard || card != nil || challenge != nil { return "key" }
+        return (action == .enable || action == .configure || !lock.enabled
+                ? preferences.method : lock.options.method) == .password ? "lock" : "faceid"
+    }
+
     var body: some View {
         GeometryReader { frame in
             ScrollView {
                 VStack(spacing: spacing) {
-                    Image(systemName: card != nil || challenge != nil ? "key" : "faceid")
+                    Image(systemName: symbol)
                         .font(.system(size: 36, weight: .light))
                         .foregroundStyle(LinearGradient(colors: [.primary, moon, moon.opacity(0.78)],
                                                          startPoint: .topLeading, endPoint: .bottomTrailing))
@@ -142,6 +155,14 @@ struct CredentialPanel: View {
         .foregroundStyle(Color.primary.opacity(0.95))
         .tint(moon)
         .privacySensitive()
+        .onAppear {
+            guard !measuring else { return }
+            loadPreferences()
+            if quick && !triedFace {
+                triedFace = true
+                authenticateFace()
+            }
+        }
         .task(id: lock.retryDate) {
             guard !measuring else { return }
             waitSeconds = lock.waitSeconds
@@ -192,28 +213,130 @@ struct CredentialPanel: View {
                 Button("返回") { reset(to: initial) }
                     .foregroundStyle(.secondary).font(.callout)
                     .accessibilityIdentifier("lock.back")
+            } else if action == .unlock && lock.writingKey != nil {
+                Button("取消") { lock.cancelReview() }
+                    .font(.callout).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("lock.cancel")
             }
+        }
+    }
+
+    private func loadPreferences() {
+        preferences = lock.enabled ? lock.options : LockOptions(method: PrivacyLock.suggestedMethod)
+        if let minutes = preferences.minutes {
+            custom = ![0, 1, 5, 15].contains(minutes)
+            customMinutes = custom ? String(minutes) : ""
+        } else { custom = false }
+    }
+
+    private func authenticateFace() {
+        guard !lock.busy else { return }
+        focus = nil
+        errorText = ""
+        operationTask = Task {
+            do { try await lock.unlockWithFace() }
+            catch is CancellationError {}
+            catch { errorText = error.localizedDescription }
+        }
+    }
+
+    private var timeValid: Bool {
+        !custom || ((Int(customMinutes) ?? 0) > 0 && (Int(customMinutes) ?? 0) <= 1440)
+    }
+
+    @ViewBuilder private var policy: some View {
+        GlassSegments(name: "回看方式", options: UnlockMethod.allCases, selected: preferences.method,
+                      title: \.title) { preferences.method = $0 }
+        Text(preferences.method.detail).font(.footnote).foregroundStyle(.secondary)
+        HStack {
+            Text("自动锁定")
+            Spacer()
+            Menu {
+                ForEach([0, 1, 5, 15], id: \.self) { value in
+                    Button(value == 0 ? "立即" : "\(value) 分钟") {
+                        custom = false
+                        preferences.minutes = value
+                    }
+                }
+                Button("自定义") {
+                    custom = true
+                    customMinutes = ""
+                }
+                Button("仅重新启动时") {
+                    custom = false
+                    preferences.minutes = nil
+                }
+            } label: {
+                Label(custom ? "自定义" : preferences.delayTitle, systemImage: "chevron.up.chevron.down")
+            }
+            .accessibilityIdentifier("lock.delay")
+        }
+        .font(.callout)
+        if custom {
+            HStack {
+                TextField("1 到 1440", text: $customMinutes)
+                    .keyboardType(.asciiCapableNumberPad)
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("lock.minutes")
+                    .onChange(of: customMinutes) { _, text in
+                        let value = String(text.filter { $0.isASCII && $0.isNumber }.prefix(4))
+                        if text != value { customMinutes = value }
+                        preferences.minutes = Int(value)
+                    }
+                Text("分钟")
+            }
+            .font(.callout)
         }
     }
 
     @ViewBuilder private var options: some View {
         Text(lock.enabled
-             ? "本机日记和附件已加密。切出即遮挡，检测到锁屏或离开满一分钟后需重新验证。"
-             : "本机日记和附件将加密，解锁需面容 ID 和独立密码。换机前请另存 .diary 备份。")
-            .lineSpacing(5).font(.subheadline).foregroundStyle(.secondary)
+             ? "本机日记和附件已加密。离开即遮挡，锁屏保护生效后重新验证。"
+             : "锁定时，拿到已解锁手机的人也可以写下新内容，旧稿仍然保密。换机前请另存 .diary 备份。")
+            .lineSpacing(5).font(.footnote).foregroundStyle(.secondary)
         if lock.enabled {
+            Button {
+                loadPreferences()
+                reset(to: .configure)
+            } label: {
+                LabeledContent(lock.options.method.title, value: lock.options.delayTitle)
+                    .contentShape(Rectangle())
+            }
+            .font(.callout).accessibilityLabel("解锁方式与时间")
+            .accessibilityIdentifier("lock.configure")
             Button("更改日记密码") { reset(to: .change) }
                 .buttonStyle(.glass).controlSize(.large)
             Button("更换恢复密钥") { reset(to: .replace) }.font(.callout)
             Button("关闭应用锁") { reset(to: .disable) }.font(.callout)
         } else {
+            policy
             Button("开启应用锁") { reset(to: .enable) }
-                .buttonStyle(.glass).controlSize(.large)
+                .buttonStyle(.glass).controlSize(.large).disabled(!timeValid)
                 .accessibilityIdentifier("lock.enable")
         }
     }
 
+    private var submitTitle: String {
+        switch action {
+        case .unlock: return lock.options.method == .both ? "验证面容并解锁" : "用日记密码解锁"
+        case .emergency: return "验证设备并解锁"
+        case .recover: return "验证设备并重设"
+        case .configure: return preferences == lock.options && preferences.method == .face ? "重新授权面容 ID" : "保存"
+        case .enable: return preferences.method == .password ? "继续" : "验证面容并继续"
+        default: return "继续"
+        }
+    }
+
     @ViewBuilder private var form: some View {
+        if action == .configure { policy }
+        if action == .emergency {
+            Text("通过 iPhone 验证后，使用八组恢复密钥回看，不更改日记密码。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        if quick {
+            Button("使用面容 ID", action: authenticateFace)
+                .buttonStyle(.glass).controlSize(.large).accessibilityIdentifier("lock.face")
+        }
         if action == .disable {
             Text("关闭后，本机日记和附件将仅由系统保护。").font(.footnote).foregroundStyle(.secondary)
         }
@@ -247,10 +370,15 @@ struct CredentialPanel: View {
                 Text("两次密码不同").font(.caption).foregroundStyle(moon)
             }
         }
-        primary(action == .unlock ? "验证面容并解锁" : "验证面容并继续", allowed: canProceed) {
+        primary(submitTitle, allowed: canProceed) {
             switch action {
             case .unlock:
                 try await lock.unlock(password: proof)
+            case .emergency:
+                try await lock.unlock(recovery: proof)
+            case .configure:
+                try await lock.configure(preferences, password: proof, renew: preferences == lock.options && preferences.method == .face)
+                reset(to: initial)
             case .disable:
                 try await lock.disable(password: proof)
                 reset(to: initial)
@@ -260,7 +388,7 @@ struct CredentialPanel: View {
             case .enable, .change, .recover:
                 let current: LockProof = action == .enable ? .firstSetup :
                     (action == .recover ? .recovery(proof) : .password(proof))
-                card = try await lock.prepare(current, password: password, kind: kind, using: proof)
+                card = try await lock.prepare(current, password: password, kind: kind, using: proof, settings: preferences)
                 if card == nil { reset(to: initial) }
                 proof = ""
                 password = ""
@@ -269,14 +397,19 @@ struct CredentialPanel: View {
                 break
             }
         }
-        if action == .unlock || action == .change || action == .disable {
+        if action == .unlock {
+            Button("使用恢复密钥") { reset(to: .emergency) }
+                .foregroundStyle(.secondary).font(.callout).accessibilityIdentifier("lock.emergency")
+        }
+        if action == .emergency || action == .change || action == .disable {
             Button("忘记密码") { reset(to: .recover) }.foregroundStyle(.secondary).font(.callout)
         }
     }
 
-    private var usesPassword: Bool { action == .unlock || action == .change || action == .disable || action == .replace }
+    private var usesPassword: Bool { action == .unlock || action == .change || action == .disable || action == .replace || action == .configure }
 
     private var canProceed: Bool {
+        if (action == .configure || action == .enable) && !timeValid { return false }
         if usesPassword, waitSeconds > 0 { return false }
         if asksForCard {
             guard RecoveryCode(parsing: proof) != nil else { return false }

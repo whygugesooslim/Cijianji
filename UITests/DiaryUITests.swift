@@ -45,6 +45,30 @@ final class DiaryUITests: XCTestCase {
         return String(see("entry.date").label.suffix(10))
     }
 
+    func testQuickActionsHandleAnEmptyVisitAndRetainTheDraft() {
+        launch(arguments: ["-DiaryShortcut", "diary.write"])
+        see("editor.text")
+        see("entry.finish").tap()
+        see("sky.surface")
+        XCTAssertFalse(element("editor.text").exists)
+        _ = start("82539")
+        see("entry.finish").tap()
+        see("reader.close")
+        func reopen(_ type: String) {
+            app.terminate()
+            app.launchArguments[app.launchArguments.count - 1] = type
+            app.launch()
+        }
+        reopen("diary.search")
+        see("search.field")
+        see("search.close").tap()
+        XCTAssertFalse(element("search.field").exists)
+        reopen("diary.random")
+        see("reader.text")
+        reopen("diary.write")
+        XCTAssertTrue((see("editor.text").value as? String)?.contains("82539") == true)
+    }
+
     func testCancelHoldThenSealAndRestart() {
         launch()
         let day = start("121314")
@@ -119,6 +143,14 @@ final class DiaryUITests: XCTestCase {
         XCTAssertTrue(hit.waitForExistence(timeout: 5))
         XCTAssertTrue(hit.label.contains("洗了个脚"))
         XCTAssertFalse(hit.identifier.hasSuffix(day))
+        app.buttons["照片"].tap()
+        XCTAssertTrue(app.staticTexts["没有找到"].waitForExistence(timeout: 5))
+        app.buttons["全部"].tap()
+        XCTAssertTrue(hit.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 2) + "Pier 8")
+        let location = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Pier 8'")).firstMatch
+        XCTAssertTrue(location.waitForExistence(timeout: 5))
         hit.tap()
         XCTAssertTrue(see("reader.stamp").label.contains("Cape Town"))
     }

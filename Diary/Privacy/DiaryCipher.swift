@@ -122,6 +122,53 @@ struct RecoveryCode: Sendable {
     }
 }
 
+enum UnlockMethod: String, Codable, CaseIterable, Sendable {
+    case password, face, both
+
+    var title: String {
+        switch self {
+        case .password: "日记密码"
+        case .face: "面容 ID"
+        case .both: "面容与密码"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .password: "用独立的日记密码回看。"
+        case .face: "用面容 ID 回看，也可以用日记密码。"
+        case .both: "回看时需要面容 ID 和日记密码。"
+        }
+    }
+}
+
+// Absent on earlier credentials. Never infer a weaker mode from hardware availability.
+struct LockOptions: Codable, Equatable, Sendable {
+    var method: UnlockMethod = .both
+    // nil lasts until process exit or loss of protected data.
+    var minutes: Int? = 1
+
+    var valid: Bool { minutes.map { (0...1440).contains($0) } ?? true }
+
+    var delayTitle: String {
+        switch minutes {
+        case nil: "仅重新启动时"
+        case 0: "立即"
+        case let value?: "\(value) 分钟"
+        }
+    }
+
+    func expired(after duration: Duration) -> Bool {
+        guard valid else { return true }
+        return minutes.map { duration >= .seconds(60 * $0) } ?? false
+    }
+}
+
+struct FaceGrant: Codable, Sendable {
+    let id: UUID
+    let sealed: Data
+}
+
 // Version 1 stored two HMACs. Version 2 keeps only the master key sealed separately under each HMAC.
 struct LockCredential: Codable, Sendable {
     private(set) var kind: PasswordKind
@@ -130,6 +177,10 @@ struct LockCredential: Codable, Sendable {
         let until: Date?
     }
     var attempts: Attempts?
+    var options: LockOptions?
+    var faceGrant: FaceGrant?
+    var writingKey: Data?
+    var policy: LockOptions { options ?? LockOptions() }
     private let version: UInt8?
     private var salt: Data
     private var passwordTag: Data

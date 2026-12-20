@@ -144,9 +144,42 @@ final class Daylight: @unchecked Sendable {
 
     init?(_ theme: SkyTheme, seed: UInt64) {
         map = DaylightMap(theme, seed: seed)
+        guard let material = Self.strip(theme) else { return nil }
+        self.material = material
+    }
+
+    static func strip(_ theme: SkyTheme) -> CGContext? {
         let name = theme == .cloudDream ? "Cloud.jpg" : theme == .whiteNebula ? "Starlight.jpg" : "Riverbed.jpg"
         guard let image = Self.image(name), let material = Self.decode(image) else { return nil }
-        self.material = material
+        if theme == .whiteNebula { Self.removeLensSpots(from: material) }
+        return material
+    }
+
+    // Five translucent lens spots are baked into the original Starlight strip.
+    // Undo the white overlay once, before mirroring, tiling or scaling. Inverting
+    // the screen blend leaves pure white star cores intact and retains the grain.
+    private static func removeLensSpots(from strip: CGContext) {
+        guard strip.width == 516, strip.height == 2856, let data = strip.data else { return }
+        let spots: [(x: CGFloat, y: CGFloat, radius: CGFloat, gain: CGFloat)] = [
+            (270.9, 13.9, 9.45, 0.18), (321.8, 766.6, 19.3, 0.36),
+            (166.6, 2406.1, 21.4, 0.237), (441.7, 2703.5, 15.1, 0.232), (317.2, 2801.8, 17.6, 0.331)
+        ]
+        let pixels = data.assumingMemoryBound(to: UInt8.self)
+        let feather: CGFloat = 1.8 // Half the antialiased rim, in source pixels.
+        for spot in spots {
+            let outer = spot.radius + feather
+            for y in Int(spot.y - outer)...Int(spot.y + outer) {
+                for x in Int(spot.x - outer)...Int(spot.x + outer) {
+                    let distance = hypot(CGFloat(x) - spot.x, CGFloat(y) - spot.y)
+                    guard distance < outer else { continue }
+                    let factor = spot.gain * smooth((outer - distance) / (2 * feather))
+                    let p = pixels.advanced(by: y * strip.bytesPerRow + 4 * x)
+                    for i in 0..<3 {
+                        p[i] = UInt8(clamping: Int(p[i]) - Int((factor * CGFloat(255 - p[i])).rounded()))
+                    }
+                }
+            }
+        }
     }
 
     func paint(_ raw: UnsafeMutablePointer<UInt8>, rows: Range<Int>, width: Int, density: CGFloat,

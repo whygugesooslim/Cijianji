@@ -26,11 +26,12 @@ final class Notebook {
     private(set) var sealCount = 0
     var showingLate = false
     var notice: String?
+    var allowsLocation: Bool { locate }
     private let locate: Bool
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var saved = 0
     @ObservationIgnored private var autosave: Task<Void, Never>?
-    @ObservationIgnored private var flushing = false
+    @ObservationIgnored private var savingDraft: Task<Void, Never>?
     @ObservationIgnored private var preparingExit = false
     @ObservationIgnored private var protection = UIBackgroundTaskIdentifier.invalid
     @ObservationIgnored private var manuallySet = Set<UUID>()
@@ -108,7 +109,7 @@ final class Notebook {
 
     private func checkOtherDay() async throws {
         otherAvailable = false
-        guard let day = session?.day, window.includes(day) else { return }
+        guard store.writing == nil, let day = session?.day, window.includes(day) else { return }
         let other = try await store.entry(window.other(than: day))
         if session?.day == day { otherAvailable = other?.sealedAt == nil }
     }
@@ -129,13 +130,13 @@ final class Notebook {
 
     // Reading is reversible. Keep the previous page interactive while a
     // missing target is prepared, without borrowing the editor's busy flag.
-    func requestRead(_ day: Day, late: Bool = false, origin: SkyBookmark? = nil,
+    func requestRead(_ day: Day, late: Bool = false, containing passage: UUID? = nil, origin: SkyBookmark? = nil,
                      completion: @escaping @MainActor () -> Void = {}) {
         cancelRead()
         opening = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
             do {
-                try await read(day, late: late)
+                try await read(day, late: late, containing: passage)
                 if let origin { skyOrigin = origin }
             } catch is CancellationError { }
             catch { if !Task.isCancelled { notice = error.localizedDescription } }
@@ -152,7 +153,7 @@ final class Notebook {
         readRevision &+= 1
     }
 
-    func read(_ day: Day, late: Bool = false) async throws {
+    func read(_ day: Day, late: Bool = false, containing passage: UUID? = nil) async throws {
         guard !writing else { throw JournalFailure.busy }
         readRevision &+= 1
         let request = readRevision
@@ -172,6 +173,7 @@ final class Notebook {
             guard generation == libraryRevision else { continue }
             guard let entry = target, !entry.isEmpty else { throw JournalFailure.invalid }
             let useLate = (late && !entry.late.isEmpty) || entry.passages.isEmpty
+                || (passage != nil && entry.late.contains { $0.id == passage })
             let prepared = try await preheatFirstScreen(entry, late: useLate, priority: 3)
             try Task.checkCancellation()
             guard !writing, request == readRevision, !store.media.session.locked else { throw CancellationError() }
@@ -464,9 +466,16 @@ final class Notebook {
     }
 
     func flush() async {
-        guard !flushing else { return }
-        flushing = true
-        defer { flushing = false; endProtection() }
+        if let savingDraft { return await savingDraft.value }
+        // Retiring the locked editor and backgrounding can overlap. Both
+        // callers must wait for the same final revision before closing.
+        let task = Task { await self.flushDraft() }
+        savingDraft = task
+        await task.value
+    }
+
+    private func flushDraft() async {
+        defer { savingDraft = nil; endProtection() }
         while let ticket = session, saved < revision, canSaveDraft {
             let number = revision
             do {
@@ -480,6 +489,19 @@ final class Notebook {
                 return
             }
         }
+    }
+
+    // Commit under the cover before switching libraries. A failed final write
+    // must leave the live editor in place, even when its autosave was pending.
+    func commitBeforeReview() async throws {
+        await savingDraft?.value
+        guard !busy, !store.media.hasActiveWrites else { throw JournalFailure.busy }
+        cancelRead()
+        guard let ticket = session else { return }
+        autosave?.cancel()
+        let stored = try await store.save(passages, in: ticket, revision: revision + 1, mode: .finish)
+        leaveEditor(afterSaving: stored)
+        display(stored)
     }
 
     func finish(sealing: Bool = false) async throws {
@@ -581,7 +603,7 @@ final class Notebook {
     }
 
     func updateCloud(manual: Bool = false) async {
-        guard !writing, !busy else { return }
+        guard store.writing == nil, !writing, !busy else { return }
         await sync.update(manual: manual) { [weak self] in
             guard let self, self.sync.active, !self.writing else { return }
             do { try await self.refresh() }

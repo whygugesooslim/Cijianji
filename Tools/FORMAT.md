@@ -8,7 +8,7 @@ python3 unpack_diary.py 日记.diary --verify
 python3 unpack_diary.py 日记.diary --output 我的日记 --json
 ```
 
-在隐藏输入提示中填恢复密钥或原备份密码，勿写在命令行里。旧文件需要当时的密钥或密码。新文件实测可用此间集 1.7.0、1.8.3 的读取器打开，旧版密码框须输入全部 32 位大写字符，去掉空格和横线。第一条读取命令不写文件。第二条需要一个不存在的目标目录，会在同一磁盘暂存明文，成功后整体移入。请在可信的本机目录操作，留足解包空间。每篇为 YYYY-MM-DD.md，原件按标识保存在 media/。可省略 --json。journal.json 版本 1 按 days 数组保留日记顺序、原始时间数值、时差、图注、RTF 和封存信息，另附 localTime、manualSeal 和附件相对路径 path，省略合并用的删除、恢复和身份集合。
+在隐藏输入提示中填恢复密钥或原备份密码，勿写在命令行里。旧文件需要当时的密钥或密码。新文件实测可用此间集 1.7.0、1.8.3 的读取器打开，旧版密码框须输入全部 32 位大写字符，去掉空格和横线。第一条读取命令不写文件。第二条需要一个不存在的目标目录，会在同一磁盘暂存明文，成功后整体移入。请在可信的本机目录操作，留足解包空间。每篇为 YYYY-MM-DD.md，原件按标识保存在 media/。整个目录可一起移动。Markdown 用相对路径嵌入照片、手绘并链接录音，图注跟随图片。HEIC 等格式另附「打开原件」链接，显示不了时可直接打开同一个文件。可省略 --json。journal.json 版本 1 按 days 数组保留日记顺序、原始时间数值、时差、图注、RTF 和封存信息，另附 localTime、manualSeal 和附件相对路径 path，省略合并用的删除、恢复和身份集合。
 
 ## 字节布局
 
@@ -33,4 +33,6 @@ python3 unpack_diary.py 日记.diary --output 我的日记 --json
 
 ## 日记结构
 
-day 为公历 YYYY-MM-DD。段落 beganAt、modifiedAt 和封存时间 sealedAt 为从 2001-01-01 00:00:00 UTC 起的秒数，可含小数。offsetSeconds 为落笔时当地相对 UTC 的秒差。dateOnly 为真时只显示日期。含 fixedIDs 表示主动封存。removals 和 restored 为交替的 UUID 和时间数组。段落依次保留 city、place 和有序 blocks。kind 取 text、photo、drawing 或 audio，text 也存放图注，rtf 为 Base64。附件含 id、name、width、height、duration 和 waveform。原件保持原始字节，读取程序不解析媒体或执行富文本。
+离线导出只识别此间集写入的部分 RTF 标记。解析文字与原文逐字相同时，按天标题下保留标题、小标题、粗体、斜体和删除线。遇到不支持的格式、超过 4 MiB 的单块富文本或文字不符时，仍导出原文。下划线、颜色及字号等以可选 journal.json 中的原始 RTF 为准。只读验证跳过样式转换。
+
+day 为公历 YYYY-MM-DD。段落 beganAt、modifiedAt 和封存时间 sealedAt 为从 2001-01-01 00:00:00 UTC 起的秒数，可含小数。offsetSeconds 为落笔时当地相对 UTC 的秒差。dateOnly 为真时只显示日期。含 fixedIDs 表示主动封存。removals 和 restored 为交替的 UUID 和时间数组。段落依次保留 city、place 和有序 blocks。kind 取 text、photo、drawing 或 audio，text 也存放图注，rtf 为 Base64。附件含 id、name、width、height、duration 和 waveform。原件保持原始字节。工具不加载媒体内容，不执行嵌入对象或外部链接。

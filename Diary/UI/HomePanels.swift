@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum HomePanel { case themes(ScenePortraits), search }
+enum HomePanel { case themes(ScenePortraits), settings, search }
 
 private enum Destination: Hashable {
     case settings, fonts, lock, backup, repair, export, storage(LibraryUsage)
@@ -48,6 +48,10 @@ struct HomePanels: View {
                                    size: box.size, dismiss: dismiss)
                             .onAppear { DiaryImages.trim(keeping: [], aggressive: true) }
                             .transition(.opacity)
+                    case .settings:
+                        ThemePanel(fingerGlow: $fingerGlow, book: book, portraits: nil, busy: $busy,
+                                   size: box.size, dismiss: dismiss)
+                            .transition(entry)
                     case .search:
                         Color.black.opacity(0.32)
                             .ignoresSafeArea()
@@ -82,6 +86,9 @@ struct HomePanels: View {
         }
         .allowsHitTesting(panel != nil || closing)
         .onDisappear(perform: cancelOpen)
+        .onChange(of: panel == nil) { _, hidden in
+            if hidden { cancelOpen() }
+        }
         .onChange(of: readyTheme) { _, painted in
             if let pendingDismiss, pendingDismiss == painted, case .themes = panel { dismiss() }
         }
@@ -226,12 +233,13 @@ private struct ThemePanel: View {
     @Environment(ThemePreferences.self) private var preferences
     @Binding var fingerGlow: Bool
     let book: Notebook
-    let portraits: ScenePortraits
+    let portraits: ScenePortraits?
     @Binding var busy: Bool
     let size: CGSize
     let dismiss: () -> Void
 
-    @State private var inSettings = false
+    @State private var openedFromSelector = false
+    private var inSettings: Bool { portraits == nil || openedFromSelector }
     @State private var keyboard = CredentialKeyboard()
     @State private var path = [Destination]()
     @State private var repairedUsage: LibraryUsage?
@@ -245,9 +253,9 @@ private struct ThemePanel: View {
     // Keep only heights. Measure a single lightweight form at a time, while
     // its parent is visible. The empty storage form never scans the library.
     private var measurement: Destination? {
-        guard path.isEmpty, !busy, !lock.covered else { return nil }
+        guard path.isEmpty, !busy, !lock.covered || (book.store.writing != nil && !lock.concealed) else { return nil }
         guard !limited else { return nil }
-        let candidates: [Destination] = inSettings ? [.lock, .fonts, .backup, .export, .storage(LibraryUsage())] : [.settings]
+        let candidates: [Destination] = inSettings ? (book.store.writing == nil ? [.lock, .fonts, .backup, .export, .storage(LibraryUsage())] : [.fonts]) : [.settings]
         return candidates.first { initialSizes[$0] == nil }
     }
 
@@ -256,13 +264,15 @@ private struct ThemePanel: View {
         let settingsHeight = min(available.height, (sizes[.settings] ?? initialSizes[.settings] ?? 0) + handleHeight)
         let limit = path.last == .export ? max(560, settingsHeight) : nil
         ZStack(alignment: .bottom) {
-            // Keep the preview mounted when the settings drawer is open.
-            ThemeSelector(initial: preferences.current ?? .nebula, first: false, portraits: portraits,
-                          controlsHidden: inSettings,
-                          settings: { withAnimation(slide) { inSettings = true } },
-                          dismiss: dismiss, apply: preferences.choose)
-                .allowsHitTesting(!inSettings)
-                .accessibilityHidden(inSettings)
+            // A direct visit keeps the live sky underneath and never loads a selector.
+            if let portraits {
+                ThemeSelector(initial: preferences.current ?? .nebula, first: false, portraits: portraits,
+                              controlsHidden: inSettings,
+                              settings: { withAnimation(slide) { openedFromSelector = true } },
+                              dismiss: dismiss, apply: preferences.choose)
+                    .allowsHitTesting(!inSettings)
+                    .accessibilityHidden(inSettings)
+            }
             if inSettings {
                 Color.black.opacity(0.24)
                     .ignoresSafeArea()
@@ -339,8 +349,9 @@ private struct ThemePanel: View {
     private func closeSettings() {
         guard !busy, inSettings else { return }
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        guard portraits != nil else { dismiss(); return }
         withAnimation(slide, completionCriteria: .removed) {
-            inSettings = false
+            openedFromSelector = false
         } completion: {
             if !inSettings { path = [] }
         }
@@ -446,10 +457,12 @@ private struct SettingsPanel: View {
                      "深浅色分别记住上次手选的主题，未选过时随机选择。")
             }
             Section {
-                NavigationLink(value: Destination.lock) {
-                    LabeledContent("应用锁", value: lock.enabled ? "开启" : "关闭")
+                if book.store.writing == nil {
+                    NavigationLink(value: Destination.lock) {
+                        LabeledContent("应用锁", value: lock.enabled ? "开启" : "关闭")
+                    }
+                    .accessibilityIdentifier("settings.lock")
                 }
-                .accessibilityIdentifier("settings.lock")
                 Toggle("光尘汇聚", isOn: $fingerGlow)
                     .accessibilityIdentifier("settings.fingerGlow")
                 NavigationLink(value: Destination.fonts) {
@@ -457,73 +470,82 @@ private struct SettingsPanel: View {
                 }
                 .accessibilityIdentifier("settings.fonts")
             }
-            Section {
-                Toggle("iCloud 加密同步", isOn: Binding(get: { book.sync.enabled }, set: { state in
-                    guard let id = book.sync.account else { return }
-                    Task {
-                        await book.sync.choose(state, for: id)
-                        if state { await book.updateCloud(manual: true) }
+            if book.store.writing != nil {
+                Section {
+                    Button("解锁日记设置") { lock.requestReview(.settings) }
+                        .accessibilityIdentifier("settings.unlock")
+                } footer: {
+                    Text("解锁后可管理应用锁、备份与本机储存空间。")
+                }
+            } else {
+                Section {
+                    Toggle("iCloud 加密同步", isOn: Binding(get: { book.sync.enabled }, set: { state in
+                        guard let id = book.sync.account else { return }
+                        Task {
+                            await book.sync.choose(state, for: id)
+                            if state { await book.updateCloud(manual: true) }
+                        }
+                    }))
+                    .disabled(book.sync.account == nil || book.sync.running || book.sync.invitation != nil)
+                    if book.sync.enabled {
+                        Button { Task { await book.updateCloud(manual: true) } } label: {
+                            HStack {
+                                Text("现在同步")
+                                Spacer()
+                                if book.sync.running { ProgressView() }
+                            }
+                        }
+                        .disabled(book.sync.running)
                     }
-                }))
-                .disabled(book.sync.account == nil || book.sync.running || book.sync.invitation != nil)
-                if book.sync.enabled {
-                    Button { Task { await book.updateCloud(manual: true) } } label: {
+                } footer: {
+                    if book.sync.invitation != nil { Text("请先回到首页确认当前 iCloud 账号。") }
+                    else if let message = book.sync.message { Text(message) }
+                    if book.sync.limited && book.sync.enabled { Text("已暂停自动同步，仍可点按“现在同步”。") }
+                }
+                Section {
+                    NavigationLink("加密备份与恢复", value: Destination.backup)
+                        .accessibilityIdentifier("settings.backup")
+                    NavigationLink("导出日记", value: Destination.export)
+                        .accessibilityIdentifier("settings.export")
+                    Button { inspecting.toggle() } label: {
                         HStack {
-                            Text("现在同步")
+                            Text("本机储存空间")
                             Spacer()
-                            if book.sync.running { ProgressView() }
+                            if inspecting && showInspectionHint {
+                                Text("正在统计，轻点取消").font(.footnote).foregroundStyle(.secondary)
+                            } else {
+                                Image(systemName: "chevron.forward").font(.footnote.bold()).foregroundStyle(.tertiary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings.storage")
+                    .task(id: inspecting) {
+                        showInspectionHint = false
+                        guard inspecting else { return }
+                        do { try await Task.sleep(for: .milliseconds(230)) } catch { return }
+                        showInspectionHint = true
+                    }
+                    .task(id: inspecting) {
+                        guard inspecting else { return }
+                        defer { if !Task.isCancelled { inspecting = false } }
+                        do {
+                            let usage = try await book.store.storageUsage()
+                            guard !Task.isCancelled, !lock.covered else { return }
+                            showStorage(usage)
+                        } catch {
+                            if !Task.isCancelled { book.notice = error.localizedDescription }
                         }
                     }
-                    .disabled(book.sync.running)
-                }
-            } footer: {
-                if book.sync.invitation != nil { Text("请先回到首页确认当前 iCloud 账号。") }
-                else if let message = book.sync.message { Text(message) }
-                if book.sync.limited && book.sync.enabled { Text("已暂停自动同步，仍可点按“现在同步”。") }
-            }
-            Section {
-                NavigationLink("加密备份与恢复", value: Destination.backup)
-                    .accessibilityIdentifier("settings.backup")
-                NavigationLink("导出日记", value: Destination.export)
-                    .accessibilityIdentifier("settings.export")
-                Button { inspecting.toggle() } label: {
-                    HStack {
-                        Text("本机储存空间")
-                        Spacer()
-                        if inspecting && showInspectionHint {
-                            Text("正在统计，轻点取消").font(.footnote).foregroundStyle(.secondary)
-                        } else {
-                            Image(systemName: "chevron.forward").font(.footnote.bold()).foregroundStyle(.tertiary)
-                        }
+                    .onChange(of: lock.covered) { _, covered in if covered { inspecting = false } }
+                    .onDisappear { inspecting = false }
+                } footer: {
+                    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                        Text(verbatim: "\(DiaryApp.displayName)　\(version)")
+                            .frame(maxWidth: .infinity)
+                            .accessibilityIdentifier("settings.version")
                     }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("settings.storage")
-                .task(id: inspecting) {
-                    showInspectionHint = false
-                    guard inspecting else { return }
-                    do { try await Task.sleep(for: .milliseconds(230)) } catch { return }
-                    showInspectionHint = true
-                }
-                .task(id: inspecting) {
-                    guard inspecting else { return }
-                    defer { if !Task.isCancelled { inspecting = false } }
-                    do {
-                        let usage = try await book.store.storageUsage()
-                        guard !Task.isCancelled, !lock.covered else { return }
-                        showStorage(usage)
-                    } catch {
-                        if !Task.isCancelled { book.notice = error.localizedDescription }
-                    }
-                }
-                .onChange(of: lock.covered) { _, covered in if covered { inspecting = false } }
-                .onDisappear { inspecting = false }
-            } footer: {
-                if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
-                    Text(verbatim: "\(DiaryApp.displayName)　\(version)")
-                        .frame(maxWidth: .infinity)
-                        .accessibilityIdentifier("settings.version")
                 }
             }
         }
@@ -679,7 +701,9 @@ private struct FontPanel: View {
 private struct SearchPanel: View {
     private struct Request: Equatable {
         let term: String
+        let filter: MediaFilter
         let revision: Int
+        var showsResults: Bool { !term.isEmpty || filter != .all }
     }
 
     let store: JournalStore
@@ -693,6 +717,7 @@ private struct SearchPanel: View {
     @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 72
     @ScaledMetric(relativeTo: .body) private var inputHeight: CGFloat = 44
     @State private var query = ""
+    @State private var filter = MediaFilter.all
     @State private var composing = false
     @State private var firstQuery = true
     @State private var shortReveal = false
@@ -702,9 +727,10 @@ private struct SearchPanel: View {
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var request: Request? {
-        phase == .active && !lock.covered && !composing ? Request(term: term, revision: revision) : nil
+        phase == .active && !lock.covered && !composing ? Request(term: term, filter: filter, revision: revision) : nil
     }
-    private var current: Bool { resolved != nil && resolved == request && !term.isEmpty }
+    private var current: Bool { resolved?.showsResults == true && resolved == request }
+    private var showing: Bool { !term.isEmpty || filter != .all }
     private var notice: String? {
         guard current else { return nil }
         return error ?? (matches.isEmpty ? "没有找到" : nil)
@@ -714,8 +740,8 @@ private struct SearchPanel: View {
         let bar = max(44, inputHeight)
         // Retain the last resolved height across edits, including an empty
         // search. Shrinking to the field and opening again hides the first hit.
-        let rows = term.isEmpty || resolved == nil ? 0 : max(1, matches.count)
-        let natural = handleHeight + bar + 16 + rowHeight * CGFloat(rows)
+        let rows = !showing || resolved == nil ? 0 : max(1, matches.count)
+        let natural = handleHeight + bar + 60 + rowHeight * CGFloat(rows)
         BottomDrawer(size: size, preferredHeight: natural, compactLimit: 490, handleTarget: 24, shortReveal: shortReveal,
                      dismiss: dismiss, escape: dismiss) {
             HStack(spacing: 12) {
@@ -728,8 +754,14 @@ private struct SearchPanel: View {
             }
             .frame(height: bar)
             .padding(.horizontal, 18)
-            .padding(.vertical, 8)
+            .padding(.top, 8)
             .background(panelSurface)
+            .zIndex(1)
+            GlassSegments(name: "按媒体筛选", options: MediaFilter.allCases,
+                          selected: filter, title: \.title) { filter = $0 }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 8)
+                .background(panelSurface)
             .zIndex(1)
             // Keep a permanent, clipped viewport below the fixed header, even
             // at zero height. A new row can never animate through the field.
@@ -738,14 +770,14 @@ private struct SearchPanel: View {
                     if let notice {
                         Text(notice).font(.footnote).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, minHeight: rowHeight)
-                    } else if !term.isEmpty {
+                    } else if showing {
                         ForEach(matches) { match in
                             Button { if current { open(match) } } label: {
                                 VStack(alignment: .leading, spacing: 7) {
                                     Text(match.id.description)
                                         .font(.custom("Georgia", size: 13, relativeTo: .footnote))
                                         .tracking(1.4).foregroundStyle(WritingInk.gold.opacity(0.87))
-                                    Text(match.excerpt).font(.body).lineLimit(1).foregroundStyle(.primary)
+                                    Text(match.markedExcerpt).font(.body).lineLimit(1).foregroundStyle(.primary)
                                 }
                                 .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
                                 .contentShape(Rectangle())
@@ -771,7 +803,7 @@ private struct SearchPanel: View {
         .onChange(of: request) { cancelOpen() }
         .task(id: request) {
             guard let target = request else { return }
-            guard !target.term.isEmpty else {
+            guard target.showsResults else {
                 matches = []
                 error = nil
                 resolved = nil
@@ -784,10 +816,10 @@ private struct SearchPanel: View {
                 // An IME or paste can commit a whole word in one edit. Only
                 // the first such edit bypasses coalescing. A continued burst
                 // still cancels stale work and waits for the user to pause.
-                let immediate = firstQuery && !target.term.dropFirst().isEmpty
+                let immediate = (firstQuery && !target.term.dropFirst().isEmpty) || target.filter != (resolved?.filter ?? .all)
                 firstQuery = false
                 if !immediate { try await Task.sleep(for: .milliseconds(45)) }
-                for try await found in store.searchResults(target.term) {
+                for try await found in store.searchResults(target.term, media: target.filter) {
                     guard !Task.isCancelled, target == request else { return }
                     error = nil
                     shortReveal = resolved == nil && found.count <= 1
@@ -805,6 +837,20 @@ private struct SearchPanel: View {
     }
 }
 
+private extension Match {
+    // Construct attributed text only for rows requested by LazyVStack.
+    var markedExcerpt: AttributedString {
+        var text = AttributedString(excerpt)
+        for span in highlighted.rangeView {
+            guard let lower = text.characters.index(text.startIndex, offsetBy: span.lowerBound, limitedBy: text.endIndex),
+                  let upper = text.characters.index(lower, offsetBy: span.count, limitedBy: text.endIndex) else { continue }
+            text[lower..<upper].foregroundColor = WritingInk.gold
+            text[lower..<upper].font = .body.weight(.medium)
+        }
+        return text
+    }
+}
+
 /// A standalone system search field avoids a second navigation bar inside the drawer.
 private struct SearchInput: UIViewRepresentable {
     @Binding var text: String
@@ -812,8 +858,8 @@ private struct SearchInput: UIViewRepresentable {
 
     func makeUIView(context: Context) -> Field {
         let field = Field(frame: .zero)
-        field.placeholder = "搜索正文"
-        field.accessibilityLabel = "搜索正文"
+        field.placeholder = "搜索正文、图注或地点"
+        field.accessibilityLabel = "搜索正文、图注或地点"
         field.accessibilityIdentifier = "search.field"
         field.accessibilityTraits.insert(.searchField)
         field.font = UIFont.preferredFont(forTextStyle: .body)

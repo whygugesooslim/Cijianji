@@ -1,0 +1,186 @@
+import CryptoKit
+import Foundation
+
+/// One visit can edit its own text and media, never list or open earlier visits.
+/// Only the live editor uses a transient SQLite connection. On disk there is
+/// one small authenticated snapshot and the originals, never a second library.
+struct WritingInbox: Sendable {
+    let library: URL
+    let folder: URL
+    private let envelope: WritingEnvelope
+
+    static func root(_ library: URL) -> URL {
+        library.deletingLastPathComponent().appending(path: ".\(library.lastPathComponent).writing", directoryHint: .isDirectory)
+    }
+
+    static func begin(beside library: URL, publicKey: Data) throws -> JournalStore {
+        if FileManager.default.fileExists(atPath: root(library).path) { try checkDirectory(root(library)) }
+        let id = UUID()
+        let key = SymmetricKey(size: .bits256)
+        let envelope = try WritingEnvelope(key: key, to: publicKey, id: id)
+        let folder = root(library).appending(path: id.uuidString, directoryHint: .isDirectory)
+        return try JournalStore(folder: folder, access: VaultSession(key), writing: Self(library: library, folder: folder, envelope: envelope))
+    }
+
+    private static let name = "Passages"
+    private static let header = "Envelope"
+
+    func save(_ entry: JournalEntry, session: VaultSession) throws {
+        guard try session.read() != nil else { throw JournalFailure.invalid }
+        let fm = FileManager.default
+        let key = folder.appending(path: Self.header)
+        if !fm.fileExists(atPath: key.path) {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true,
+                                   attributes: [.protectionKey: FileProtectionType.complete])
+            try JSONEncoder().encode(envelope).write(to: key, options: [.atomic, .completeFileProtection])
+        }
+        // No deletions, seals or revision history can travel from a locked editor.
+        let snapshot = JournalEntry(day: entry.day, passages: entry.passages)
+        let bytes = try JSONEncoder().encode(snapshot)
+        var offset = 0
+        try MediaVault(directory: folder, session: session).write(
+            folder.appending(path: Self.name), size: UInt64(bytes.count), replacing: true
+        ) { length in
+            defer { offset += length }
+            return bytes[offset..<(offset + length)]
+        }
+    }
+
+    func discardIfEmpty() {
+        let fm = FileManager.default
+        // Inaccessible protected data is not evidence that a visit was empty.
+        guard let names = try? fm.contentsOfDirectory(atPath: folder.path),
+              !names.contains(Self.name) else { return }
+        try? fm.removeItem(at: folder)
+    }
+
+    static func pending(_ library: URL) throws -> [URL] {
+        let root = root(library)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.path) else { return [] }
+        try checkDirectory(root)
+        return try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).filter { item in
+            guard UUID(uuidString: item.lastPathComponent)?.uuidString == item.lastPathComponent else { return false }
+            // Keep unreadable visits pending. Each is checked independently
+            // during merge, so it cannot hold back unrelated valid entries.
+            do { try checkDirectory(item) }
+            catch { return true }
+            return fm.fileExists(atPath: item.appending(path: name).path)
+        }
+    }
+
+    private static func checkDirectory(_ url: URL) throws {
+        guard try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeDirectory
+        else { throw JournalFailure.invalid }
+    }
+
+    static func merge(_ folder: URL, db: JournalDatabase, media: MediaVault) throws {
+        try checkDirectory(folder)
+        guard let master = try media.session.read(), let id = UUID(uuidString: folder.lastPathComponent) else {
+            throw JournalFailure.invalid
+        }
+        let receipt = "writing." + id.uuidString
+        let fm = FileManager.default
+        if try db.metadata(receipt, as: Bool.self) != true {
+            let keyFile = folder.appending(path: header)
+            guard try FileFrames.regularSize(keyFile) <= 4096 else { throw JournalFailure.invalid }
+            let envelope = try JSONDecoder().decode(WritingEnvelope.self, from: Data(contentsOf: keyFile))
+            let access = VaultSession(try envelope.open(with: master, id: id))
+            defer { access.lock() }
+            let source = MediaVault(directory: folder, session: access)
+            var data = Data()
+            try source.withInput(folder.appending(path: name)) { size, read in
+                try FileFrames.chunks(size) { length in
+                    try db.checkAccess()
+                    data.append(try read(length))
+                }
+            }
+            let new = try JSONDecoder().decode(JournalEntry.self, from: data)
+            guard new.sealedAt == nil, new.late.isEmpty, new.fixedIDs == nil, new.removals.isEmpty,
+                  new.restored == nil else { throw JournalFailure.invalid }
+            if !new.isEmpty {
+                var files = [UUID: OriginalReference]()
+                try OriginalReference.collect(new, in: &files)
+                let originals = folder.appending(path: "Media")
+                if !files.isEmpty { try checkDirectory(originals) }
+                var entry = try db.entry(new.day) ?? JournalEntry(day: new.day)
+                let prior = Set((entry.passages + entry.late).map(\.id)).union(entry.removals.keys)
+                guard prior.isDisjoint(with: new.passages.map(\.id)) else { throw JournalFailure.invalid }
+                if entry.sealedAt == nil {
+                    entry.passages += new.passages
+                    entry.passages.sort(by: Passage.chronological)
+                } else {
+                    // In particular, a clock change cannot insert into an already sealed page.
+                    entry.late += new.passages
+                    entry.late.sort(by: Passage.chronological)
+                }
+                try entry.validate()
+                var created: [URL] = []
+                var committed = false
+                defer {
+                    if !committed {
+                        for url in created { try? fm.removeItem(at: url) }
+                    }
+                }
+                for file in files.values {
+                    try Task.checkCancellation()
+                    try db.checkAccess()
+                    let from = originals.appending(path: file.name)
+                    let to = media.directory.appending(path: file.name)
+                    // An interruption may leave one fully published but unreferenced original.
+                    if fm.fileExists(atPath: to.path) {
+                        guard try media.digest(to) == source.digest(from) else { throw JournalFailure.invalid }
+                    } else {
+                        try source.withInput(from) { count, read in
+                            guard count > 0 else { throw JournalFailure.invalid }
+                            try media.write(to, size: count, read: read)
+                            created.append(to)
+                        }
+                    }
+                }
+                try db.transaction {
+                    try db.put(entry)
+                    try db.setMetadata(receipt, true)
+                }
+                committed = true
+            }
+        }
+        // Never discard a source before the main transaction commits. The receipt
+        // also prevents an old snapshot from resurrecting an edited/deleted entry.
+        try fm.removeItem(at: folder)
+        _ = try? db.query("DELETE FROM meta WHERE key=?", key: receipt)
+    }
+}
+
+extension JournalStore {
+    static let pendingNotice = "部分新落笔尚未合入，原件已加密保留。请检查可用空间后重新解锁。"
+
+    func receiveWriting() throws -> Bool {
+        guard writing == nil, try media.session.read() != nil else { return true }
+        let pending: [URL]
+        do { pending = try WritingInbox.pending(folder) }
+        catch { return false }
+        guard !pending.isEmpty else { return true }
+        guard canMaintainLibrary, !synchronizing else { return false }
+        var success = true
+        for item in pending {
+            try Task.checkCancellation()
+            try db.checkAccess()
+            do { try autoreleasepool { try WritingInbox.merge(item, db: db, media: media) } }
+            catch is CancellationError { throw CancellationError() }
+            catch { success = false }
+        }
+        return success
+    }
+
+    func requireMergedWriting() throws {
+        guard try WritingInbox.pending(folder).isEmpty else { throw JournalFailure.storage(Self.pendingNotice) }
+    }
+
+    func retireWriting() {
+        guard let writing else { return }
+        db.close()
+        media.session.lock()
+        if !media.hasActiveWrites { writing.discardIfEmpty() }
+    }
+}

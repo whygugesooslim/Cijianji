@@ -3,6 +3,39 @@ import XCTest
 @testable import Diary
 
 final class DaylightMapTests: XCTestCase {
+    func testWhiteNebulaRemovesTranslucentRimsWithoutDimmingStarCores() throws {
+        let strip = try XCTUnwrap(Daylight.strip(.whiteNebula))
+        let stride = strip.bytesPerRow
+        guard strip.width == 516, stride == 516 * 4, strip.height == 2856 else {
+            return XCTFail("Recheck sky coordinates when replacing the Starlight strip")
+        }
+        let bytes = try XCTUnwrap(strip.data).assumingMemoryBound(to: UInt8.self)
+        defer { withExtendedLifetime(strip) {} }
+        func light(_ x: Int, _ y: Int) -> Int { Int(bytes[y * stride + 4 * x + 1]) }
+        // The second rim crosses a bright diagonal cloud. Keep its natural
+        // gradient while rejecting the original 20-level jump.
+        let rims = [(270.9, 13.9, 9.45, 6.0), (321.8, 766.6, 19.3, 11.0),
+                    (166.6, 2406.1, 21.4, 6.0), (441.7, 2703.5, 15.1, 6.0), (317.2, 2801.8, 17.6, 6.0)]
+        for (x, y, radius, limit) in rims {
+            func ring(_ r: Double) -> Double {
+                var sum = 0
+                for angle in 0..<96 {
+                    let a = Double(angle) * Double.pi / 48
+                    sum += light(Int((x + r * cos(a)).rounded()), Int((y + r * sin(a)).rounded()))
+                }
+                return Double(sum) / 96
+            }
+            XCTAssertLessThan(abs(ring(radius - 2) - ring(radius + 2)), limit, "Rim at \(x), \(y)")
+        }
+        for (x, y) in [(315, 2796), (337, 2790)] {
+            var peak = 0
+            for u in (x - 3)...(x + 3) {
+                for v in (y - 3)...(y + 3) { peak = max(peak, light(u, v)) }
+            }
+            XCTAssertGreaterThan(peak, 246)
+        }
+    }
+
     @MainActor func testAppearanceSamplesOneSlotPerSwitchWithoutErasingChoices() throws {
         let name = "Theme." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))

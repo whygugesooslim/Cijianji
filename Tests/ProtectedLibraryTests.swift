@@ -95,7 +95,7 @@ final class ProtectedLibraryTests: XCTestCase {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
         let storage = TestCredentials()
-        let gate = PrivacyLock(storage: storage, verifyFace: { true })
+        let gate = PrivacyLock(storage: storage, verifyFace: { true }, verifyOwner: { true })
         await gate.start()
         let store = try JournalStore(folder: root, access: gate.access)
         gate.store = store

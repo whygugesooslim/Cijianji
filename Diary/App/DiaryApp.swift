@@ -7,9 +7,16 @@ extension UIColor {
 
 @main
 struct DiaryApp: App {
+    @UIApplicationDelegateAdaptor(DiaryApplicationDelegate.self) var delegate
     nonisolated static let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "此间集"
 
     init() {
+        #if DEBUG && targetEnvironment(simulator)
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("-DiaryUI"), let action = UserDefaults.standard.string(forKey: "DiaryShortcut") {
+            DiaryShortcuts.shared.receive(action)
+        }
+        #endif
         // Every calendar uses Kai for month labels, whatever the writing font.
         // Register only this bundled face while the system prepares the window.
         if !DiaryImages.powerLimited {
@@ -49,7 +56,7 @@ struct DiaryApp: App {
 
     #if DEBUG && targetEnvironment(simulator)
     // A fresh UI test library gets its own visit count and saved theme, even on relaunch.
-    fileprivate static let preferences: UserDefaults = {
+    static let preferences: UserDefaults = {
         let args = ProcessInfo.processInfo.arguments
         guard args.contains("-DiaryUI"), let id = UserDefaults.standard.string(forKey: "DiaryLibrary"),
               UUID(uuidString: id) != nil, let defaults = UserDefaults(suiteName: "Diary." + id) else { return .standard }
@@ -57,7 +64,7 @@ struct DiaryApp: App {
         return defaults
     }()
     #else
-    fileprivate static let preferences = UserDefaults.standard
+    static let preferences = UserDefaults.standard
     #endif
 }
 
@@ -194,13 +201,18 @@ private struct DiaryAppearance: UIViewRepresentable {
     }
 }
 
-private struct LibraryRoot: View {
+struct LibraryRoot: View {
+    var writingKey: Data? = nil
+    private var publicDesk: Bool { writingKey != nil }
+    private var covered: Bool { publicDesk ? lock.concealed || lock.review != nil : lock.covered }
+    static let sharedThemes = ThemePreferences(defaults: DiaryApp.preferences)
     @State private var book: Notebook?
     @State private var problem: String?
     @State private var launch = 0
     @State private var interrupted = false
     @State private var visit = 1
     @State private var opening = true
+    @State private var rotating = false
     @State private var powerLimited = DiaryImages.powerLimited
     @State private var memoryWarning = false
     private var limited: Bool { powerLimited || memoryWarning }
@@ -210,10 +222,10 @@ private struct LibraryRoot: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduced
     @AppStorage("visits") private var count = 0
-    @State private var themes = ThemePreferences(defaults: DiaryApp.preferences)
+    @State private var themes = Self.sharedThemes
     @State private var paintedDaylight: Bool?
     @Environment(PrivacyLock.self) private var lock
-    private var first: Bool { count == 0 && themes.current == nil }
+    private var first: Bool { !publicDesk && count == 0 && themes.current == nil }
 
     var body: some View {
         let daylight = themes.previewDaylight ?? paintedDaylight ?? (themes.current?.isDaylight == true)
@@ -222,11 +234,14 @@ private struct LibraryRoot: View {
         let showingCover = opening && problem == nil && entrance == nil && !previewReady
         ZStack {
             if let book {
-                Home(book: book, visit: visit, limited: limited) { theme in
+                Home(book: book, visit: visit, limited: limited, ready: !opening && !rotating) { theme in
                     guard book.page == nil, theme == (themes.current ?? .nebula) else { return }
                     guard theme != .cloudDream || book.cloudHours != nil else { return }
                     paintedDaylight = theme.isDaylight
                     guard opening else { return }
+                    // The shortcut is consumed as soon as the sky becomes usable,
+                    // before the launch animation completes.
+                    let ordinaryLaunch = !publicDesk && lock.review == nil && DiaryShortcuts.shared.pending == nil
                     let duration = reduced ? 0.14 : (entrance == nil ? 0.32 : 0.46)
                     withAnimation(.easeInOut(duration: duration), completionCriteria: .removed) {
                         opening = false
@@ -234,15 +249,16 @@ private struct LibraryRoot: View {
                     } completion: {
                         // Let the system ask over the actual sky. An earlier prompt
                         // suspends the renderer while the launch surface is still up.
-                        guard !lock.covered, book.page == nil, book.sync.invitation == nil,
+                        guard ordinaryLaunch, !covered, book.page == nil, book.sync.invitation == nil,
                               UIApplication.shared.applicationState == .active else { return }
                         book.askForLocationOnArrival()
                     }
                 }
                     .environment(themes)
                     .accessibilityHidden(opening)
-                    .task(id: !opening && !limited && phase == .active && !lock.covered, priority: .utility) {
-                        guard !opening, !limited, phase == .active, !lock.covered else { return }
+                    .allowsHitTesting(!rotating && !opening)
+                    .task(id: !publicDesk && !opening && !limited && phase == .active && !lock.covered, priority: .utility) {
+                        guard !publicDesk, !opening, !limited, phase == .active, !lock.covered else { return }
                         // Upgrade old libraries and prune unreferenced media only after
                         // the first sky is up, never while editing, restoring, or downloading.
                         try? await book.store.prepareIndex()
@@ -251,12 +267,26 @@ private struct LibraryRoot: View {
                         try? await book.store.pruneMedia()
                     }
                     .onChange(of: book.page == nil) { _, home in
-                        if !home { paintedDaylight = nil }
+                        if !home {
+                            paintedDaylight = nil
+                            SkyCache.trim(background: false)
+                        } else if publicDesk { rotateDesk(book) }
+                    }
+                    .onDisappear {
+                        if publicDesk {
+                            Task {
+                                await book.flush()
+                                await book.store.retireWriting()
+                            }
+                        }
                     }
             } else if let problem {
                 VStack(spacing: 20) {
                     Text(problem).font(.footnote)
                     Button("重试") { self.problem = nil; launch += 1 }.buttonStyle(.glass)
+                    if publicDesk {
+                        Button("解锁日记") { lock.requestReview(.latest) }
+                    }
                 }.padding(36)
             }
             // Keep the launch surface (or the first-run preview) until the
@@ -308,7 +338,7 @@ private struct LibraryRoot: View {
             // Keep status bar contrast until the new sky dominates the cover.
             // The window can have the opposite colour from the system scene.
             ScenePosition(position: showingCover ? 0 : 1) { progress in
-                DiaryAppearance(style: progress < 0.5 || lock.covered ? .unspecified : (daylight ? .light : .dark)) {
+                DiaryAppearance(style: !publicDesk && (progress < 0.5 || covered) ? .unspecified : (daylight ? .light : .dark)) {
                     themes.observe(dark: $0, first: first)
                 }
             }
@@ -323,7 +353,7 @@ private struct LibraryRoot: View {
         }
         .task(id: first ? -1 : launch) {
             guard !first, book == nil else { return }
-            guard lock.status == .open else { interrupted = true; return }
+            guard publicDesk || lock.status == .open else { interrupted = true; return }
             let revision = lock.revision
             do {
                 var directory = "Notebook"
@@ -338,19 +368,30 @@ private struct LibraryRoot: View {
                 #endif
                 let root = URL.applicationSupportDirectory.appending(path: directory, directoryHint: .isDirectory)
                 let access = lock.access
-                let store = try await Task.detached {
+                let store = try await Task.detached { [writingKey] in
+                    if let writingKey { return try WritingInbox.begin(beside: root, publicKey: writingKey) }
                     return try JournalStore(folder: root, access: access)
                 }.value
-                lock.store = store
                 let notebook = Notebook(store: store, locate: locate)
+                if publicDesk {
+                    guard !Task.isCancelled, lock.status == .locked else { return }
+                    lock.capture = notebook
+                } else {
+                    lock.store = store
+                    lock.notebook = notebook
+                    if try await !store.receiveWriting() { notebook.notice = JournalStore.pendingNotice }
+                }
                 try await notebook.load()
                 guard !Task.isCancelled else { return }
                 if (themes.current ?? .nebula) == .cloudDream {
                     try await notebook.loadCloudHours()
                     guard !Task.isCancelled else { return }
                 }
-                visit = min(count + 1, 3)
-                count = visit
+                if publicDesk { visit = 0 }
+                else {
+                    visit = min(count + 1, 3)
+                    count = visit
+                }
                 book = notebook
             } catch {
                 guard !Task.isCancelled else { return }
@@ -366,12 +407,39 @@ private struct LibraryRoot: View {
             }
         }
     }
+
+    // Keep the sky mounted across visits. A fresh editor never inherits a draft,
+    // media vault, index, or cached paragraph from the last visit.
+    private func rotateDesk(_ old: Notebook) {
+        guard let writingKey, !rotating, let inbox = old.store.writing else { return }
+        rotating = true
+        let library = inbox.library
+        Task {
+            defer { rotating = false }
+            await old.store.retireWriting()
+            do {
+                let store = try await Task.detached {
+                    try WritingInbox.begin(beside: library, publicKey: writingKey)
+                }.value
+                guard lock.status == .locked, book === old else { return }
+                let next = Notebook(store: store, locate: old.allowsLocation)
+                if themes.current == .cloudDream { try await next.loadCloudHours() }
+                next.updateViewport(size: old.viewport, scale: old.displayScale)
+                lock.capture = next
+                book = next
+            } catch {
+                problem = error.localizedDescription
+                book = nil
+            }
+        }
+    }
 }
 
 private struct Home: View {
     @Bindable var book: Notebook
     let visit: Int
     let limited: Bool
+    let ready: Bool
     let painted: (SkyTheme) -> Void
     @Environment(ThemePreferences.self) private var themes
     private var theme: SkyTheme { themes.current ?? .nebula }
@@ -385,15 +453,26 @@ private struct Home: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var publicDesk: Bool { book.store.writing != nil }
+    private var covered: Bool { publicDesk ? lock.concealed || lock.review != nil : lock.covered }
+    @State private var overview = false
     private var inviting: Bool {
-        book.sync.invitation != nil && !book.writing && !lock.covered && panel == nil
+        book.sync.invitation != nil && !book.writing && !covered && panel == nil
     }
 
     private var needsHours: Bool {
-        theme == .cloudDream && phase == .active && !lock.covered && book.cloudHours == nil
+        theme == .cloudDream && phase == .active && !covered && book.cloudHours == nil
     }
 
-    var body: some View {
+    private func pageView(_ day: Day) -> some View {
+        let review: (() -> Void)? = publicDesk ? {
+            lock.requestReview(.entry(day, passage: book.passages.first { !$0.isEmpty }?.id))
+        } : nil
+        return JournalPage(book: book, day: day, review: review)
+            .environment(publicDesk ? nil : lock)
+    }
+
+    @ViewBuilder private var canvas: some View {
         let appearance: ColorScheme = theme.isDaylight ? .light : .dark
         ZStack {
             // Both backgrounds share permanent, full-screen bounds. Only the
@@ -409,7 +488,7 @@ private struct Home: View {
             }
             .ignoresSafeArea(.all)
             if let page = book.page {
-                JournalPage(book: book, day: page.day)
+                pageView(page.day)
                     .zIndex(1)
                     .transition(.asymmetric(insertion: book.writing && !reduceMotion
                         ? .opacity.combined(with: .scale(scale: 0.962)) : .opacity, removal: .opacity))
@@ -425,7 +504,14 @@ private struct Home: View {
                     }
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.38), value: book.page == nil)
+        .animation(reduceMotion || covered ? nil : .easeInOut(duration: 0.38), value: book.page == nil)
+        // The privacy window already covers this handoff. Starting a second
+        // paper fade at uncover would briefly expose the bare background.
+        .transaction(value: covered) { transaction in
+            guard !publicDesk else { return }
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { _, size in
             book.updateViewport(size: size, scale: displayScale)
         }
@@ -438,25 +524,61 @@ private struct Home: View {
             HomePanels(panel: $panel, fingerGlow: $fingerGlow, book: book, readyTheme: readyTheme)
                 .environment(\.colorScheme, themes.systemDark == true ? .dark : .light)
         }
-        .alert(DiaryApp.displayName, isPresented: Binding(get: { book.notice != nil }, set: { if !$0 { book.notice = nil } })) {
-            Button("好", role: .cancel) {}
-        } message: { Text(book.notice ?? "") }
-        .sheet(item: Binding(get: { book.sync.pairing }, set: { book.sync.pairing = $0 })) { request in
-            SyncKeyPanel(book: book, request: request)
-                .environment(lock)
+    }
+
+    private var panels: some View {
+        canvas
+            .alert(DiaryApp.displayName, isPresented: Binding(get: { book.notice != nil }, set: { if !$0 { book.notice = nil } })) {
+                Button("好", role: .cancel) {}
+            } message: { Text(book.notice ?? "") }
+            .sheet(item: Binding(get: { book.sync.pairing }, set: { book.sync.pairing = $0 })) { request in
+                SyncKeyPanel(book: book, request: request)
+                    .environment(lock)
+            }
+            .alert("启用 iCloud 加密同步？", isPresented: Binding(
+                get: { inviting },
+                set: { if !$0 { book.sync.invitation = nil } }),
+                presenting: book.sync.invitation) { request in
+                    Button("开启") { Task { await book.sync.choose(true, for: request.id); await book.updateCloud(manual: true) } }
+                    Button("仅在本机", role: .cancel) { Task { await book.sync.choose(false, for: request.id) } }
+            } message: { request in
+                Text(request.changed ? "iCloud 账号已更换。开启后，本机所有日记，包括曾从原账号同步的内容，都会合入新账号。"
+                                     : "正文和附件在本机加密后同步，换机需要同步恢复密钥。旧版云记录会保留原有保护方式。")
+            }
+    }
+
+    private var canStartShortcut: Bool {
+        ready && (book.page != nil || readyTheme == theme) && !covered && phase == .active && !book.busy && !book.returning
+            && lock.review == nil && DiaryShortcuts.shared.pending != nil
+    }
+
+    private func compose() {
+        guard !book.writing else { return }
+        book.perform {
+            try await book.start()
+            learned = true
         }
-        .alert("启用 iCloud 加密同步？", isPresented: Binding(
-            get: { inviting },
-            set: { if !$0 { book.sync.invitation = nil } }),
-            presenting: book.sync.invitation) { request in
-                Button("开启") { Task { await book.sync.choose(true, for: request.id); await book.updateCloud(manual: true) } }
-                Button("仅在本机", role: .cancel) { Task { await book.sync.choose(false, for: request.id) } }
-        } message: { request in
-            Text(request.changed ? "iCloud 账号已更换。开启后，本机所有日记，包括曾从原账号同步的内容，都会合入新账号。"
-                                 : "正文和附件在本机加密后同步，换机需要同步恢复密钥。旧版云记录会保留原有保护方式。")
+    }
+
+    var body: some View {
+        panels
+        .task(id: canStartShortcut) {
+            guard canStartShortcut, let action = DiaryShortcuts.shared.take(), !book.writing else { return }
+            // Do not dismiss an in-progress backup, picker or security form.
+            if case .search = panel, action != .search {
+                book.cancelRead()
+                panel = nil
+            }
+            guard panel == nil, !inviting, book.notice == nil, book.sync.pairing == nil else { return }
+            switch action {
+            case .write: compose()
+            case .search:
+                if publicDesk { lock.requestReview(.search) } else { panel = .search }
+            case .random: randomEntry()
+            }
         }
-        .task(id: book.sync.enabled && phase == .active && !lock.covered && !limited) {
-            if book.sync.enabled && phase == .active && !lock.covered && !limited {
+        .task(id: book.sync.enabled && phase == .active && !covered && !limited) {
+            if book.sync.enabled && phase == .active && !covered && !limited {
                 await book.sync.watchConnectivity { Task { await book.updateCloud() } }
             }
         }
@@ -469,14 +591,33 @@ private struct Home: View {
                 DiaryImages.trim(keeping: [], aggressive: true)
             }
         }
-        .onChange(of: lock.status) { _, state in
-            if state == .locked { book.firstScreen?.clear() }
+        .task(id: !publicDesk && !covered && phase == .active && readyTheme == theme && lock.review != nil) {
+            guard !publicDesk, !covered, phase == .active, readyTheme == theme,
+                  let target = lock.takeReview() else { return }
+            panel = nil
+            if book.page != nil { book.close() }
+            switch target {
+            case .overview: overview = true
+            case .settings: panel = .settings
+            case .search: panel = .search
+            case .random, .latest, .entry:
+                if let item = target.destination(in: book.days) {
+                    book.requestRead(item.day, containing: item.passage)
+                } else { hint = true }
+            }
         }
-        .onChange(of: phase == .active && !lock.covered, initial: true) { wasActive, active in
-            book.sync.active = active
+        .onChange(of: lock.status) { _, state in
+            if state == .locked, !publicDesk {
+                book.firstScreen?.clear()
+                if !book.busy { panel = nil }
+                overview = false
+            }
+        }
+        .onChange(of: phase == .active && !covered, initial: true) { wasActive, active in
+            book.sync.active = !publicDesk && active
             book.sync.limited = limited
             book.pausePredictions(!active || limited)
-            if active { resume(refresh: !wasActive) }
+            if active && !publicDesk { resume(refresh: !wasActive) }
         }
         .onChange(of: limited) { _, value in
             book.sync.limited = value
@@ -485,6 +626,7 @@ private struct Home: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in resume() }
         .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)) { _ in
+            guard !publicDesk else { return }
             Task {
                 await book.sync.accountChanged()
                 if book.sync.active { await book.updateCloud() }
@@ -493,40 +635,45 @@ private struct Home: View {
     }
 
     private var sky: some View {
-        DiarySky(days: book.days, focus: book.focus, theme: theme, cloudHours: book.cloudHours, limited: limited,
-                 previewing: (panel != nil || book.returning) && phase == .active && !lock.covered,
+        let review: ((PrivacyLock.Review) -> Void)? = publicDesk ? { lock.requestReview($0) } : nil
+        return DiarySky(days: publicDesk ? [] : book.days, focus: publicDesk ? nil : book.focus, theme: theme,
+                 cloudHours: publicDesk ? [:] : book.cloudHours, limited: limited,
+                 previewing: (panel != nil || book.returning) && phase == .active && !covered,
                  fingerGlow: fingerGlow, visit: learned ? 0 : visit, painted: { ready in
-                    guard ready == theme, !lock.covered, phase == .active,
+                    guard ready == theme, !covered, phase == .active,
                           ready != .cloudDream || book.cloudHours != nil else { return }
                     readyTheme = ready
                     if book.returning { book.close() }
                     painted(ready)
                  },
-                 onCompose: {
-                    book.perform {
-                        try await book.start()
-                        learned = true
-                    }
-                 },
+                 onCompose: compose,
                  bookmark: book.returning ? book.skyOrigin : nil,
                  onVisible: book.updateVisibleDays,
                  onRead: { mark in
                     book.requestRead(mark.day, origin: mark)
                  },
-                 onPanel: { book.cancelRead(); panel = $0 },
-                 onRandom: {
-                    if let day = book.days.dropFirst().randomElement() ?? book.days.first {
-                        book.requestRead(day)
-                    } else { hint = true }
-                 })
-        .disabled(panel != nil || book.busy || book.returning || book.notice != nil || lock.covered || inviting)
+                 onPanel: {
+                    book.cancelRead()
+                    if publicDesk, case .search = $0 { lock.requestReview(.search) }
+                    else { panel = $0 }
+                 },
+                 onRandom: randomEntry,
+                 protectedReview: review,
+                 overview: $overview)
+        .disabled(panel != nil || book.busy || book.returning || book.notice != nil || covered || inviting)
         .task(id: needsHours) {
             if needsHours { try? await book.loadCloudHours() }
         }
     }
 
+    private func randomEntry() {
+        if publicDesk { lock.requestReview(.random) }
+        else if let day = book.days.dropFirst().randomElement() ?? book.days.first { book.requestRead(day) }
+        else { hint = true }
+    }
+
     private func resume(refresh: Bool = true) {
-        guard phase == .active, !lock.covered else { return }
+        guard !publicDesk, phase == .active, !covered else { return }
         Task {
             if refresh {
                 if book.writing { await book.flush() }

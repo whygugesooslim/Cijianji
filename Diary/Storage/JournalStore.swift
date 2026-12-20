@@ -8,20 +8,50 @@ struct EditSession: Sendable {
 }
 
 enum SaveMode { case draft, finish, seal }
+enum MediaFilter: Int, CaseIterable, Sendable {
+    case all = 0, photo = 1, audio = 2, drawing = 4
+    var title: String {
+        switch self {
+        case .all: "全部"
+        case .photo: "照片"
+        case .audio: "录音"
+        case .drawing: "手绘"
+        }
+    }
+
+    static func kinds(_ parts: [Passage]) -> Int {
+        var mask = 0
+        for part in parts {
+            for block in part.blocks where !block.assets.isEmpty {
+                switch block.kind {
+                case .photo: mask |= photo.rawValue
+                case .audio: mask |= audio.rawValue
+                case .drawing: mask |= drawing.rawValue
+                case .text: break
+                }
+            }
+        }
+        return mask
+    }
+}
+
 struct Match: Identifiable, Sendable {
     let id: Day
     let excerpt: String
     let late: Bool
+    var highlighted = IndexSet()
 }
 
 actor JournalStore {
     let folder: URL
+    nonisolated let writing: WritingInbox?
     var db: JournalDatabase
     nonisolated let media: MediaVault
     nonisolated let hadRecoveryKey: Bool
     private static let recoveryID = "local-recovery-v1"
     private(set) var session: EditSession?
     private var lastRevision = -1
+    private var writingDay: Day?
     private var closing = false
     private var activeTransfers = 0
     private(set) var transferRevision = 0
@@ -32,9 +62,10 @@ actor JournalStore {
         let observed: Date
     }
 
-    init(folder: URL, access: VaultSession = VaultSession()) throws {
+    init(folder: URL, access: VaultSession = VaultSession(), writing: WritingInbox? = nil) throws {
         self.folder = folder
-        db = try LibraryProtection.open(folder, access: access)
+        self.writing = writing
+        db = try writing == nil ? LibraryProtection.open(folder, access: access) : JournalDatabase(folder: folder, memoryOnly: true)
         db.access = access
         media = MediaVault(directory: folder.appendingPathComponent("Media", isDirectory: true), session: access)
         hadRecoveryKey = try db.query("SELECT 1 FROM meta WHERE key=?", key: Self.recoveryID) == 1
@@ -130,12 +161,14 @@ actor JournalStore {
         try settle(at: now, zone: zone)
         let window = WritingWindow(now: now, zone: zone)
         let first = requested ?? window.preferred
+        if let writingDay, first != writingDay { throw JournalFailure.busy }
         var entry = try db.entry(first) ?? JournalEntry(day: first)
         if requested == nil && entry.sealedAt != nil {
             let second = window.other(than: first)
             entry = try db.entry(second) ?? JournalEntry(day: second)
         }
         guard entry.editable(in: window) else { throw JournalFailure.sealed }
+        if writing != nil { writingDay = entry.day }
         return openSession(for: entry)
     }
 
@@ -151,6 +184,7 @@ actor JournalStore {
     func changeDay(to target: JournalEntry, from ticket: EditSession, parts: [Passage], revision: Int,
                    at now: Date = .now, zone: TimeZone = .current) throws -> (previous: JournalEntry, next: EditSession) {
         try Task.checkCancellation()
+        guard writing == nil else { throw JournalFailure.busy }
         guard session?.id == ticket.id, target.day != ticket.day else { throw JournalFailure.expired }
         try settle(at: now, zone: zone)
         guard target.editable(in: WritingWindow(now: now, zone: zone)) else { throw JournalFailure.sealed }
@@ -175,6 +209,7 @@ actor JournalStore {
     func save(_ parts: [Passage], in ticket: EditSession, revision: Int, mode: SaveMode,
               at now: Date = .now, zone: TimeZone = .current) throws -> JournalEntry {
         guard session?.id == ticket.id, revision > lastRevision else { throw JournalFailure.expired }
+        if writing != nil && mode == .seal { throw JournalFailure.busy }
         try noteExpiry(WritingWindow(now: now, zone: zone), at: now)
         // This actor serializes the live writer. Sync and imports cannot mutate
         // its day until the session ends. Move updates both snapshots below.
@@ -208,13 +243,23 @@ actor JournalStore {
         if !entry.isEmpty && (mode == .seal || (mode == .finish && closing)) {
             entry.seal(at: now, automatic: mode != .seal)
         }
+        if let writing {
+            if entry != previousEntry { try writing.save(entry, session: media.session) }
+            // While typing, the session already holds this revision. Store the
+            // encrypted snapshot once and only build the transient reader on Done.
+            if mode == .draft {
+                lastRevision = revision
+                session?.entry = entry
+                return entry
+            }
+        }
         if closing && mode != .draft {
             try db.transaction {
                 if !entry.isEmpty || !entry.removals.isEmpty { try db.put(entry) }
                 try db.clearClosing()
             }
             closing = false
-        } else if entry != previousEntry {
+        } else if entry != previousEntry || writing != nil {
             try db.put(entry, draft: mode == .draft)
         } else if mode == .finish {
             try db.finishIndex(entry)
@@ -226,6 +271,7 @@ actor JournalStore {
     }
 
     func remove(_ ticket: EditSession, at now: Date = .now, zone: TimeZone = .current) throws {
+        guard writing == nil else { throw JournalFailure.busy }
         guard session?.id == ticket.id else { throw JournalFailure.expired }
         var entry = try db.entry(ticket.day) ?? ticket.entry
         let window = WritingWindow(now: now, zone: zone)
@@ -238,6 +284,7 @@ actor JournalStore {
 
     func move(_ id: UUID, in ticket: EditSession, at now: Date = .now,
               zone: TimeZone = .current) throws -> JournalEntry {
+        guard writing == nil else { throw JournalFailure.busy }
         guard session?.id == ticket.id else { throw JournalFailure.expired }
         let window = WritingWindow(now: now, zone: zone)
         try noteExpiry(window, at: now)
@@ -269,20 +316,20 @@ actor JournalStore {
         }
     }
 
-    func matches(_ term: String, limit: Int? = nil) throws -> [Match] {
+    func matches(_ term: String, media: MediaFilter = .all, limit: Int? = nil) throws -> [Match] {
         let word = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !word.isEmpty, limit.map({ $0 > 0 }) ?? true else { return [] }
+        guard !word.isEmpty || media != .all, limit.map({ $0 > 0 }) ?? true else { return [] }
         try Task.checkCancellation()
-        return try db.matches(word, limit: limit)
+        return try db.matches(word, media: media, limit: limit)
     }
 
     // A prefix of exact hits is final even before all days have been scanned.
     // Keep one SQL cursor for the rest and cancel it when the user keeps typing.
-    nonisolated func searchResults(_ term: String, first: Int = 24) -> AsyncThrowingStream<[Match], Error> {
+    nonisolated func searchResults(_ term: String, media: MediaFilter = .all, first: Int = 24) -> AsyncThrowingStream<[Match], Error> {
         AsyncThrowingStream { stream in
             let search = Task {
                 do {
-                    try await foreground { try $0.publish(term, first: max(1, first), into: stream) }
+                    try await foreground { try $0.publish(term, media: media, first: max(1, first), into: stream) }
                     stream.finish()
                 } catch { stream.finish(throwing: error) }
             }
@@ -290,12 +337,12 @@ actor JournalStore {
         }
     }
 
-    private func publish(_ term: String, first: Int, into stream: AsyncThrowingStream<[Match], Error>.Continuation) throws {
+    private func publish(_ term: String, media: MediaFilter, first: Int, into stream: AsyncThrowingStream<[Match], Error>.Continuation) throws {
         let word = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !word.isEmpty else { stream.yield([]); return }
+        guard !word.isEmpty || media != .all else { stream.yield([]); return }
         try Task.checkCancellation()
         var shown = 0
-        let all = try db.matches(word, limit: first) { rows in
+        let all = try db.matches(word, media: media, limit: first) { rows in
             shown = rows.count
             stream.yield(rows)
         }

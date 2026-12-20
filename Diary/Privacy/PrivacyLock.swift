@@ -7,12 +7,14 @@ import Security
 enum LockIssue: LocalizedError, Equatable {
     case unavailable, faceUnavailable, faceLocked, faceFailed, invalidPassword, invalidKey, wrongGroup, expired
 
-    case waiting(Int)
+    case waiting(Int), faceChanged, ownerFailed
 
     var errorDescription: String? {
         switch self {
         case .unavailable: "暂时无法读取钥匙串，请解锁 iPhone 后重试。"
         case .faceUnavailable: "请先在 iPhone 设置中启用面容 ID，并允许「\(DiaryApp.displayName)」使用。"
+        case .faceChanged: "请先用日记密码解锁，再到应用锁设置中重新授权面容 ID。"
+        case .ownerFailed: "请通过 iPhone 的设备验证后再试。"
         case .faceLocked: "面容 ID 暂时锁定，请用设备密码解锁 iPhone 后重试。"
         case .faceFailed: "面容 ID 验证未通过，请重试。"
         case .invalidPassword: "日记密码有误。"
@@ -35,9 +37,16 @@ actor DeviceCredentials: CredentialStorage {
     }
 
     private var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "Diary") + ".applock",
-         kSecAttrAccount as String: "local-v1"]
+        var account = "local-v1"
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-DiaryUI"),
+           let name = UserDefaults.standard.string(forKey: "DiaryLibrary"), let id = UUID(uuidString: name) {
+            account = id.uuidString
+        }
+        #endif
+        return [kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "Diary") + ".applock",
+                kSecAttrAccount as String: account]
     }
 
     func load() throws -> LockCredential? {
@@ -89,8 +98,49 @@ enum LockProof: Sendable {
 @MainActor @Observable
 final class PrivacyLock {
     enum Status { case starting, unavailable, locked, open }
+    enum Review: Equatable {
+        case overview, search, random, settings, entry(Day, passage: UUID? = nil), latest
+
+        func destination(in days: [Day]) -> (day: Day, passage: UUID?)? {
+            guard let first = days.first else { return nil }
+            switch self {
+            case .overview, .settings, .search: return nil
+            case .random: return (days.dropFirst().randomElement() ?? first, nil)
+            case .latest: return (first, nil)
+            case .entry(let day, let passage): return days.contains(day) ? (day, passage) : (first, nil)
+            }
+        }
+    }
+    private(set) var review: Review?
+    @ObservationIgnored weak var capture: Notebook?
+    @ObservationIgnored weak var notebook: Notebook?
+
+    func requestReview(_ target: Review) {
+        guard status == .locked, !busy, review == nil, !concealed else { return }
+        review = target
+    }
+
+    func cancelReview() {
+        guard !busy, status == .locked else { return }
+        review = nil
+    }
+
+    func takeReview() -> Review? {
+        guard status == .open else { return nil }
+        defer { review = nil }
+        return review
+    }
     private(set) var status: Status = .starting
     private(set) var mounted = false
+    private(set) var lockCycle = 0
+    private var recovered = false
+    var options: LockOptions { credential?.policy ?? LockOptions() }
+    var writingKey: Data? { status == .locked ? credential?.writingKey : nil }
+    static var suggestedMethod: UnlockMethod {
+        let face = LAContext()
+        return face.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+            && face.biometryType == .faceID ? .face : .password
+    }
     private(set) var concealed = false
     private(set) var busy = false
     private(set) var conversion: Progress?
@@ -111,7 +161,8 @@ final class PrivacyLock {
     }
     @ObservationIgnored private var visibleMedia: [UUID: VisibleMedia] = [:]
     @ObservationIgnored private var restoring: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored private var awaySince: ContinuousClock.Instant?
+    private var awaySince: ContinuousClock.Instant?
+    var inBackground: Bool { awaySince != nil }
     @ObservationIgnored let access = VaultSession()
     @ObservationIgnored weak var store: JournalStore? {
         didSet { registered = store?.hadRecoveryKey == true }
@@ -123,12 +174,29 @@ final class PrivacyLock {
     @ObservationIgnored private let now: @MainActor () -> Date
     @ObservationIgnored private let verifyFace: @MainActor () async throws -> Bool
 
+    @ObservationIgnored private let verifyOwner: @MainActor () async throws -> Bool
+    @ObservationIgnored private let faceKeys: any FaceKeyStore
+
     init(now: @escaping @MainActor () -> Date = { .now },
          storage: any CredentialStorage = DeviceCredentials(),
-         verifyFace: @escaping @MainActor () async throws -> Bool = PrivacyLock.faceID) {
+         faceKeys: any FaceKeyStore = DeviceFaceKeys(),
+         verifyFace: @escaping @MainActor () async throws -> Bool = PrivacyLock.faceID,
+         verifyOwner: @escaping @MainActor () async throws -> Bool = PrivacyLock.owner) {
         self.storage = storage
         self.now = now
         self.verifyFace = verifyFace
+        self.verifyOwner = verifyOwner
+        self.faceKeys = faceKeys
+    }
+
+    private static func owner() async throws -> Bool {
+        let context = LAContext()
+        defer { context.invalidate() }
+        do {
+            return try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "使用恢复密钥打开日记")
+        } catch {
+            throw faceError(error, fallback: .ownerFailed)
+        }
     }
 
     private static func faceID() async throws -> Bool {
@@ -141,13 +209,13 @@ final class PrivacyLock {
             throw faceError(reason, fallback: .faceUnavailable)
         }
         do {
-            return try await face.evaluatePolicy(policy, localizedReason: "验证面容与独立日记密码")
+            return try await face.evaluatePolicy(policy, localizedReason: "验证面容以保护日记")
         } catch {
             throw faceError(error, fallback: .faceFailed)
         }
     }
 
-    static func faceError(_ error: Error?, fallback: LockIssue) -> Error {
+    nonisolated static func faceError(_ error: Error?, fallback: LockIssue) -> Error {
         switch (error as? LAError)?.code {
         case .biometryLockout: LockIssue.faceLocked
         case .userCancel, .systemCancel, .appCancel: CancellationError()
@@ -162,6 +230,7 @@ final class PrivacyLock {
         defer { busy = false }
         do {
             credential = try await storage.load()
+            guard options.valid else { throw LockIssue.unavailable }
             if enabled { lockNow() } else { open() }
         } catch {
             // A locked or corrupt Keychain must never be read as an opt-out.
@@ -177,19 +246,28 @@ final class PrivacyLock {
             awaySince = time
             invalidate()
         }
-        if !protectedData { lockNow() }
+        if !protectedData || (enabled && options.minutes == 0) { expireOnce() }
+    }
+
+    @ObservationIgnored private var expiredWhileAway = false
+
+    private func expireOnce() {
+        guard !expiredWhileAway else { return }
+        expiredWhileAway = true
+        lockNow()
     }
 
     // Run before showing the scene and again on activation. Neither a live clock
     // nor a running process is required during the time spent in the background.
     func checkReturn(at time: ContinuousClock.Instant = .now, protectedData: Bool) {
-        let expired = awaySince.map { $0.duration(to: time) >= .seconds(60) } ?? false
-        if !protectedData || (expired && enabled && status == .open) { lockNow() }
+        let expired = awaySince.map { options.expired(after: $0.duration(to: time)) } ?? false
+        if !protectedData || (expired && enabled) { expireOnce() }
     }
 
     func activate(at time: ContinuousClock.Instant = .now, protectedData: Bool) {
         checkReturn(at: time, protectedData: protectedData)
         awaySince = nil
+        expiredWhileAway = false
         concealed = !protectedData
     }
 
@@ -213,6 +291,9 @@ final class PrivacyLock {
     func lockNow(notice: String? = nil) {
         invalidate()
         if enabled {
+            review = nil
+            lockCycle &+= 1
+            recovered = false
             unlockNotice = notice
             status = .locked
             access.lock()
@@ -236,12 +317,37 @@ final class PrivacyLock {
     }
 
     private func resume(_ master: SymmetricKey, ticket: Int) async throws {
+        try validate(ticket)
+        let entering = status == .locked
+        // No private session exists yet. A full disk must leave the current
+        // editor and its unsaved changes available when the user cancels.
+        if entering { try await capture?.commitBeforeReview() }
+        try validate(ticket)
         do {
-            try validate(ticket)
             access.activate(master)
             try await store?.resume()
+            let replacingPage = entering && review != nil && notebook != nil && store != nil
+            if replacingPage, let store, let notebook, let target = review {
+                try await notebook.commitBeforeReview()
+                // The last private page may still be mounted behind the curtain.
+                // Replace it before revealing the new destination, including when
+                // the user wrote on an already sealed day.
+                if notebook.page != nil { notebook.close() }
+                if try await !store.receiveWriting() { notebook.notice = JournalStore.pendingNotice }
+                try await notebook.refresh()
+                try validate(ticket)
+                if let item = target.destination(in: notebook.days) {
+                    do { try await notebook.read(item.day, containing: item.passage) }
+                    catch {
+                        try validate(ticket)
+                        if notebook.notice == nil { notebook.notice = error.localizedDescription }
+                    }
+                    try validate(ticket)
+                    review = nil
+                }
+            }
             try validate(ticket)
-            if status == .locked && mounted {
+            if status == .locked && mounted && !replacingPage {
                 // Decoding shares the ordinary one/two-slot queue. A second
                 // lock cancels all participants and invalidates this ticket.
                 restoring = visibleMedia.mapValues { view in Task { await view.restore() } }
@@ -280,10 +386,19 @@ final class PrivacyLock {
     }
 
     // No previously successful factor can be reused in a different operation.
-    private func require(_ proof: LockProof) async throws -> SymmetricKey {
+    private func require(_ proof: LockProof, setup: UnlockMethod = .both) async throws -> SymmetricKey {
         let ticket = revision
         if case .password = proof, waitSeconds > 0 { throw LockIssue.waiting(waitSeconds) }
-        guard try await verifyFace() else { throw LockIssue.faceFailed }
+        switch proof {
+        case .recovery:
+            guard try await verifyOwner() else { throw LockIssue.ownerFailed }
+        case .firstSetup:
+            if setup != .password, try await !verifyFace() { throw LockIssue.faceFailed }
+        case .password:
+            if options.method == .both && !(status == .open && recovered), try await !verifyFace() {
+                throw LockIssue.faceFailed
+            }
+        }
         try validate(ticket)
         switch (credential, proof) {
         case (nil, .firstSetup) where status == .open:
@@ -313,30 +428,81 @@ final class PrivacyLock {
         }
     }
 
-    func unlock(password: String) async throws {
-        guard !busy, status == .locked else { throw LockIssue.expired }
+    func unlock(password: String) async throws { try await authenticate(.password(password)) }
+
+    func unlock(recovery: String) async throws { try await authenticate(.recovery(recovery)) }
+
+    func unlockWithFace() async throws { try await authenticate(nil) }
+
+    private func authenticate(_ proof: LockProof?) async throws {
+        guard !busy, status == .locked, let current = credential else { throw LockIssue.expired }
+        busy = true
+        defer { busy = false }
+        let ticket = revision
+        let master: SymmetricKey
+        if let proof {
+            master = try await require(proof)
+        } else {
+            guard current.policy.method == .face, let grant = current.faceGrant else { throw LockIssue.faceChanged }
+            master = try await grant.open(in: faceKeys)
+        }
+        try validate(ticket)
+        guard var next = credential else { throw LockIssue.expired }
+        if next.needsUpgrade || next.writingKey == nil || next.attempts != nil {
+            if next.needsUpgrade { next = try next.upgraded(master: master) }
+            next.writingKey = try WritingEnvelope.publicKey(master)
+            next.attempts = nil
+            try await storage.set(next)
+            credential = next
+        }
+        try await resume(master, ticket: ticket)
+        if case .recovery = proof { recovered = true }
+    }
+
+    func configure(_ settings: LockOptions, password: String, renew: Bool = false) async throws {
+        guard !busy, status == .open, enabled, settings.valid else { throw LockIssue.expired }
         busy = true
         defer { busy = false }
         let ticket = revision
         let master = try await require(.password(password))
         try validate(ticket)
-        if let credential, credential.needsUpgrade {
-            let next = try credential.upgraded(master: master)
-            try await storage.set(next)
-            self.credential = next
+        guard var next = credential, master == (try access.read()) else { throw LockIssue.expired }
+        if settings.method != .password, (settings.method != options.method || renew),
+           (options.method != .both || recovered), try await !verifyFace() { throw LockIssue.faceFailed }
+        try validate(ticket)
+        next.options = settings
+        if renew || settings.method != options.method { next.faceGrant = nil }
+        try await persist(next, master: master, ticket: ticket)
+        recovered = false
+    }
+
+    private func persist(_ candidate: LockCredential, master: SymmetricKey, ticket: Int) async throws {
+        var next = candidate
+        next.writingKey = try WritingEnvelope.publicKey(master)
+        let old = credential?.faceGrant?.id
+        if next.policy.method == .face && next.faceGrant == nil {
+            next.faceGrant = try await FaceGrant.create(master: master, in: faceKeys)
         }
-        try await resume(master, ticket: ticket)
+        do {
+            try validate(ticket)
+            try await storage.set(next)
+            credential = next
+        } catch {
+            if let id = next.faceGrant?.id, id != old { await faceKeys.remove(id) }
+            throw error
+        }
+        if let old, old != next.faceGrant?.id { await faceKeys.remove(old) }
     }
 
     // A fresh challenge is issued only for a new or explicitly replaced card.
     func prepare(_ proof: LockProof, password: String, kind: PasswordKind,
-                 using card: String = "", replacing: Bool = false) async throws -> RecoveryCard? {
-        guard !busy, replacing || kind.accepts(password) else { throw LockIssue.invalidPassword }
+                 using card: String = "", replacing: Bool = false, settings: LockOptions = LockOptions()) async throws -> RecoveryCard? {
+        guard !busy, settings.valid, replacing || kind.accepts(password) else { throw LockIssue.invalidPassword }
         busy = true
         defer { busy = false }
         pending = nil
         let ticket = revision
-        let master = try await require(proof)
+        let master = try await require(proof, setup: settings.method)
         try validate(ticket)
         if let current = credential, !replacing {
             let next = try await Task.detached(priority: .userInitiated) {
@@ -344,6 +510,7 @@ final class PrivacyLock {
             }.value
             try validate(ticket)
             try await install(next, master: master, ticket: ticket)
+            if case .recovery = proof { recovered = true }
             return nil
         }
         if replacing {
@@ -356,7 +523,7 @@ final class PrivacyLock {
             else { throw LockIssue.invalidKey }
             code = prior
         } else { code = RecoveryCode() }
-        let next: LockCredential
+        var next: LockCredential
         if replacing, let credential {
             next = try credential.changingRecovery(to: code, master: master)
         } else {
@@ -364,6 +531,7 @@ final class PrivacyLock {
                 try LockCredential(password: password, kind: kind, recovery: code, master: master)
             }.value
         }
+        if !enabled { next.options = settings }
         try validate(ticket)
         if reuse {
             try await install(next, master: master, ticket: ticket)
@@ -431,8 +599,7 @@ final class PrivacyLock {
         defer { conversion = nil }
         // Persist the wrapped key first. After an interruption we can open
         // either the untouched original or the already converted library.
-        try await storage.set(next)
-        credential = next
+        try await persist(next, master: master, ticket: ticket)
         if enabling {
             do {
                 try validate(ticket)
@@ -445,6 +612,7 @@ final class PrivacyLock {
             } catch {
                 do {
                     try await storage.set(nil)
+                    if let id = credential?.faceGrant?.id { await faceKeys.remove(id) }
                     credential = nil
                     access.activate(nil)
                     try await store?.resume()
@@ -487,6 +655,7 @@ final class PrivacyLock {
             if access.locked { lockNow(notice: "应用锁未关闭，请重新解锁。") }
             throw error
         }
+        if let id = credential?.faceGrant?.id { await faceKeys.remove(id) }
         credential = nil
         access.activate(nil)
         invalidate()

@@ -103,6 +103,7 @@ final class PerformanceTests: XCTestCase {
                     for i in 0..<count {
                         let time = Sample.midday - Double(i) * 86_400
                         var note = Sample.note(paragraph, at: time)
+                        if i % 10 == 0 { note.city = "杭州"; note.place = "河畔小店" }
                         if i % 100 == 0 || i == count - 1 {
                             note.blocks.append(DiaryBlock(kind: .photo, text: i == count - 1 ? "屋檐" : "", assets: [image, second]))
                         }
@@ -135,6 +136,16 @@ final class PerformanceTests: XCTestCase {
             XCTAssertTrue(none.isEmpty)
             XCTAssertEqual(first.map(\.id), Array(book.days.prefix(24)))
             XCTAssertEqual(hits.map(\.id), book.days)
+            let filters = ContinuousClock.now
+            let photos = try await store.matches("", media: .photo)
+            let mediaFound = ContinuousClock.now
+            let located = try await store.matches("河畔", media: .photo)
+            let bothFound = ContinuousClock.now
+            let city = try await store.matches("杭州", limit: 24)
+            print("[BENCH] 3650天(\(mode)) 仅照片=\(mediaFound - filters) 地点与照片=\(bothFound - mediaFound) 城市首批=\(ContinuousClock.now - bothFound)")
+            XCTAssertEqual(photos.count, 38)
+            XCTAssertEqual(located.map(\.id), Array(photos.dropLast()).map(\.id))
+            XCTAssertEqual(city.count, 24)
             for word in ["的是", "次的", "cafe19", "洗脚"] {
                 let start = ContinuousClock.now
                 let rows = try await store.matches(word)

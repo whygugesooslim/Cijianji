@@ -363,7 +363,7 @@ final class PrivacyTests: XCTestCase {
         XCTAssertEqual(cleared, 1)
         gate.forgetMedia(visible)
         XCTAssertEqual(gate.status, .locked)
-        let restarted = PrivacyLock(storage: storage, verifyFace: { true })
+        let restarted = PrivacyLock(storage: storage, verifyFace: { true }, verifyOwner: { true })
         await restarted.start()
         XCTAssertFalse(restarted.mounted)
         XCTAssertEqual(restarted.status, .locked)

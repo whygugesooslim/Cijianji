@@ -34,6 +34,7 @@ final class SkyControls: UIView {
     private static let pearl = UIColor(red: 1, green: 0.964, blue: 0.887, alpha: 1)
     var onSelect: ((Int) -> Void)?
     var onMenu: ((Int) -> Void)?
+    var onSettings: (() -> Void)?
     var onThemePress: ((Bool) -> Void)?
     var onExit: (() -> Void)?
     var onSpread: (() -> Void)?
@@ -84,6 +85,15 @@ final class SkyControls: UIView {
                 button.addAction(UIAction { [weak self] _ in self?.onThemePress?(true) }, for: .touchDown)
                 button.addAction(UIAction { [weak self] _ in self?.onThemePress?(false) },
                                  for: [.touchCancel, .touchUpOutside])
+                // Recognizing a hold cancels the button's normal touch-up and its
+                // speculative portrait. Commit only on release inside the mark.
+                let hold = UILongPressGestureRecognizer(target: self, action: #selector(settingsHeld))
+                hold.minimumPressDuration = 0.45
+                button.addGestureRecognizer(hold)
+                button.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "打开设置") { [weak self] _ in
+                    self?.onSettings?()
+                    return true
+                }]
             }
         }
         back.isHidden = true
@@ -165,6 +175,12 @@ final class SkyControls: UIView {
             label.layer.shadowOffset = theme.isDaylight ? CGSize(width: 0, height: 0.5) : .zero
             label.layer.shadowColor = SkyCalendarInk.relief(theme.lettering).cgColor
         }
+    }
+
+    @objc private func settingsHeld(_ hold: UILongPressGestureRecognizer) {
+        guard hold.state == .ended, showMenu, let button = hold.view,
+              button.bounds.contains(hold.location(in: button)) else { return }
+        onSettings?()
     }
 
     func setMenu(_ show: Bool, motion: Bool) {

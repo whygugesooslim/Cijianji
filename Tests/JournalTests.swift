@@ -161,6 +161,9 @@ final class JournalTests: XCTestCase {
         XCTAssertEqual(hits.map(\.id), [days[2], days[3], days[0], days[1]])
         XCTAssertEqual(hits.map(\.excerpt), ["洗脚", "洗脚盆", newest, "洗了个热脚"])
         XCTAssertEqual(hits.map(\.late), [true, false, false, false])
+        XCTAssertEqual(hits.map { hit in
+            String(hit.excerpt.enumerated().compactMap { hit.highlighted.contains($0.offset) ? $0.element : nil })
+        }, Array(repeating: "洗脚", count: hits.count))
         var batches = [[Day]]()
         for try await rows in store.searchResults("洗脚", first: 2) { batches.append(rows.map(\.id)) }
         XCTAssertEqual(batches, [[days[2], days[3]], hits.map(\.id)])
@@ -168,6 +171,52 @@ final class JournalTests: XCTestCase {
             let results = try await store.matches(word)
             XCTAssertEqual(results.map(\.id), [days[0]], word)
         }
+    }
+
+    func testPlacesAndMediaCoverOldIndexesDraftsAndTextlessPages() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try JournalDatabase(folder: root)
+        let one = Day(Sample.midday), two = Day(Sample.midday - 86400)
+        let audio = DiaryBlock(kind: .audio, assets: [MediaFile(name: "长录音.m4a")])
+        let sketch = DiaryBlock(kind: .drawing, assets: [MediaFile(name: "画.png")])
+        let photo = DiaryBlock(kind: .photo, text: "春雨", assets: [MediaFile(name: "未下载.jpg")])
+        var first = JournalEntry(day: one, passages: [Passage(city: "杭州", place: "咖啡馆", blocks: [audio]),
+                                                      Passage(blocks: [photo])])
+        first.seal(at: Sample.midday)
+        first.late = [Passage(city: "苏州", place: "Café", blocks: [sketch])]
+        let second = JournalEntry(day: two, passages: [Passage(blocks: [audio])])
+        try db.put(first)
+        try db.put(second)
+        func check(_ line: UInt = #line) throws {
+            XCTAssertEqual(try db.matches("杭州", media: .photo).map(\.id), [one], line: line)
+            XCTAssertEqual(try db.matches("咖啡", media: .audio).map(\.excerpt), ["咖啡馆"], line: line)
+            XCTAssertEqual(try db.matches("苏州", media: .drawing).map(\.late), [true], line: line)
+            XCTAssertEqual(try db.matches("", media: .drawing).map(\.late), [true], line: line)
+            XCTAssertEqual(try db.matches("", media: .audio).map(\.id), [one, two], line: line)
+            XCTAssertEqual(try db.matches("", media: .photo).map(\.id), [one], line: line)
+            XCTAssertEqual(try db.matches("春雨", media: .audio).map(\.id), [one], line: line)
+            XCTAssertTrue(try db.matches("州咖").isEmpty, line: line)
+            XCTAssertTrue(try db.matches("").isEmpty, line: line)
+            let folded = try XCTUnwrap(db.matches("CAFE").first)
+            XCTAssertEqual(folded.excerpt, "Café", line: line)
+            XCTAssertEqual(Array(folded.highlighted), [0, 1, 2, 3], line: line)
+        }
+        try check()
+        // 1.9 has day_info, partial search_text, and no media mask.
+        try db.execute("DELETE FROM search_media; DELETE FROM search_text WHERE part % 3 != 0")
+        try check()
+        XCTAssertFalse(try db.indexBatch())
+        try check()
+        try db.put(first, draft: true)
+        try check()
+        try db.finishIndex(first)
+        try check()
+        try db.put(JournalEntry(day: one, passages: [Sample.note("改写")]))
+        XCTAssertEqual(try db.matches("", media: .audio).map(\.id), [two])
+        XCTAssertTrue(try db.matches("杭州").isEmpty)
+        XCTAssertTrue(try db.matches("改写", media: .photo).isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appending(path: "Media").path))
     }
 
     func testDraftRetainsReferencesAndFinishOnlyBuildsMissingIndex() async throws {

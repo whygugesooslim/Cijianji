@@ -17,14 +17,14 @@ final class JournalDatabase {
     private(set) var reusedPassages = 0
     #endif
 
-    init(folder: URL, key: SymmetricKey? = nil) throws {
+    init(folder: URL, key: SymmetricKey? = nil, memoryOnly: Bool = false) throws {
         let file = folder.appendingPathComponent("Journal.sqlite")
         let attributes: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.complete]
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: attributes)
-        let existing = FileManager.default.fileExists(atPath: file.path)
+        if !memoryOnly { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: attributes) }
+        let existing = !memoryOnly && FileManager.default.fileExists(atPath: file.path)
         if existing, try FileFrames.regularSize(file) == 0 { throw JournalFailure.invalid }
         var connection: OpaquePointer?
-        let status = sqlite3_open_v2(file.path, &connection, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
+        let status = sqlite3_open_v2(memoryOnly ? ":memory:" : file.path, &connection, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
         guard status == SQLITE_OK, let connection else {
             sqlite3_close(connection)
             throw JournalFailure.storage("无法打开本机日记库。")
@@ -41,7 +41,7 @@ final class JournalDatabase {
         // Bound the decrypted page cache independently of the library size.
         if key != nil { try execute("PRAGMA cache_size=-16384") }
         encoder.outputFormatting = .sortedKeys
-        try FileManager.default.setAttributes(attributes, ofItemAtPath: file.path)
+        if !memoryOnly { try FileManager.default.setAttributes(attributes, ofItemAtPath: file.path) }
         try execute("""
             PRAGMA secure_delete=ON;
             PRAGMA temp_store=MEMORY;
@@ -60,6 +60,9 @@ final class JournalDatabase {
             CREATE TRIGGER IF NOT EXISTS finish_draft AFTER INSERT ON day_info BEGIN
               DELETE FROM draft_info WHERE day=NEW.day;
             END;
+            CREATE TABLE IF NOT EXISTS search_media(
+              day TEXT PRIMARY KEY, ordinary INTEGER NOT NULL, additional INTEGER NOT NULL
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS search_text(
               day TEXT NOT NULL, part INTEGER NOT NULL, late INTEGER NOT NULL, simple INTEGER NOT NULL, body TEXT NOT NULL,
               PRIMARY KEY(day DESC,part)
@@ -73,6 +76,9 @@ final class JournalDatabase {
                 CREATE TRIGGER IF NOT EXISTS forget_\(name) AFTER \(event) ON days BEGIN
                   DELETE FROM day_info WHERE day=\(key).day;
                   DELETE FROM search_text WHERE day=\(key).day;
+                END;
+                CREATE TRIGGER IF NOT EXISTS forget_search_media_\(name) AFTER \(event) ON days BEGIN
+                  DELETE FROM search_media WHERE day=\(key).day;
                 END;
                 CREATE TRIGGER IF NOT EXISTS forget_draft_\(name) AFTER \(event) ON days BEGIN
                   DELETE FROM draft_info WHERE day=\(key).day;
@@ -393,15 +399,21 @@ extension JournalDatabase {
         "visible=1 AND NOT EXISTS (SELECT 1 FROM day_info WHERE day_info.day=days.day)"
     }
 
+    // A media mask also certifies that location fields are indexed. The legacy
+    // marker stays available for attachment cleanup while the new rows are built.
+    private var missingSearch: String {
+        "visible=1 AND NOT EXISTS (SELECT 1 FROM search_media WHERE search_media.day=days.day)"
+    }
+
     private var missingReferences: String {
         missing + " AND NOT EXISTS (SELECT 1 FROM draft_info WHERE draft_info.day=days.day)"
     }
 
     func finishIndex(_ entry: JournalEntry) throws {
         draftParts.removeAll()
-        guard !entry.isEmpty, try query("SELECT 1 FROM days WHERE day=? AND " + missing,
+        guard !entry.isEmpty, try query("SELECT 1 FROM days WHERE day=? AND " + missingSearch,
                                         key: entry.day.description) == 1 else { return }
-        try transaction { try index(entry) }
+        try transaction { try index(entry, upgrading: true) }
     }
 
     // In plain Chinese and ASCII, literal prefiltering cannot lose a match.
@@ -423,16 +435,25 @@ extension JournalDatabase {
         return true
     }
 
-    private func index(_ entry: JournalEntry) throws {
+    private func index(_ entry: JournalEntry, upgrading: Bool = false) throws {
         let key = entry.day.description
-        for (part, passage) in (entry.passages + entry.late).enumerated() {
-            let text = passage.plainText
-            guard !text.isEmpty else { continue }
-            let late = part >= entry.passages.count
-            let simple = isSimple(text)
-            try query("INSERT INTO search_text VALUES(?,\(part),\(late ? 1 : 0),\(simple ? 1 : 0),CAST(? AS TEXT))",
-                      key: key, data: Data(text.utf8))
+        if upgrading {
+            try query("DELETE FROM search_text WHERE day=?", key: key)
+            try query("DELETE FROM day_info WHERE day=?", key: key)
         }
+        for (part, passage) in (entry.passages + entry.late).enumerated() {
+            let late = part >= entry.passages.count
+            // Keep field boundaries. Neither pasting nor fuzzy matching can turn
+            // the end of a caption and the start of a city into a phrase.
+            for (field, text) in passage.searchFields.enumerated() where !text.isEmpty {
+                let ordinal = part * 3 + field
+                try query("INSERT INTO search_text VALUES(?,\(ordinal),\(late ? 1 : 0),\(isSimple(text) ? 1 : 0),CAST(? AS TEXT))",
+                          key: key, data: Data(text.utf8))
+            }
+        }
+        let ordinary = MediaFilter.kinds(entry.passages)
+        let additional = MediaFilter.kinds(entry.late)
+        try query("INSERT INTO search_media VALUES(?,\(ordinary),\(additional))", key: key)
         // Older clients treat day_info as the search completion marker. Drafts
         // must keep it absent so they can rebuild the index after an interruption.
         try indexReferences(entry, draft: false)
@@ -452,14 +473,14 @@ extension JournalDatabase {
     // and its dirty / sealed flags stay intact and the next visit can resume.
     func indexBatch() throws -> Bool {
         let limit = 64
-        guard try query("SELECT 1 FROM days WHERE " + missing + " LIMIT 1") > 0 else { return false }
+        guard try query("SELECT 1 FROM days WHERE " + missingSearch + " LIMIT 1") > 0 else { return false }
         return try transaction {
             var entries = [JournalEntry]()
             var bytesLeft = 2 * 1024 * 1024
             enum Batch: Error { case full }
             var more = false
             do {
-                try query("SELECT entry,day FROM days WHERE " + missing + " ORDER BY day DESC LIMIT \(limit)") { row in
+                try query("SELECT entry,day FROM days WHERE " + missingSearch + " ORDER BY day DESC LIMIT \(limit)") { row in
                     try Task.checkCancellation()
                     let length = Int(sqlite3_column_bytes(row, 0))
                     guard entries.isEmpty || length <= bytesLeft else { throw Batch.full }
@@ -472,7 +493,7 @@ extension JournalDatabase {
             } catch Batch.full { more = true }
             for entry in entries {
                 try Task.checkCancellation()
-                try index(entry)
+                try index(entry, upgrading: true)
             }
             return more || entries.count == limit
         }
@@ -489,7 +510,8 @@ extension JournalDatabase {
         return files
     }
 
-    func matches(_ word: String, limit: Int? = nil, preview: (([Match]) -> Void)? = nil) throws -> [Match] {
+    func matches(_ word: String, media: MediaFilter = .all, limit: Int? = nil, preview: (([Match]) -> Void)? = nil) throws -> [Match] {
+        guard !word.isEmpty || media != .all else { return [] }
         // A rare or absent term may not produce a single row for SQLite's
         // caller. Cancel even that scan when the search field changes.
         try checkAccess()
@@ -500,13 +522,15 @@ extension JournalDatabase {
         let han = letters.allSatisfy(\.properties.isIdeographic) ? Array(letters) : []
         let literalHan = !han.isEmpty && word.unicodeScalars.allSatisfy { (0x3400...0x9FFF).contains($0.value) }
         let predicate: String
-        if literalHan {
+        if word.isEmpty {
+            predicate = ""
+        } else if literalHan {
             // A near match must still contain both ends of the query.
             predicate = han.count == 1 || han.first == han.last
-                ? " WHERE simple=0 OR instr(body,substr(?1,1,1))"
-                : " WHERE simple=0 OR (instr(body,substr(?1,1,1)) AND instr(body,substr(?1,-1,1)))"
+                ? "simple=0 OR instr(body,substr(?1,1,1))"
+                : "simple=0 OR (instr(body,substr(?1,1,1)) AND instr(body,substr(?1,-1,1)))"
         } else if word.utf8.allSatisfy({ $0 > 0 && $0 < 128 }) {
-            predicate = " WHERE simple=0 OR instr(lower(body),lower(?))"
+            predicate = "simple=0 OR instr(lower(body),lower(?))"
         } else {
             predicate = ""
         }
@@ -525,7 +549,24 @@ extension JournalDatabase {
             guard let day = Day(key) else { throw JournalFailure.invalid }
             let snippet = String(text[..<start].suffix(8) + text[start...].prefix(58))
                 .replacingOccurrences(of: "\n", with: " ")
-            let result = Match(id: day, excerpt: snippet, late: late)
+            let leading = text[..<start].suffix(8).count
+            var marks = IndexSet()
+            if let range {
+                let length = text[range].prefix(58).count
+                marks.insert(integersIn: leading..<(leading + length))
+            } else {
+                // Revisit only the small excerpt, never the paragraph. Keep the
+                // skipped characters at their normal weight.
+                var next = 0
+                for (index, char) in snippet.enumerated() where index >= leading {
+                    guard next < han.count else { break }
+                    if let scalar = char.unicodeScalars.first, Character(scalar) == Character(han[next]) {
+                        marks.insert(index)
+                        next += 1
+                    }
+                }
+            }
+            let result = Match(id: day, excerpt: snippet, late: late, highlighted: marks)
             // A later passage on this day may still contain the exact phrase.
             if range != nil {
                 exact.append(result)
@@ -537,11 +578,39 @@ extension JournalDatabase {
         }
         // Read draft or legacy rows directly. The indexed half stays ordered by
         // its primary key, so common exact matches can end the query after a screen.
+        let bit = media.rawValue
+        let indexed: String
+        if word.isEmpty {
+            indexed = """
+                SELECT day, (ordinary & \(bit))=0 AS late, NULL,0,NULL,0 AS part
+                FROM search_media WHERE (ordinary | additional) & \(bit)
+                """
+        } else if bit != 0 {
+            // CROSS JOIN keeps the small media masks on the outer loop. Read
+            // long paragraphs by day only when the chosen kind is present.
+            let text = predicate.isEmpty ? "" : " AND (\(predicate))"
+            indexed = """
+                SELECT m.day AS day,late,body,simple,NULL,part
+                FROM search_media m CROSS JOIN search_text t ON t.day=m.day
+                WHERE ((ordinary | additional) & \(bit))\(text)
+                """
+        } else {
+            let text = predicate.isEmpty ? "" : "(\(predicate)) AND "
+            indexed = """
+                SELECT day,late,body,simple,NULL,part FROM search_text
+                WHERE \(text)EXISTS (SELECT 1 FROM search_media WHERE search_media.day=search_text.day)
+                """
+        }
         let sql = """
-            SELECT day,late,body,simple,NULL,part FROM search_text\(predicate)
-            UNION ALL SELECT day,0,NULL,0,entry,0 FROM days WHERE \(missing)
+            \(indexed)
+            UNION ALL SELECT day,0,NULL,0,entry,0 FROM days WHERE \(missingSearch)
             ORDER BY day DESC,part
             """
+        func addMedia(_ key: String, late: Bool) throws {
+            guard let day = Day(key) else { throw JournalFailure.invalid }
+            exact.append(Match(id: day, excerpt: media.title, late: late))
+            lastExact = key
+        }
         let needle = literalHan && han.count >= 2 ? Array(word.utf8) : []
         enum Stop: Error { case full }
         do {
@@ -555,10 +624,20 @@ extension JournalDatabase {
                     let bytes = Data(bytes: blob, count: Int(sqlite3_column_bytes(row, 4)))
                     let entry = try decoder.decode(JournalEntry.self, from: bytes)
                     guard key == entry.day.description else { throw JournalFailure.invalid }
+                    if bit != 0 {
+                        let ordinary = MediaFilter.kinds(entry.passages) & bit != 0
+                        guard ordinary || MediaFilter.kinds(entry.late) & bit != 0 else { return }
+                        if word.isEmpty { try addMedia(key, late: !ordinary) }
+                    }
                     for (part, passage) in (entry.passages + entry.late).enumerated() {
                         if key == lastExact { break }
-                        try consider(passage.plainText, key: key, late: part >= entry.passages.count, simple: false)
+                        for field in passage.searchFields where !field.isEmpty {
+                            try consider(field, key: key, late: part >= entry.passages.count, simple: false)
+                            if key == lastExact { break }
+                        }
                     }
+                } else if word.isEmpty {
+                    try addMedia(key, late: sqlite3_column_int(row, 1) != 0)
                 } else {
                     guard let body = sqlite3_column_text(row, 2) else { throw JournalFailure.invalid }
                     let size = Int(sqlite3_column_bytes(row, 2))
@@ -634,4 +713,9 @@ extension JournalDatabase {
         }
         return nil
     }
+}
+
+
+private extension Passage {
+    var searchFields: [String] { [plainText, city ?? "", place ?? ""] }
 }

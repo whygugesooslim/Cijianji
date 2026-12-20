@@ -174,6 +174,7 @@ extension JournalStore {
     // Block access across the suspension so no write can land in the wrong copy.
     func removeProtection(progress: Progress? = nil, removingKey: @Sendable () async throws -> Void) async throws {
         guard canMaintainLibrary, try media.session.read() != nil else { throw JournalFailure.busy }
+        try requireMergedWriting()
         let plain = try LibraryProtection.convert(folder, source: db, media: media, to: nil,
                                                   holdingOriginal: true, progress: progress)
         media.session.lock()

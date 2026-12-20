@@ -111,7 +111,90 @@ def literal(text):
     return re.sub(r"([\\\x60*_{}\[\]()<>#+.!|~&-])", r"\\\1", text)
 
 
-def render(entry, media):
+RTF_TOKEN = re.compile(r"\\([a-zA-Z]+)(-?\d+)? ?|\\'([0-9a-fA-F]{2})|\\(\r\n|.)|([{}])|([^\\{}\r\n]+)", re.S)
+
+
+def styled_text(text, data):
+    """Read only the inline styles emitted by JournalTypography. Never render an RTF destination."""
+    if not data.startswith(b"{\\rtf1") or len(data) > 4 * CHUNK:
+        return literal(text)
+    try:
+        state, stack, runs = {"uc": 1}, [], []
+        fallback = 0
+        for token in RTF_TOKEN.finditer(data.decode("ascii")):
+            word, number, byte, symbol, brace, chars = token.groups()
+            if brace:
+                if brace == "{":
+                    require(len(stack) < 64)
+                    stack.append(state)
+                    state = state.copy()
+                else:
+                    require(stack)
+                    state = stack.pop()
+                continue
+            require(stack)
+            if state.get("skip"):
+                continue
+            if symbol == "*" or word in ("fonttbl", "colortbl", "stylesheet", "info", "generator"):
+                state["skip"] = True
+                continue
+            if word:
+                require(word not in ("bin", "field", "object", "pict") and len(number or "") < 10)
+                value = int(number) if number else 1
+                if word == "pard":
+                    state.update(pard=True, qj=False, fi=0)
+                elif word == "plain":
+                    state.update(b=False, i=False, strike=False, fs=0)
+                elif word in ("uc", "b", "i", "strike", "fs", "fi", "qj"):
+                    state[word] = value
+                elif word == "u":
+                    require(-32768 <= value <= 65535 and state["uc"] in (0, 1))
+                    chars, fallback = chr(value & 65535), state["uc"]
+                elif word in ("par", "line", "tab"):
+                    chars = "\t" if word == "tab" else "\n"
+                else:
+                    continue
+            elif byte:
+                chars = bytes.fromhex(byte).decode("cp1252")
+            elif symbol:
+                chars = "\n" if symbol in ("\r", "\r\n", "\n") else symbol
+            if not chars:
+                continue
+            if fallback and word != "u":
+                chars, fallback = chars[fallback:], 0
+            if not chars:
+                continue
+            # The app uses justified or indented paragraphs even for large body text.
+            heading = state.get("pard") and not (state.get("fi") or state.get("qj"))
+            prefix = {46: "## ", 38: "### "}.get(state.get("fs"), "") if heading else ""
+            mark = ("~~" if state.get("strike") else "") + ("**" if state.get("b") else "") + ("*" if state.get("i") else "")
+            if not runs or runs[-1][:2] != (prefix, mark):
+                require(len(runs) < 65536)
+                runs.append((prefix, mark, []))
+            runs[-1][2].append(chars)
+        require(not stack)
+        original, output = [], []
+        start = True
+        for prefix, mark, parts in runs:
+            raw = "".join(parts).encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+            original.append(raw)
+            for line in raw.splitlines(keepends=True):
+                body = line.strip()
+                if not body:
+                    output.append(line)
+                else:
+                    begin = line.index(body)
+                    output.extend((prefix if start else "", line[:begin], mark, literal(body),
+                                   mark[::-1], line[begin + len(body):]))
+                start = line.endswith("\n")
+        if "".join(original) == text:
+            return "".join(output)
+    except ValueError:
+        pass
+    return literal(text)
+
+
+def render(entry, media, *, markdown=True):
     day = date.fromisoformat(entry["day"]).isoformat()
     require(day == entry["day"])
     lines = ["# " + day]
@@ -156,20 +239,24 @@ def render(entry, media):
                 kind, text, items = block["kind"], block["text"], block["assets"]
                 require(isinstance(text, str) and isinstance(items, list))
                 require(kind in (*LABELS, "text") and (kind == "text") == (not items))
-                if "rtf" in block:
-                    base64.b64decode(block["rtf"], validate=True)
+                rich = base64.b64decode(block["rtf"], validate=True) if "rtf" in block else b""
                 for item in items:
                     uid = identifier(item, seen)
                     require(all(type(item[k]) is int and item[k] >= 0 for k in ("width", "height")))
                     require(type(item["duration"]) in (int, float) and math.isfinite(item["duration"])
                             and item["duration"] >= 0 and isinstance(item["waveform"], list)
                             and all(type(x) in (int, float) and math.isfinite(x) for x in item["waveform"]))
-                    leaf = uid + "." + extension(item["name"])
+                    suffix = extension(item["name"])
+                    leaf = uid + "." + suffix
                     require(media.setdefault(uid, leaf) == leaf)
                     item["path"] = "media/" + leaf
-                    lines.append(f'[{LABELS[kind]}]({item["path"]})')
-                if text.strip():
-                    lines.append(literal(text))
+                    if markdown:
+                        prefix = "!" if kind in ("photo", "drawing") else ""
+                        lines.append(f'{prefix}[{LABELS[kind]}]({item["path"]})')
+                        if prefix and suffix not in ("jpg", "jpeg", "png", "gif", "webp"):
+                            lines.append(f'[打开原件]({item["path"]})')
+                if markdown and text.strip():
+                    lines.append(styled_text(text, rich) if kind == "text" else literal(text))
                 nonempty |= bool(items or text.strip())
             require(nonempty)
             lines.append("　".join([part["localTime"]] + [literal(x) for x in
@@ -189,7 +276,7 @@ def read(source, password, folder, manifest):
         manifest.write('{"version":1,"days":[')
     for index in range(count):
         entry = json.loads(b"".join(reader.chunks()).decode("utf-8"))
-        day, text = render(entry, media)
+        day, text = render(entry, media, markdown=folder is not None)
         require(day not in days)
         days.add(day)
         if folder:

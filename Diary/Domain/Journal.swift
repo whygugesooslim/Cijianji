@@ -205,11 +205,13 @@ struct JournalEntry: Codable, Equatable, Sendable {
     }
 }
 
-private extension Passage {
+extension Passage {
     static func chronological(_ a: Passage, _ b: Passage) -> Bool {
         ((a.beganAt ?? .distantPast), a.id.uuidString) < ((b.beganAt ?? .distantPast), b.id.uuidString)
     }
+}
 
+private extension Passage {
     func sameWriting(as original: Passage?) -> Bool {
         blocks == original?.blocks && city == original?.city && place == original?.place
     }

@@ -30,6 +30,8 @@ struct DiarySky: View {
     let onRead: (SkyBookmark) -> Void
     let onPanel: (HomePanel) -> Void
     let onRandom: () -> Void
+    var protectedReview: ((PrivacyLock.Review) -> Void)? = nil
+    var overview: Binding<Bool> = .constant(false)
 
     var body: some View {
         SkyHost(content: self).ignoresSafeArea()
@@ -166,6 +168,12 @@ private final class SkySurface: UIView {
         controls.onSelect = { [weak self] in self?.select($0) }
         controls.onMenu = { [weak self] in self?.menu($0) }
         controls.onThemePress = { [weak self] in self?.prepareTheme($0) }
+        controls.onSettings = { [weak self] in
+            guard let self, active, controls.menuVisible else { return }
+            guideStart = clock - 7
+            controls.setMenu(false, motion: motion)
+            content.onPanel(.settings)
+        }
         controls.onExit = { [weak self] in self?.settle(.home) }
         controls.onSpread = { [weak self] in self?.compose() }
         controls.onPinch = { [weak self] in self?.settle(.month) }
@@ -387,6 +395,13 @@ private final class SkySurface: UIView {
         active = enabled
         isUserInteractionEnabled = enabled
         accessibilityElementsHidden = !enabled
+        if enabled, next.overview.wrappedValue {
+            Task { @MainActor [weak self] in
+                guard let self, active, content.overview.wrappedValue else { return }
+                content.overview.wrappedValue = false
+                settle(.month)
+            }
+        }
         var anchored = false
         if datesChanged || layoutChanged || hoursChanged {
             let updated = content.timeline
@@ -668,6 +683,13 @@ private final class SkySurface: UIView {
     }
 
     private func settle(_ target: SkyLevel, speed: CGFloat = 0) {
+        if target != .home, let review = content.protectedReview {
+            zoom.settle(.home, motion: false)
+            route = nil
+            drawFrame()
+            review(.overview)
+            return
+        }
         releasedPress = nil
         controls.setMenu(false, motion: motion)
         scroll.stop()

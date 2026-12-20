@@ -115,6 +115,7 @@ extension JournalStore {
 
     func backup(password: String, progress: Progress? = nil) throws -> TransferFile {
         try LibraryLog.backup.recordFailure {
+            try requireMergedWriting()
             guard session == nil else { throw JournalFailure.busy }
             let days = Array(try db.days().reversed())
             let result = try TransferFile(name: "日记-\(Day(.now)).diary")

@@ -80,16 +80,42 @@ struct PrivacyGate<Content: View>: View {
 private struct LockScreen: View {
     let lock: PrivacyLock
     @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.colorScheme) private var systemScheme
+
+    private var scheme: ColorScheme {
+        guard let theme = LibraryRoot.sharedThemes.current else { return systemScheme }
+        return theme.isDaylight ? .light : .dark
+    }
 
     var body: some View {
         ZStack {
             Color(uiColor: .systemBackground).ignoresSafeArea()
             switch lock.status {
             case .locked:
-                CredentialPanel(initial: .unlock, notice: lock.unlockNotice, retryIn: lock.waitSeconds)
-                    .id(lock.revision)
-                    .environment(lock)
-                    .transition(.identity)
+                if let key = lock.writingKey {
+                    LibraryRoot(writingKey: key)
+                        .id(lock.lockCycle)
+                        .environment(lock)
+                        .environment(\.colorScheme, scheme)
+                        // A standalone UIHostingController doesn't inherit the
+                        // WindowGroup's phase. Its renderer must resume as well.
+                        .environment(\.scenePhase, lock.inBackground ? .background : lock.concealed ? .inactive : .active)
+                        .defaultAppStorage(DiaryApp.preferences)
+                        .environment(\.locale, Locale(identifier: "zh-Hans"))
+                        .accessibilityHidden(lock.review != nil || lock.concealed)
+                        .allowsHitTesting(lock.review == nil && !lock.concealed)
+                        .background(CurtainHost(lock: lock, covered: lock.concealed, interactive: false, shieldOnly: true))
+                }
+                if lock.writingKey == nil || lock.review != nil {
+                    CredentialPanel(initial: .unlock, notice: lock.unlockNotice ??
+                        (lock.writingKey == nil ? "首次验证后，就能在锁定时写下新内容。" : nil),
+                        retryIn: lock.waitSeconds)
+                        .id(lock.revision)
+                        .environment(lock)
+                        .environment(\.colorScheme, scheme)
+                        .transition(.opacity)
+                        .zIndex(1)
+                }
             case .unavailable:
                 VStack(spacing: 24) {
                     Image(systemName: "lock")
@@ -102,13 +128,14 @@ private struct LockScreen: View {
             case .open: EmptyView()
             }
             if lock.concealed && lock.status != .starting {
-                LaunchSurface().zIndex(2).transition(.identity)
+                LaunchSurface().environment(\.colorScheme, scheme).zIndex(2).transition(.identity)
             }
         }
         // Dissolve only the public launch art into the first locked form.
         // Covering an existing diary must always be immediate.
         .animation(!reduced && !lock.mounted && lock.status == .locked && !lock.concealed
                    ? .easeInOut(duration: 0.2) : nil, value: lock.status == .starting)
+        .animation(reduced ? nil : .easeInOut(duration: 0.2), value: lock.review != nil)
         .accessibilityHidden(lock.concealed)
         .tint(Color(uiColor: .diaryAccent))
     }
@@ -120,10 +147,12 @@ private struct CurtainHost: UIViewRepresentable {
     let lock: PrivacyLock
     let covered: Bool
     let interactive: Bool
+    var shieldOnly = false
 
     func makeUIView(context: Context) -> Anchor { Anchor() }
 
     func updateUIView(_ view: Anchor, context: Context) {
+        view.shieldOnly = shieldOnly
         view.apply = covered ? (lock, interactive) : nil
     }
 
@@ -132,9 +161,11 @@ private struct CurtainHost: UIViewRepresentable {
     }
 
     final class Anchor: UIView {
+        var shieldOnly = false
         private var curtain: UIWindow?
         private weak var source: UIWindow?
         private weak var focus: UIView?
+        private var hidSource = false
         var apply: (PrivacyLock, Bool)? { didSet { update() } }
 
         override func didMoveToWindow() {
@@ -155,6 +186,10 @@ private struct CurtainHost: UIViewRepresentable {
         private func update() {
             guard let (lock, interactive) = apply, let scene = source?.windowScene else {
                 let restore = curtain?.isKeyWindow == true
+                if hidSource {
+                    source?.accessibilityElementsHidden = false
+                    hidSource = false
+                }
                 curtain?.isHidden = true
                 curtain?.rootViewController = nil
                 curtain = nil
@@ -166,10 +201,19 @@ private struct CurtainHost: UIViewRepresentable {
                 return
             }
             if curtain == nil {
+                if let source, !source.accessibilityElementsHidden {
+                    source.accessibilityElementsHidden = true
+                    hidSource = true
+                }
                 let overlay = UIWindow(windowScene: scene)
                 overlay.backgroundColor = .systemBackground
-                overlay.windowLevel = .normal + 1
-                overlay.rootViewController = UIHostingController(rootView: LockScreen(lock: lock))
+                overlay.accessibilityViewIsModal = true
+                overlay.windowLevel = .normal + (shieldOnly ? 2 : 1)
+                if shieldOnly {
+                    overlay.overrideUserInterfaceStyle = source?.overrideUserInterfaceStyle ?? .unspecified
+                    overlay.rootViewController = UIHostingController(rootView: LaunchSurface())
+                }
+                else { overlay.rootViewController = UIHostingController(rootView: LockScreen(lock: lock)) }
                 overlay.isHidden = false
                 curtain = overlay
             }

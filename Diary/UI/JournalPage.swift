@@ -3,6 +3,7 @@ import SwiftUI
 struct JournalPage: View {
     let book: Notebook
     let day: Day
+    var review: (() -> Void)? = nil
     @State private var importing = false
     @State private var selected: Passage?
     @State private var deleting = false
@@ -76,7 +77,12 @@ struct JournalPage: View {
 
     private func header(room: CGFloat) -> some View {
         HStack(alignment: .center, spacing: 6) {
-            if writing {
+            if let review {
+                Button(action: review) { calendar(room: room) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("回看整篇日记")
+                    .accessibilityIdentifier("entry.review")
+            } else if writing {
                 Menu {
                     if book.otherAvailable {
                         let other = book.window.other(than: day)
@@ -90,6 +96,8 @@ struct JournalPage: View {
                             .accessibilityIdentifier("entry.delete")
                     }
                 } label: { calendar(room: room) }
+                // Keep the system menu's lift animation local to the date.
+                .compositingGroup()
                 .buttonStyle(.plain)
                 .accessibilityLabel("书写日期 \(day.description)")
                 .accessibilityIdentifier("entry.date")
@@ -112,7 +120,11 @@ struct JournalPage: View {
                 DiaryFinishButton(isWriting: writing, action: {
                     if writing { book.perform { try await book.finish() } }
                     else { book.perform { try await book.start(day) } }
-                }, seal: { book.perform { try await book.finish(sealing: true) } })
+                }, seal: {
+                    // Never seal unseen passages. First show the entire day.
+                    if let review { review() }
+                    else { book.perform { try await book.finish(sealing: true) } }
+                })
                 .id(writing ? day : nil)
             } else if book.page?.sealedAt != nil {
                 JournalGlyph.sealed
@@ -218,6 +230,7 @@ struct JournalPage: View {
                 defer { book.endPrioritizing() }
                 let dx = value.translation.width
                 guard abs(dx) > max(65, abs(value.translation.height) * 2), canTurn(value) else { return }
+                if let review { review(); return }
                 guard day != (dx < 0 ? book.days.last : book.days.first) else { return }
                 guard let index = book.days.firstIndex(of: day) else { return }
                 let destination = index + (dx < 0 ? 1 : -1)
