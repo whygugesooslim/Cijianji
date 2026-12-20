@@ -5,6 +5,55 @@ import XCTest
 
 @MainActor
 final class TransferTests: XCTestCase {
+    func testSecureFieldHandoffKeepsDrawerAboveThePasswordBar() {
+        let current = CGSize(width: 402, height: 477)
+        let taller = CGSize(width: 402, height: 504)
+        let full = CGRect(x: 0, y: 539, width: 402, height: 335)
+        let transient = CGRect(x: 0, y: 566, width: 402, height: 308)
+        var keyboard = CredentialKeyboard()
+        keyboard.change(from: full, to: transient, duration: 0, available: current)
+        keyboard.change(from: transient, to: transient, duration: 0, available: taller)
+        XCTAssertEqual(keyboard.fit(taller), current)
+        XCTAssertEqual(keyboard.fit(current), current)
+        let wider = CGSize(width: 440, height: taller.height)
+        XCTAssertEqual(keyboard.fit(wider), wider)
+        keyboard.change(from: transient, to: full, duration: 0, available: taller)
+        XCTAssertEqual(keyboard.fit(taller), taller)
+        keyboard.change(from: full, to: transient, duration: 0.25, available: current)
+        XCTAssertEqual(keyboard.fit(taller), taller)
+        keyboard.change(from: full, to: full.offsetBy(dx: 0, dy: 27), duration: 0, available: current)
+        XCTAssertEqual(keyboard.fit(taller), taller)
+        keyboard.change(from: full, to: transient.offsetBy(dx: 22, dy: 0), duration: 0, available: current)
+        XCTAssertEqual(keyboard.fit(taller), taller)
+        let accessory = CGRect(x: 0, y: 816, width: 402, height: 58)
+        let hardware = CGSize(width: 402, height: 754)
+        keyboard.change(from: full, to: accessory, duration: 0, available: current)
+        XCTAssertEqual(keyboard.fit(hardware), hardware)
+    }
+
+    func testFilePickerPreparationIsBoundedAndShorterOnRetry() {
+        let start = ContinuousClock.now
+        var timing = FilePickerTiming()
+        func budget(_ elapsed: Duration) -> Duration {
+            timing.preparation(started: start, now: start + elapsed)
+        }
+        XCTAssertEqual(budget(.milliseconds(200)), .zero)
+        XCTAssertLessThan(budget(.milliseconds(600)), .milliseconds(280))
+        let cold = budget(.milliseconds(1500))
+        XCTAssertGreaterThan(cold, .milliseconds(280))
+        XCTAssertEqual(budget(.seconds(10)), .milliseconds(950))
+        let connected = start + .milliseconds(1500)
+        XCTAssertEqual(timing.preparation(started: start, now: connected, reduced: true), cold + .milliseconds(50))
+        XCTAssertEqual(timing.preparation(started: start, now: connected, loadedAt: start - .seconds(1)), .zero)
+        XCTAssertEqual(timing.preparation(started: start, now: connected, loadedAt: start - .milliseconds(80)),
+                       cold - .milliseconds(80))
+        timing.lastDismissal = start - .seconds(2)
+        XCTAssertEqual(budget(.milliseconds(1500)), .milliseconds(230))
+        XCTAssertGreaterThan(budget(.seconds(3)), .milliseconds(280))
+        timing.lastDismissal = start - .seconds(45)
+        XCTAssertEqual(budget(.milliseconds(1500)), cold)
+    }
+
     func testDatePrecisionSurvivesRestoreAndExport() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -60,7 +109,30 @@ final class TransferTests: XCTestCase {
         let existing = try await target.days()
         XCTAssertEqual(existing.count, 2)
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.media.url(for: image).path))
-        let report = try await target.restore(archive.file, password: "另设密码")
+        // All entries and media decode before the damaged terminator is
+        // reached. Neither the new day nor its search index may be visible.
+        let broken = root.appending(path: "incomplete.diary")
+        var damaged = try Data(contentsOf: archive.file)
+        damaged[damaged.endIndex - 1] ^= 1
+        try damaged.write(to: broken)
+        let interrupted = Progress(totalUnitCount: -1)
+        do {
+            _ = try await target.restore(broken, password: "另设密码", progress: interrupted)
+            XCTFail("末尾损坏时导入")
+        } catch BackupCipher.Failure.invalidData {}
+        XCTAssertGreaterThan(interrupted.fractionCompleted, 0.9)
+        XCTAssertFalse(interrupted.isFinished)
+        let after = try await target.days()
+        let stillSealed = try await target.entry(local.day)
+        let results = try await target.matches("渡口")
+        XCTAssertEqual(after, existing)
+        XCTAssertEqual(stillSealed, local)
+        XCTAssertTrue(results.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.media.url(for: image).path))
+        let restored = Progress(totalUnitCount: -1)
+        let report = try await target.restore(archive.file, password: "另设密码", progress: restored)
+        XCTAssertTrue(restored.isFinished)
+        XCTAssertEqual(restored.totalUnitCount, Int64(try FileFrames.regularSize(archive.file)) + 1)
         XCTAssertEqual(report, RestoreReport(added: 1, unchanged: 1, conflicts: [local.day]))
         let preserved = try await target.entry(local.day)
         let imported = try await target.entry(extra.day)
@@ -88,7 +160,13 @@ final class TransferTests: XCTestCase {
         try await Sample.write(a, [part])
         let package = try await a.backup(password: "2048")
         defer { package.discard() }
-        do { _ = try await b.restore(package.file, password: "2048"); XCTFail() } catch JournalFailure.invalid {}
+        let rolledBack = Progress(totalUnitCount: -1)
+        do {
+            _ = try await b.restore(package.file, password: "2048", progress: rolledBack)
+            XCTFail()
+        } catch JournalFailure.invalid {}
+        XCTAssertGreaterThan(rolledBack.completedUnitCount, 0)
+        XCTAssertFalse(rolledBack.isFinished)
         let visible = try await b.days()
         XCTAssertTrue(visible.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: b.media.url(for: items[0]).path))
@@ -123,7 +201,10 @@ final class TransferTests: XCTestCase {
         XCTAssertEqual(choose(.single), [first.day])
         XCTAssertEqual(choose(.multiple), picked)
         XCTAssertEqual(choose(.span), [first.day, skipped.day])
-        let text = try await store.export(.text, days: picked)
+        let written = Progress(totalUnitCount: -1)
+        let text = try await store.export(.text, days: picked, progress: written)
+        XCTAssertEqual(written.completedUnitCount, 3)
+        XCTAssertTrue(written.isFinished)
         defer { text.discard() }
         let body = try String(contentsOf: text.file, encoding: .utf8)
         XCTAssertTrue(body.contains("码头卖鱼的人"))
@@ -131,7 +212,10 @@ final class TransferTests: XCTestCase {
         XCTAssertTrue(body.contains("开普敦　长街"))
         XCTAssertTrue(body.contains("晚安"))
         XCTAssertFalse(body.contains("不导出"))
-        let grouped = try await store.export(.originals, days: picked)
+        let copied = Progress(totalUnitCount: -1)
+        let grouped = try await store.export(.originals, days: picked, progress: copied)
+        XCTAssertEqual(copied.completedUnitCount, 3)
+        XCTAssertTrue(copied.isFinished)
         defer { grouped.discard() }
         let exported = grouped.file.appending(path: first.day.description).appending(path: "001.heic")
         XCTAssertEqual(try Data(contentsOf: exported), bytes)
@@ -140,6 +224,8 @@ final class TransferTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: single.file.appending(path: "001.heic")), bytes)
         let copy = try String(contentsOf: single.file.appending(path: "日记.txt"), encoding: .utf8)
         XCTAssertTrue(copy.contains("〔照片 001.heic〕\n潮落时分\n"))
+        let lastText = grouped.file.appending(path: third.day.description).appending(path: "日记.txt")
+        XCTAssertEqual(body, copy + "\n\n\n" + (try String(contentsOf: lastText, encoding: .utf8)))
         let pdf = try await store.export(.pdf, days: [third.day])
         XCTAssertEqual(try Data(contentsOf: pdf.file).prefix(4), Data("%PDF".utf8))
         pdf.discard()
@@ -171,6 +257,10 @@ final class TransferTests: XCTestCase {
         XCTAssertEqual(try store.media.load(orphan), Data([8]))
         let interrupt = "CREATE TRIGGER stop BEFORE INSERT ON day_info BEGIN SELECT RAISE(ABORT,'full'); END"
         XCTAssertEqual(sqlite3_exec(db, interrupt, nil, nil, nil), SQLITE_OK)
+        do {
+            try await store.prepareIndex()
+            XCTFail("Index write should fail")
+        } catch JournalFailure.storage {}
         let fallback = try await store.matches("洗脚")
         XCTAssertEqual(fallback.map(\.excerpt), ["在池塘边洗了个脚"])
         XCTAssertEqual(fallback.first?.late, true)
@@ -181,6 +271,7 @@ final class TransferTests: XCTestCase {
         XCTAssertEqual(hits.map(\.late), [true])
 
         let reopened = try JournalStore(folder: root)
+        try await reopened.prepareIndex()
         try await reopened.pruneMedia()
         XCTAssertEqual(try reopened.media.load(keep), Data([7]))
         XCTAssertThrowsError(try reopened.media.load(orphan))
@@ -214,7 +305,24 @@ final class TransferTests: XCTestCase {
         try store.media.save(Data([9]), as: keep)
         let note = Passage(beganAt: Sample.midday, blocks: [DiaryBlock(kind: .drawing, assets: [keep])])
         try await Sample.write(store, [note])
+        let folder = store.media.directory
+        let partial = folder.appending(path: ".\(UUID().uuidString).partial")
+        let unknown = folder.appending(path: ".unrelated.partial")
+        let nested = folder.appending(path: MediaFile(name: "folder.png").fileName)
+        let link = folder.appending(path: MediaFile(name: "link.png").fileName)
+        try Data([1]).write(to: partial)
+        try Data([2]).write(to: unknown)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: other)
+        store.media.beginWriteActivity()
         try await store.pruneMedia()
+        store.media.endWriteActivity()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partial.path))
+        try await store.pruneMedia()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partial.path))
+        XCTAssertEqual(try Data(contentsOf: unknown), Data([2]))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nested.path))
+        XCTAssertEqual(try Data(contentsOf: link), Data([7]))
         XCTAssertEqual(try store.media.load(keep), Data([9]))
         XCTAssertThrowsError(try store.media.load(malicious))
     }

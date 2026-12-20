@@ -1,17 +1,33 @@
 import SwiftUI
 
+/// The civil date survives an insertion or removal anywhere in the timeline.
+/// Offsets use screen heights and remain independent of the number of entries.
+struct SkyBookmark {
+    let day: Day
+    let offset: CGFloat
+    let time: CGFloat
+
+    func position(in timeline: SkyTimeline, days: [Day]) -> CGFloat? {
+        guard let index = days.firstIndex(of: day), timeline.entries.indices.contains(index) else { return nil }
+        return timeline.entries[index].distance + offset
+    }
+}
+
 struct DiarySky: View {
     let days: [Day]
     let focus: Day?
     let theme: SkyTheme
-    let cloudHours: [Day: Int]
+    let cloudHours: [Day: Int]?
+    let limited: Bool
     let previewing: Bool
     var timeline: SkyTimeline { SkyTimeline(days: days, cloudHours: theme == .cloudDream ? cloudHours : nil) }
     let fingerGlow: Bool
     let visit: Int
     let painted: (SkyTheme) -> Void
     let onCompose: () -> Void
-    let onRead: (Day) -> Void
+    let bookmark: SkyBookmark?
+    let onVisible: ([Day]) -> Void
+    let onRead: (SkyBookmark) -> Void
     let onPanel: (HomePanel) -> Void
     let onRandom: () -> Void
 
@@ -106,6 +122,8 @@ private final class SkySurface: UIView {
     private var clock: CGFloat = 0
     private var guideStart: CGFloat = 0
     private var guideExpiry: Task<Void, Never>?
+    private var menuPortraits: ScenePortraits?
+    private var menuTask: Task<Void, Never>?
     private var awaitingPinch = false
 
     private var zoom = SkyZoom()
@@ -114,6 +132,8 @@ private final class SkySurface: UIView {
     private var scroll = SkyScroll()
     private var swipe: CGFloat = 0
     private var spots: [SkySpot] = []
+    private var lastVisible: Range<Int>?
+    private var displayedScroll: CGFloat = 0
     private var touched: Int?
     private var hoverPoint: CGPoint?
     private var clearAt: CGFloat?
@@ -145,12 +165,18 @@ private final class SkySurface: UIView {
         addSubview(controls)
         controls.onSelect = { [weak self] in self?.select($0) }
         controls.onMenu = { [weak self] in self?.menu($0) }
+        controls.onThemePress = { [weak self] in self?.prepareTheme($0) }
         controls.onExit = { [weak self] in self?.settle(.home) }
         controls.onSpread = { [weak self] in self?.compose() }
         controls.onPinch = { [weak self] in self?.settle(.month) }
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:))))
         addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover(_:))))
         position(at: content.focus)
+        if let mark = content.bookmark, mark.day == content.focus,
+           let restored = mark.position(in: timeline, days: content.days) {
+            scroll.position = restored
+            clock = mark.time
+        }
         let center = NotificationCenter.default
         for event in [Notification.Name.NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification] {
             center.addObserver(self, selector: #selector(powerChanged), name: event, object: nil)
@@ -289,7 +315,7 @@ private final class SkySurface: UIView {
             guard let self, let view, renderer === view, content.theme == art.theme else { return }
             content.painted(art.theme)
         }
-        let fadeIn = old != nil && motion && window != nil
+        let fadeIn = old != nil && motion && window != nil && !content.previewing
         firstFrame = fadeIn ? nil : finished
         renderer = view
         layer.insertSublayer(view.layer, below: controls.layer)
@@ -328,11 +354,15 @@ private final class SkySurface: UIView {
     }
 
     func apply(_ next: DiarySky, enabled: Bool, motion: Bool) {
+        let resuming = !canPaint && (enabled || next.previewing)
         let themeChanged = content.theme != next.theme
         let layoutChanged = (content.theme == .cloudDream) != (next.theme == .cloudDream)
         let hoursChanged = next.theme == .cloudDream && content.cloudHours != next.cloudHours
         let datesChanged = content.days != next.days
+        if datesChanged { lastVisible = nil }
+        let priorDays = content.days
         let focusChanged = content.focus != next.focus
+        if next.limited { releaseMenu() }
         content = next
         self.motion = motion
         let quiet = !motion || (!content.fingerGlow && content.theme.collectsDust)
@@ -357,17 +387,50 @@ private final class SkySurface: UIView {
         active = enabled
         isUserInteractionEnabled = enabled
         accessibilityElementsHidden = !enabled
+        var anchored = false
         if datesChanged || layoutChanged || hoursChanged {
             let updated = content.timeline
-            if layoutChanged, !datesChanged, let center = timeline.centered(at: scroll.position) {
-                // Keep the same entry under the eye when changing the spacing of the clouds.
-                scroll.position += updated.entries[center].distance - timeline.entries[center].distance
+            let center = level == .home ? timeline.centered(at: scroll.position) : focus
+            if let center, priorDays.indices.contains(center),
+               let index = content.days.firstIndex(of: priorDays[center]) {
+                let delta = scroll.position - timeline.entries[center].distance
+                scroll.position = updated.entries[index].distance + delta
+                if datesChanged {
+                    anchored = true
+                    stopLoading()
+                    resetContact()
+                    route = nil
+                    zoom.settle(level, motion: false)
+                    focus = index
+                    controls.reset()
+                    renderer?.clearDays()
+                }
             }
             timeline = updated
         }
-        if datesChanged || focusChanged { position(at: content.focus) }
-        else if hoursChanged { renderer?.clearDays() }
-        if canPaint && renderer?.art.theme != content.theme && loader == nil { loadArt() }
+        if (datesChanged || focusChanged) && !anchored { position(at: content.focus) }
+        if hoursChanged {
+            renderer?.clearDays()
+            if content.theme == .cloudDream, content.cloudHours != nil,
+               let view = renderer, view.art.theme == .cloudDream, firstFrame == nil {
+                firstFrame = { [weak self, weak view] in
+                    guard let self, let view, self.renderer === view, self.content.theme == .cloudDream else { return }
+                    self.content.painted(.cloudDream)
+                }
+            }
+        }
+        if canPaint, loader == nil, renderer?.art.theme != content.theme ||
+           (datesChanged && renderer?.art.field.bounded(scroll.position - timeline.last) != scroll.position - timeline.last) {
+            loadArt()
+        }
+        // A frame produced while protected or inactive cannot reveal the UI.
+        // Re-announce the complete renderer when the window becomes usable.
+        if (resuming || themeChanged), firstFrame == nil, let view = renderer, view.art.theme == content.theme {
+            firstFrame = { [weak self, weak view] in
+                guard let self, let view, renderer === view, view.art.theme == content.theme else { return }
+                content.painted(view.art.theme)
+            }
+        }
         if resume {
             renderer?.approachPage(at: nil, motion: motion)
             settle(level)
@@ -377,6 +440,7 @@ private final class SkySurface: UIView {
     }
 
     func stop() {
+        releaseMenu()
         stopLoading()
         guideExpiry?.cancel()
         link?.invalidate()
@@ -387,7 +451,8 @@ private final class SkySurface: UIView {
 
     private func setClock() {
         let process = ProcessInfo.processInfo
-        constrained = process.isLowPowerModeEnabled || process.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+        constrained = content.limited || process.isLowPowerModeEnabled ||
+            process.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
         if !active || renderer == nil || window == nil || (!motion && clearAt == nil && !zoom.moving) {
             link?.invalidate()
             link = nil
@@ -484,6 +549,14 @@ private final class SkySurface: UIView {
             }
         }
         spots = ready ? (renderer?.draw(frame) ?? []) : []
+        if ready, active, level == .home, !zoom.moving, arrival == nil {
+            displayedScroll = frame.scroll
+            let visible = timeline.visible(at: frame.scroll)
+            if lastVisible != visible {
+                lastVisible = visible
+                content.onVisible(Array(content.days[visible]))
+            }
+        }
         if let firstFrame, ready, window != nil {
             self.firstFrame = nil
             // A cache hit can install before layout. Never uncover a zero-size layer.
@@ -528,11 +601,34 @@ private final class SkySurface: UIView {
         if !motion { setClock() }
     }
 
+    private func prepareTheme(_ pressing: Bool) {
+        guard pressing else { releaseMenu(); return }
+        guard menuPortraits == nil, active, !constrained, !content.limited else { return }
+        let portraits = ScenePortraits()
+        menuPortraits = portraits
+        menuTask = Task { [theme = content.theme] in await portraits.prepareMenu(theme) }
+    }
+
+    private func releaseMenu() {
+        menuTask?.cancel()
+        menuTask = nil
+        menuPortraits?.trim()
+        menuPortraits = nil
+    }
+
     private func menu(_ index: Int) {
+        let prepared = menuPortraits
+        if index == 0 {
+            // Hand off an in-flight decode too. Closing the menu must not
+            // throw its result away before the selector has mounted.
+            menuPortraits = nil
+            menuTask = nil
+        }
         guideStart = clock - 7
         controls.setMenu(false, motion: motion)
         switch index {
-        case 0, 1: content.onPanel(index == 0 ? .themes : .search)
+        case 0: content.onPanel(.themes(prepared ?? ScenePortraits()))
+        case 1: content.onPanel(.search)
         default: content.onRandom()
         }
     }
@@ -547,7 +643,8 @@ private final class SkySurface: UIView {
             prepareRoute(index: index)
             settle(level == .year ? .month : .home)
         case .home:
-            content.onRead(content.days[index])
+            content.onRead(SkyBookmark(day: content.days[index],
+                                       offset: displayedScroll - timeline.entries[index].distance, time: clock))
         }
     }
 

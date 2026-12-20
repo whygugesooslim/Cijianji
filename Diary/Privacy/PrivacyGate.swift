@@ -1,6 +1,25 @@
 import SwiftUI
 import UIKit
 
+// Keep exactly the system's launch artwork until the first complete app frame.
+// No entry, date or account data is available on this surface.
+struct LaunchSurface: View {
+    private struct Background: UIViewControllerRepresentable {
+        func makeUIViewController(context: Context) -> UIViewController {
+            let controller = UIStoryboard(name: "Launch", bundle: nil).instantiateInitialViewController() ?? UIViewController()
+            // The incoming sky can change the window's style before this cover
+            // has faded out. Keep the launch artwork in its original appearance.
+            controller.view.overrideUserInterfaceStyle = context.environment.colorScheme == .dark ? .dark : .light
+            return controller
+        }
+        func updateUIViewController(_ controller: UIViewController, context: Context) {}
+    }
+
+    var body: some View {
+        Background().compositingGroup().ignoresSafeArea().accessibilityHidden(true)
+    }
+}
+
 struct PrivacyGate<Content: View>: View {
     @Environment(\.scenePhase) private var phase
     @State private var lock = PrivacyLock()
@@ -60,15 +79,17 @@ struct PrivacyGate<Content: View>: View {
 
 private struct LockScreen: View {
     let lock: PrivacyLock
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
         ZStack {
             Color(uiColor: .systemBackground).ignoresSafeArea()
             switch lock.status {
             case .locked:
-                CredentialPanel(initial: .unlock)
+                CredentialPanel(initial: .unlock, notice: lock.unlockNotice, retryIn: lock.waitSeconds)
                     .id(lock.revision)
                     .environment(lock)
+                    .transition(.identity)
             case .unavailable:
                 VStack(spacing: 24) {
                     Image(systemName: "lock")
@@ -77,12 +98,17 @@ private struct LockScreen: View {
                         .buttonStyle(.glass)
                         .disabled(lock.busy)
                 }
-            case .starting, .open: EmptyView()
+            case .starting: LaunchSurface().zIndex(1).transition(.opacity)
+            case .open: EmptyView()
             }
-            if lock.concealed {
-                Color(uiColor: .systemBackground).ignoresSafeArea().transition(.identity)
+            if lock.concealed && lock.status != .starting {
+                LaunchSurface().zIndex(2).transition(.identity)
             }
         }
+        // Dissolve only the public launch art into the first locked form.
+        // Covering an existing diary must always be immediate.
+        .animation(!reduced && !lock.mounted && lock.status == .locked && !lock.concealed
+                   ? .easeInOut(duration: 0.2) : nil, value: lock.status == .starting)
         .accessibilityHidden(lock.concealed)
         .tint(Color(uiColor: .diaryAccent))
     }

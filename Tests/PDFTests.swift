@@ -33,7 +33,7 @@ final class PDFTests: XCTestCase {
                                     DiaryBlock(text: line.string, rtf: lineData)])
         let entries = [JournalEntry(day: Day(start), passages: [part]),
                        JournalEntry(day: Day(start.addingTimeInterval(86_400)), passages: [next])]
-        try DiaryPDF.write(entries: entries, media: MediaVault(directory: root), to: file)
+        try DiaryPDF.write(count: entries.count, media: MediaVault(directory: root), to: file) { entries[$0] }
         let pdf = try XCTUnwrap(PDFDocument(url: file))
         XCTAssertGreaterThan(pdf.pageCount, 3)
         let first = try XCTUnwrap(pdf.page(at: 0))
@@ -72,7 +72,9 @@ final class PDFTests: XCTestCase {
         let late = Passage(beganAt: start.addingTimeInterval(10),
                            blocks: [DiaryBlock(text: "路上画的"), DiaryBlock(kind: .drawing, assets: [sketch])])
         let item = JournalEntry(day: Day(start), passages: [original], sealedAt: start, late: [late])
-        try DiaryPDF.write(entries: [item], media: vault, to: url)
+        let progress = Progress(totalUnitCount: 2)
+        try DiaryPDF.write(count: 1, media: vault, to: url, progress: progress) { _ in item }
+        XCTAssertEqual(progress.completedUnitCount, 1)
         let pdf = try XCTUnwrap(PDFDocument(url: url))
         XCTAssertEqual(pdf.pageCount, 2)
         let first = try XCTUnwrap(pdf.page(at: 0)?.string).filter { !$0.isWhitespace }
@@ -108,8 +110,8 @@ final class PDFTests: XCTestCase {
         let photo = DiaryBlock(kind: .photo, assets: [MediaFile(name: "空缺.png")])
         let entry = JournalEntry(day: Day(start), passages: [Passage(beganAt: start, blocks: [photo])])
         let media = MediaVault(directory: root)
-        XCTAssertThrowsError(try DiaryPDF.write(entries: [], media: media, to: url))
-        XCTAssertThrowsError(try DiaryPDF.write(entries: [entry], media: media, to: url))
+        XCTAssertThrowsError(try DiaryPDF.write(count: 0, media: media, to: url) { _ in entry })
+        XCTAssertThrowsError(try DiaryPDF.write(count: 1, media: media, to: url) { _ in entry })
         XCTAssertEqual(try Data(contentsOf: url), previous)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).count, 1)
     }

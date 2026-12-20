@@ -1,8 +1,9 @@
 import Foundation
+import Synchronization
 
 struct EditSession: Sendable {
     let id = UUID()
-    let entry: JournalEntry
+    var entry: JournalEntry
     var day: Day { entry.day }
 }
 
@@ -20,6 +21,9 @@ actor JournalStore {
     private(set) var session: EditSession?
     private var lastRevision = -1
     private var closing = false
+    private var activeTransfers = 0
+    private var transferRevision = 0
+    var synchronizing = false
 
     private struct Closing: Codable {
         let day: Day
@@ -47,6 +51,35 @@ actor JournalStore {
     func skyIndex() throws -> ([Day], [Day: Int]?) { (try db.days(), db.cloudHours) }
     func cloudHours() throws -> [Day: Int] { try db.loadCloudHours() }
     func entry(_ day: Day) throws -> JournalEntry? { try db.entry(day) }
+
+    // The database actor may already be inside a long transaction. Signal
+    // demand before queueing on it. Speculative page loads use entry directly.
+    private nonisolated let readers = Mutex((pending: 0, last: ContinuousClock.now))
+
+    private nonisolated func foreground<T: Sendable>(
+        _ read: @Sendable (isolated JournalStore) throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        readers.withLock { $0.pending += 1 }
+        defer { readers.withLock { $0.pending -= 1; $0.last = .now } }
+        return try await read(self)
+    }
+
+    nonisolated func entryForReading(_ day: Day) async throws -> JournalEntry? {
+        try await foreground { try $0.entry(day) }
+    }
+
+    var readerWaiting: Bool { readers.withLock { $0.pending > 0 } }
+
+    func yieldToReaders(quietPeriod: Duration) async throws {
+        // Only background merging waits. A new tap moves this deadline.
+        while true {
+            let (pending, last) = readers.withLock { $0 }
+            let until = (pending > 0 ? ContinuousClock.now : last) + quietPeriod
+            guard until > .now else { return }
+            try await Task.sleep(until: until, clock: .continuous)
+        }
+    }
 
     private func noteExpiry(_ window: WritingWindow, at now: Date) throws {
         guard !closing, let day = session?.day, day < window.yesterday else { return }
@@ -85,10 +118,39 @@ actor JournalStore {
             entry = try db.entry(second) ?? JournalEntry(day: second)
         }
         guard entry.editable(in: window) else { throw JournalFailure.sealed }
+        return openSession(for: entry)
+    }
+
+    private func openSession(for entry: JournalEntry) -> EditSession {
         let ticket = EditSession(entry: entry)
         session = ticket
         lastRevision = -1
         return ticket
+    }
+
+    // Recheck the exact destination after decoding. No suspension or
+    // fallible operation between finishing the old day and opening the new.
+    func changeDay(to target: JournalEntry, from ticket: EditSession, parts: [Passage], revision: Int,
+                   at now: Date = .now, zone: TimeZone = .current) throws -> (previous: JournalEntry, next: EditSession) {
+        try Task.checkCancellation()
+        guard session?.id == ticket.id, target.day != ticket.day else { throw JournalFailure.expired }
+        try settle(at: now, zone: zone)
+        guard target.editable(in: WritingWindow(now: now, zone: zone)) else { throw JournalFailure.sealed }
+        guard (try db.entry(target.day) ?? JournalEntry(day: target.day)) == target else { throw JournalFailure.busy }
+        let previous = try save(parts, in: ticket, revision: revision, mode: .finish, at: now, zone: zone)
+        return (previous, openSession(for: target))
+    }
+
+    func retainedDraftIfExpired(_ ticket: EditSession, at now: Date, zone: TimeZone) throws -> JournalEntry? {
+        guard session?.id == ticket.id else { throw JournalFailure.expired }
+        try noteExpiry(WritingWindow(now: now, zone: zone), at: now)
+        return closing ? session?.entry : nil
+    }
+
+    // Opening was cancelled before the editor was mounted. No edit or
+    // derived-index write is needed to release an untouched session.
+    func abandonOpening(_ ticket: EditSession) {
+        if session?.id == ticket.id, lastRevision == -1 { session = nil }
     }
 
     // Only this live session may finish yesterday's work after midnight.
@@ -96,7 +158,11 @@ actor JournalStore {
               at now: Date = .now, zone: TimeZone = .current) throws -> JournalEntry {
         guard session?.id == ticket.id, revision > lastRevision else { throw JournalFailure.expired }
         try noteExpiry(WritingWindow(now: now, zone: zone), at: now)
-        var entry = try db.entry(ticket.day) ?? JournalEntry(day: ticket.day)
+        // This actor serializes the live writer. Sync and imports cannot mutate
+        // its day until the session ends. Move updates both snapshots below.
+        try db.checkAccess()
+        guard let previousEntry = session?.entry else { throw JournalFailure.expired }
+        var entry = previousEntry
         guard entry.sealedAt == nil else { throw JournalFailure.sealed }
         let previous = Dictionary(uniqueKeysWithValues: entry.passages.map { ($0.id, $0) })
         var ids = Set<UUID>()
@@ -130,11 +196,14 @@ actor JournalStore {
                 try db.clearClosing()
             }
             closing = false
-        } else if !entry.isEmpty || !entry.removals.isEmpty {
-            try db.put(entry)
+        } else if entry != previousEntry {
+            try db.put(entry, draft: mode == .draft)
+        } else if mode == .finish {
+            try db.finishIndex(entry)
         }
         lastRevision = revision
-        if mode != .draft { session = nil }
+        if mode == .draft { session?.entry = entry }
+        else { session = nil }
         return entry
     }
 
@@ -156,7 +225,7 @@ actor JournalStore {
         try noteExpiry(window, at: now)
         guard !closing else { throw JournalFailure.sealed }
         let other = window.other(than: ticket.day)
-        return try db.transaction {
+        let updated = try db.transaction {
             guard var from = try db.entry(ticket.day), from.editable(in: window),
                   let part = from.passages.first(where: { $0.id == id }) else { throw JournalFailure.sealed }
             var to = try db.entry(other) ?? JournalEntry(day: other)
@@ -171,38 +240,83 @@ actor JournalStore {
             try db.put(to)
             return from
         }
+        session?.entry = updated
+        return updated
     }
 
     func prepareIndex() async throws {
-        while try db.indexBatch() {
+        while canMaintainLibrary, !Task.isCancelled, try db.indexBatch() {
             await Task.yield()
             try Task.checkCancellation()
         }
     }
 
-    func matches(_ term: String) async throws -> [Match] {
+    func matches(_ term: String, limit: Int? = nil) throws -> [Match] {
         let word = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !word.isEmpty else { return [] }
+        guard !word.isEmpty, limit.map({ $0 > 0 }) ?? true else { return [] }
         try Task.checkCancellation()
-        var indexed = true
-        do {
-            try await prepareIndex()
-        } catch JournalFailure.storage {
-            // A failed upgrade write (e.g. low disk space) must not make a
-            // readable old library unsearchable. Never return a partial index.
-            indexed = false
-        }
-        try Task.checkCancellation()
-        return try db.matches(word, indexed: indexed)
+        return try db.matches(word, limit: limit)
     }
 
-    /// Only collect before exposing the store to the editor and cloud downloads.
-    func pruneMedia() throws {
-        guard session == nil, FileManager.default.fileExists(atPath: media.directory.path),
+    // A prefix of exact hits is final even before all days have been scanned.
+    // Keep one SQL cursor for the rest and cancel it when the user keeps typing.
+    nonisolated func searchResults(_ term: String, first: Int = 24) -> AsyncThrowingStream<[Match], Error> {
+        AsyncThrowingStream { stream in
+            let search = Task {
+                do {
+                    try await foreground { try $0.publish(term, first: max(1, first), into: stream) }
+                    stream.finish()
+                } catch { stream.finish(throwing: error) }
+            }
+            stream.onTermination = { _ in search.cancel() }
+        }
+    }
+
+    private func publish(_ term: String, first: Int, into stream: AsyncThrowingStream<[Match], Error>.Continuation) throws {
+        let word = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !word.isEmpty else { stream.yield([]); return }
+        try Task.checkCancellation()
+        var shown = 0
+        let all = try db.matches(word, limit: first) { rows in
+            shown = rows.count
+            stream.yield(rows)
+        }
+        if shown == 0 || all.count > shown { stream.yield(all) }
+    }
+
+    func beginTransfer() {
+        transferRevision &+= 1
+        activeTransfers += 1
+    }
+
+    func endTransfer() { activeTransfers = max(0, activeTransfers - 1) }
+
+    var canMaintainLibrary: Bool { session == nil && activeTransfers == 0 && !media.hasActiveWrites }
+
+    /// Only collect when no editing, backup/restore, media write, or cloud download is active.
+    func pruneMedia() async throws {
+        guard canMaintainLibrary, FileManager.default.fileExists(atPath: media.directory.path),
+              let staged = try db.stagedMediaIDs(),
               let retained = try db.mediaReferences() else { return }
-        for file in try FileManager.default.contentsOfDirectory(at: media.directory, includingPropertiesForKeys: nil) {
-            guard UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil else { continue }
-            if !retained.contains(file.lastPathComponent) { try FileManager.default.removeItem(at: file) }
+        let source = db, version = db.contentVersion, transfer = transferRevision
+        for (index, file) in try media.storedFiles(includingPartial: true).enumerated() {
+            // A large folder must not keep the editor waiting. Even a
+            // transfer that finished during a yield invalidates this list.
+            if index > 0 && index.isMultiple(of: 64) {
+                await Task.yield()
+                guard db === source, db.contentVersion == version, transfer == transferRevision else { return }
+            }
+            try Task.checkCancellation()
+            guard canMaintainLibrary, !media.session.locked else { return }
+            if !MediaVault.isPartial(file) {
+                let name = file.lastPathComponent
+                guard let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent),
+                      !staged.contains(id.uuidString), !retained.contains(name),
+                      MediaFile(id: id, name: name).fileName == name else { continue }
+            }
+            guard (try? FileFrames.regularSize(file)) != nil else { continue }
+            guard canMaintainLibrary else { return }
+            try FileManager.default.removeItem(at: file)
         }
     }
 }

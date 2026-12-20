@@ -1,5 +1,6 @@
-import SwiftUI
+import AudioToolbox
 import AVFAudio
+import SwiftUI
 
 private func audioTime(_ seconds: TimeInterval) -> String {
     let value = Int(min(604_800, max(0, seconds)))
@@ -29,69 +30,598 @@ private struct Waveform: View {
     }
 }
 
-/// Encrypted clips stay in memory as compressed audio until pause. No playback file on disk.
+private final class AudioStreamContext {
+    let reader: MediaSliceReader
+    var failure: Error?
+    init(reader: MediaSliceReader) { self.reader = reader }
+}
+
+private final class AudioStreamDecoder: @unchecked Sendable {
+    let queue = DispatchQueue(label: "Diary.AudioStream", qos: .userInitiated)
+    let clientFormat: AVAudioFormat
+    let totalFrames: Int64
+    let duration: TimeInterval
+    private let reader: MediaSliceReader
+    private var audioFileID: AudioFileID?
+    private var extFile: ExtAudioFileRef?
+    private var clientData: UnsafeMutableRawPointer?
+    private var closed = false
+
+    init(file: MediaFile, in vault: MediaVault, maxCachedChunks: Int) throws {
+        let slice = try vault.reader(for: file, maxCachedChunks: maxCachedChunks)
+        let context = AudioStreamContext(reader: slice)
+        let opaque = Unmanaged.passRetained(context).toOpaque()
+        var openedFile: AudioFileID?
+        let readProc: AudioFile_ReadProc = { client, position, requestCount, buffer, actualCount in
+            let ctx = Unmanaged<AudioStreamContext>.fromOpaque(client).takeUnretainedValue()
+            guard position >= 0 else {
+                actualCount.pointee = 0
+                return kAudioFilePositionError
+            }
+            let offset = UInt64(position)
+            if offset >= ctx.reader.mediaSize {
+                actualCount.pointee = 0
+                return kAudioFileEndOfFileError
+            }
+            do {
+                let data = try ctx.reader.read(offset: offset, count: Int(requestCount))
+                if data.isEmpty {
+                    actualCount.pointee = 0
+                    return kAudioFileEndOfFileError
+                }
+                data.copyBytes(to: buffer.assumingMemoryBound(to: UInt8.self), count: data.count)
+                actualCount.pointee = UInt32(data.count)
+                let nextChunk = Int(offset / UInt64(FileFrames.chunk)) + 1
+                ctx.reader.prefetchChunk(nextChunk)
+                return noErr
+            } catch {
+                ctx.failure = error
+                actualCount.pointee = 0
+                return kAudioFileUnspecifiedError
+            }
+        }
+        let sizeProc: AudioFile_GetSizeProc = { client in
+            Int64(Unmanaged<AudioStreamContext>.fromOpaque(client).takeUnretainedValue().reader.mediaSize)
+        }
+        var status = AudioFileOpenWithCallbacks(opaque, readProc, nil, sizeProc, nil, kAudioFileM4AType, &openedFile)
+        if status != noErr {
+            status = AudioFileOpenWithCallbacks(opaque, readProc, nil, sizeProc, nil, 0, &openedFile)
+        }
+        guard status == noErr, let openedFile else {
+            let err = context.failure
+            slice.close()
+            Unmanaged<AudioStreamContext>.fromOpaque(opaque).release()
+            throw err ?? CocoaError(.fileReadCorruptFile)
+        }
+
+        var wrapped: ExtAudioFileRef?
+        let wrapStatus = ExtAudioFileWrapAudioFileID(openedFile, false, &wrapped)
+        guard wrapStatus == noErr, let wrapped else {
+            let err = context.failure
+            AudioFileClose(openedFile)
+            slice.close()
+            Unmanaged<AudioStreamContext>.fromOpaque(opaque).release()
+            throw err ?? CocoaError(.fileReadCorruptFile)
+        }
+
+        var sourceASBD = AudioStreamBasicDescription()
+        var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard ExtAudioFileGetProperty(wrapped, kExtAudioFileProperty_FileDataFormat, &asbdSize, &sourceASBD) == noErr else {
+            let err = context.failure
+            ExtAudioFileDispose(wrapped)
+            AudioFileClose(openedFile)
+            slice.close()
+            Unmanaged<AudioStreamContext>.fromOpaque(opaque).release()
+            throw err ?? CocoaError(.fileReadCorruptFile)
+        }
+        var frameCount: Int64 = 0
+        var countSize = UInt32(MemoryLayout<Int64>.size)
+        guard ExtAudioFileGetProperty(wrapped, kExtAudioFileProperty_FileLengthFrames, &countSize, &frameCount) == noErr,
+              frameCount > 0 else {
+            let err = context.failure
+            ExtAudioFileDispose(wrapped)
+            AudioFileClose(openedFile)
+            slice.close()
+            Unmanaged<AudioStreamContext>.fromOpaque(opaque).release()
+            throw err ?? CocoaError(.fileReadCorruptFile)
+        }
+
+        let rate = sourceASBD.mSampleRate > 0 ? sourceASBD.mSampleRate : 44_100
+        let channels = max(1, sourceASBD.mChannelsPerFrame)
+        guard let pcmFormat = AVAudioFormat(standardFormatWithSampleRate: rate, channels: channels) else {
+            ExtAudioFileDispose(wrapped)
+            AudioFileClose(openedFile)
+            slice.close()
+            Unmanaged<AudioStreamContext>.fromOpaque(opaque).release()
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        var clientASBD = pcmFormat.streamDescription.pointee
+        let setStatus = ExtAudioFileSetProperty(wrapped, kExtAudioFileProperty_ClientDataFormat,
+                                                UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &clientASBD)
+        guard setStatus == noErr else {
+            let err = context.failure
+            ExtAudioFileDispose(wrapped)
+            AudioFileClose(openedFile)
+            slice.close()
+            Unmanaged<AudioStreamContext>.fromOpaque(opaque).release()
+            throw err ?? CocoaError(.fileReadCorruptFile)
+        }
+
+        self.reader = slice
+        self.audioFileID = openedFile
+        self.extFile = wrapped
+        self.clientData = opaque
+        self.clientFormat = pcmFormat
+        self.totalFrames = frameCount
+        self.duration = Double(frameCount) / rate
+    }
+
+    deinit {
+        closeSync()
+    }
+
+    var cachedBytes: Int { reader.cachedBytes }
+
+    func setCacheLimit(_ limit: Int) {
+        reader.setCacheLimit(limit)
+    }
+
+    // Prime the same short queue on first play and after a seek. All calls
+    // into ExtAudioFile, including disposal, run on this decoder's queue.
+    func prime(at frame: Int64) async throws -> (buffers: [AVAudioPCMBuffer], eof: Bool) {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in
+                do {
+                    try seek(toFrame: frame)
+                    var buffers = [AVAudioPCMBuffer]()
+                    for _ in 0..<3 {
+                        guard let buffer = try readBuffer() else { break }
+                        buffers.append(buffer)
+                    }
+                    continuation.resume(returning: (buffers, buffers.count < 3))
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    func seek(toFrame frame: Int64) throws {
+        guard !closed, let extFile else { throw JournalFailure.busy }
+        let clamped = max(0, min(totalFrames, frame))
+        let status = ExtAudioFileSeek(extFile, clamped)
+        if let err = currentFailure { throw err }
+        guard status == noErr else { throw JournalFailure.invalid }
+    }
+
+    func readBuffer(frameCount: AVAudioFrameCount = 8192) throws -> AVAudioPCMBuffer? {
+        guard !closed, let extFile else { throw JournalFailure.busy }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: clientFormat, frameCapacity: frameCount) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        buffer.frameLength = frameCount
+        var count = frameCount
+        let status = ExtAudioFileRead(extFile, &count, buffer.mutableAudioBufferList)
+        if let err = currentFailure { throw err }
+        guard status == noErr else { throw JournalFailure.invalid }
+        guard count > 0 else { return nil }
+        buffer.frameLength = count
+        return buffer
+    }
+
+    private var currentFailure: Error? {
+        guard let clientData else { return nil }
+        return Unmanaged<AudioStreamContext>.fromOpaque(clientData).takeUnretainedValue().failure
+    }
+
+    func closeSync() {
+        guard !closed else { return }
+        closed = true
+        if let extFile {
+            ExtAudioFileDispose(extFile)
+            self.extFile = nil
+        }
+        if let audioFileID {
+            AudioFileClose(audioFileID)
+            self.audioFileID = nil
+        }
+        reader.close()
+        if let clientData {
+            Unmanaged<AudioStreamContext>.fromOpaque(clientData).release()
+            self.clientData = nil
+        }
+    }
+}
+
+private final class PlaybackResources {
+    var observers: [NSObjectProtocol] = []
+    var pauseRetention: Task<Void, Never>?
+    var seekTask: Task<Void, Never>?
+    var pumpTask: Task<Void, Never>?
+    var engine: AVAudioEngine?
+    var player: AVAudioPlayerNode?
+    var stream: AudioStreamDecoder?
+
+    deinit {
+        for token in observers { NotificationCenter.default.removeObserver(token) }
+        pauseRetention?.cancel()
+        seekTask?.cancel()
+        pumpTask?.cancel()
+        player?.stop()
+        engine?.stop()
+        if let stream { stream.queue.async { stream.closeSync() } }
+    }
+}
+
+/// Encrypted clips stream chunk-by-chunk in memory without any plaintext playback file on disk.
 @MainActor @Observable
 final class DiaryPlayback {
-    private var player: AVAudioPlayer?
+    @ObservationIgnored private let resources = PlaybackResources()
+    private var engine: AVAudioEngine? {
+        get { resources.engine }
+        set { resources.engine = newValue }
+    }
+    private var player: AVAudioPlayerNode? {
+        get { resources.player }
+        set { resources.player = newValue }
+    }
+    private var stream: AudioStreamDecoder? {
+        get { resources.stream }
+        set { resources.stream = newValue }
+    }
+    private var pauseRetention: Task<Void, Never>? {
+        get { resources.pauseRetention }
+        set { resources.pauseRetention = newValue }
+    }
+    private var seekTask: Task<Void, Never>? {
+        get { resources.seekTask }
+        set { resources.seekTask = newValue }
+    }
+    private var pumpTask: Task<Void, Never>? {
+        get { resources.pumpTask }
+        set { resources.pumpTask = newValue }
+    }
+    private var streamFileID: UUID?
+    private var streamVaultDirectory: URL?
+    private var streamGeneration: UInt64 = 0
+    private weak var streamSession: VaultSession?
+    private var opening = false
+    private var memoryLimited = false
+    private var baseFrame: Int64 = 0
+    private var totalFrames: Int64 = 0
+    private var inFlight = 0
+    private var reachedEOF = false
+    private var pumping = false
+
     var fileID: UUID?
     var playing = false
     var progress = 0.0
+    var failedFileID: UUID?
 
-    func toggle(_ file: MediaFile, in vault: MediaVault, fraction: Double) throws {
-        if playing && fileID == file.id {
+    init() {
+        let center = NotificationCenter.default
+        resources.observers.append(center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
+                                                      object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.handleMemoryWarning() }
+        })
+        resources.observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification,
+                                                      object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.memoryLimited = false
+                self?.applyCacheBudget()
+            }
+        })
+        resources.observers.append(center.addObserver(forName: .NSProcessInfoPowerStateDidChange,
+                                                      object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.applyCacheBudget() }
+        })
+        resources.observers.append(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification,
+                                                      object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.applyCacheBudget() }
+        })
+        resources.observers.append(center.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+                                                      object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.stop() }
+        })
+    }
+
+    var cachedBufferBytes: Int { stream?.cachedBytes ?? 0 }
+    var canPause: Bool { playing || opening }
+
+    private var desiredChunkLimit: Int {
+        let info = ProcessInfo.processInfo
+        return (memoryLimited || info.isLowPowerModeEnabled || info.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue) ? 1 : 3
+    }
+
+    private func handleMemoryWarning() {
+        memoryLimited = true
+        if playing || opening {
+            applyCacheBudget()
+        } else {
+            stopEngine()
+            releaseStream()
+        }
+    }
+
+    private func applyCacheBudget() {
+        stream?.setCacheLimit(desiredChunkLimit)
+    }
+
+    func toggle(_ file: MediaFile, in vault: MediaVault, fraction: Double) async throws {
+        if canPause && fileID == file.id {
             pause()
             return
         }
-        stop()
+        let reuse = !opening && stream != nil && streamFileID == file.id &&
+            streamVaultDirectory == vault.directory && streamSession === vault.session
+        if !reuse { stop() }
+        pauseRetention?.cancel()
+        pauseRetention = nil
+        failedFileID = nil
+        streamGeneration &+= 1
+        let gen = streamGeneration
+        let targetFraction = min(1, max(0, fraction >= 1 ? 0 : fraction))
+        opening = true
+        fileID = file.id
+        progress = targetFraction
         do {
-            let session = AVAudioSession.sharedInstance()
-            let loaded: AVAudioPlayer
-            if try vault.session.read() == nil {
-                loaded = try AVAudioPlayer(contentsOf: vault.url(for: file))
+            try Task.checkCancellation()
+            _ = try vault.session.read()
+            let decoder: AudioStreamDecoder
+            if let existing = stream {
+                decoder = existing
             } else {
-                loaded = try AVAudioPlayer(data: vault.load(file))
+                let limit = desiredChunkLimit
+                decoder = try await withCheckedThrowingContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        do {
+                            continuation.resume(returning: try AudioStreamDecoder(file: file, in: vault, maxCachedChunks: limit))
+                        } catch { continuation.resume(throwing: error) }
+                    }
+                }
+                guard gen == streamGeneration else {
+                    decoder.queue.async { decoder.closeSync() }
+                    throw CancellationError()
+                }
+                stream = decoder
+                streamFileID = file.id
+                streamVaultDirectory = vault.directory
+                streamSession = vault.session
             }
-            player = loaded
+            decoder.setCacheLimit(desiredChunkLimit)
+            totalFrames = decoder.totalFrames
+            // A drag can finish while the decoder opens or primes. Keep
+            // the decoder and schedule only the last requested position.
+            var startFrame: Int64
+            var initialBuffers: (buffers: [AVAudioPCMBuffer], eof: Bool)
+            repeat {
+                try Task.checkCancellation()
+                startFrame = Int64((progress * Double(totalFrames)).rounded())
+                initialBuffers = try await decoder.prime(at: startFrame)
+                guard gen == streamGeneration else { throw CancellationError() }
+                try Task.checkCancellation()
+            } while startFrame != Int64((progress * Double(totalFrames)).rounded())
+            _ = try vault.session.read()
+            opening = false
+            let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
-            progress = fraction >= 1 ? 0 : fraction
-            loaded.currentTime = progress * loaded.duration
-            guard loaded.play() else { throw CocoaError(.fileReadCorruptFile) }
-            fileID = file.id
+            try ensureEngine(format: decoder.clientFormat)
+            player?.stop()
+            baseFrame = startFrame
+            progress = totalFrames > 0 ? Double(startFrame) / Double(totalFrames) : targetFraction
+            inFlight = 0
+            reachedEOF = initialBuffers.eof
+            for buf in initialBuffers.buffers {
+                schedule(buf, generation: gen)
+            }
+            if initialBuffers.buffers.isEmpty {
+                stop()
+                return
+            }
+            if engine?.isRunning != true { try engine?.start() }
+            player?.play()
             playing = true
         } catch {
+            guard gen == streamGeneration else { throw CancellationError() }
             stop()
             throw error
         }
     }
 
     func seek(to fraction: Double) {
-        progress = fraction
-        if let player { player.currentTime = fraction * player.duration }
-    }
+        let clamped = min(1, max(0, fraction))
+        progress = clamped
+        guard !opening, totalFrames > 0 else { return }
+        baseFrame = Int64((clamped * Double(totalFrames)).rounded())
+        guard playing, let decoder = stream else { return }
 
-    func followPlayback() async {
-        while playing, !Task.isCancelled, let player {
-            guard player.isPlaying else { stop(); return }
-            progress = player.currentTime / max(0.1, player.duration)
-            try? await Task.sleep(for: .milliseconds(100))
+        seekTask?.cancel()
+        pumpTask?.cancel()
+        pumping = false
+        streamGeneration &+= 1
+        let gen = streamGeneration
+        player?.stop()
+        inFlight = 0
+        reachedEOF = false
+        let target = baseFrame
+        seekTask = Task { [weak self, decoder] in
+            do {
+                try Task.checkCancellation()
+                let initial = try await decoder.prime(at: target)
+                guard !Task.isCancelled, let self, gen == self.streamGeneration, self.playing else { return }
+                self.reachedEOF = initial.eof
+                for buf in initial.buffers { self.schedule(buf, generation: gen) }
+                if initial.buffers.isEmpty {
+                    self.stop()
+                } else {
+                    self.player?.play()
+                }
+            } catch {
+                guard let self, gen == self.streamGeneration else { return }
+                self.reportFailure()
+            }
         }
     }
 
-    // Resuming opens the file afresh. Keep the position, not the decoder or audio session.
+    func followPlayback() async {
+        while playing, !Task.isCancelled {
+            updateProgressFromNode()
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    // Retain the opened stream briefly on pause so dragging and resuming avoid reopening or re-reading.
     func pause() {
-        guard let player else { return }
-        if player.duration > 0 { progress = player.currentTime / player.duration }
-        player.stop()
-        self.player = nil
+        if opening { stop(); return }
+        guard playing else { return }
+        updateProgressFromNode()
+        seekTask?.cancel()
+        seekTask = nil
+        pumpTask?.cancel()
+        pumpTask = nil
+        pumping = false
+        streamGeneration &+= 1
+        player?.stop()
+        inFlight = 0
         playing = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        schedulePauseRetention()
+    }
+
+    private func reportFailure() {
+        let id = fileID
+        stop()
+        failedFileID = id
     }
 
     func stop() {
-        pause()
+        let wasActive = playing || engine != nil
+        opening = false
+        failedFileID = nil
+        streamGeneration &+= 1
+        pauseRetention?.cancel()
+        pauseRetention = nil
+        seekTask?.cancel()
+        seekTask = nil
+        pumpTask?.cancel()
+        pumpTask = nil
+        stopEngine()
+        releaseStream()
+        playing = false
         progress = 0
+        baseFrame = 0
+        totalFrames = 0
+        inFlight = 0
+        reachedEOF = false
+        pumping = false
         fileID = nil
+        if wasActive { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+    }
+
+    private func updateProgressFromNode() {
+        guard playing, totalFrames > 0,
+              let node = player,
+              let nodeTime = node.lastRenderTime,
+              let playerTime = node.playerTime(forNodeTime: nodeTime) else { return }
+        let current = baseFrame + max(0, playerTime.sampleTime)
+        progress = min(1, max(0, Double(current) / Double(totalFrames)))
+    }
+
+    private func ensureEngine(format: AVAudioFormat) throws {
+        if let engine, let player, player.outputFormat(forBus: 0) == format {
+            _ = engine
+            return
+        }
+        stopEngine()
+        let nextEngine = AVAudioEngine()
+        let nextPlayer = AVAudioPlayerNode()
+        nextEngine.attach(nextPlayer)
+        nextEngine.connect(nextPlayer, to: nextEngine.mainMixerNode, format: format)
+        nextEngine.prepare()
+        engine = nextEngine
+        player = nextPlayer
+    }
+
+    private func stopEngine() {
+        player?.stop()
+        engine?.stop()
+        engine = nil
+        player = nil
+    }
+
+    private func releaseStream() {
+        if let current = stream {
+            stream = nil
+            current.queue.async { current.closeSync() }
+        }
+        streamFileID = nil
+        streamVaultDirectory = nil
+        streamSession = nil
+    }
+
+    private func schedulePauseRetention() {
+        pauseRetention?.cancel()
+        pauseRetention = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            guard let self, !self.playing else { return }
+            self.releaseStream()
+        }
+    }
+
+    private func schedule(_ buffer: AVAudioPCMBuffer, generation: UInt64) {
+        guard let player else { return }
+        inFlight += 1
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.bufferPlayed(generation: generation)
+            }
+        }
+    }
+
+    private func bufferPlayed(generation: UInt64) {
+        guard generation == streamGeneration, playing else { return }
+        inFlight = max(0, inFlight - 1)
+        if reachedEOF {
+            if inFlight == 0 { stop() }
+            return
+        }
+        pumpIfNeeded(generation: generation)
+    }
+
+    private func pumpIfNeeded(generation: UInt64) {
+        guard !pumping, generation == streamGeneration, playing, !reachedEOF, inFlight < 3, let decoder = stream else { return }
+        pumping = true
+        pumpTask = Task { [weak self, decoder] in
+            defer {
+                if let self, generation == self.streamGeneration { self.pumping = false }
+            }
+            while let self, !Task.isCancelled, generation == self.streamGeneration, self.playing,
+                  !self.reachedEOF, self.inFlight < 3 {
+                do {
+                    let next: AVAudioPCMBuffer? = try await withCheckedThrowingContinuation { continuation in
+                        decoder.queue.async {
+                            do {
+                                continuation.resume(returning: try decoder.readBuffer())
+                            } catch {
+                                continuation.resume(throwing: error)
+                            }
+                        }
+                    }
+                    guard !Task.isCancelled, generation == self.streamGeneration, self.playing else { return }
+                    if let next {
+                        self.schedule(next, generation: generation)
+                    } else {
+                        self.reachedEOF = true
+                        if self.inFlight == 0 { self.stop() }
+                        return
+                    }
+                } catch {
+                    if generation == self.streamGeneration {
+                        self.reportFailure()
+                    }
+                    return
+                }
+            }
+        }
     }
 }
 
@@ -152,17 +682,20 @@ struct DiaryAudioClip: View {
     var body: some View {
         HStack(spacing: 10) {
             Button {
-                do { try deck.toggle(file, in: vault, fraction: fraction) }
-                catch { failed = true }
+                Task {
+                    do { try await deck.toggle(file, in: vault, fraction: fraction) }
+                    catch is CancellationError { }
+                    catch { failed = true }
+                }
             } label: {
-                Image(systemName: active && deck.playing ? "pause.fill" : "play.fill")
+                Image(systemName: active && deck.canPause ? "pause.fill" : "play.fill")
                     .font(.system(size: 15))
                     .foregroundStyle(Color(uiColor: InkTone.gold.color))
                     .frame(width: 44, height: 44)
                     .contentShape(Circle())
             }
             .buttonStyle(PaperTapStyle())
-            .accessibilityLabel(active && deck.playing ? "暂停" : "播放录音")
+            .accessibilityLabel(active && deck.canPause ? "暂停" : "播放录音")
             .accessibilityIdentifier("audio.play")
             GeometryReader { frame in
                 Waveform(levels: file.waveform, progress: fraction)
@@ -186,6 +719,12 @@ struct DiaryAudioClip: View {
                 .foregroundStyle(.primary.opacity(0.65))
         }
         .onChange(of: active) { _, isActive in if !isActive { position = 0 } }
+        .onChange(of: deck.failedFileID) { _, id in
+            if id == file.id {
+                failed = true
+                deck.failedFileID = nil
+            }
+        }
         .alert("录音暂时无法播放", isPresented: $failed) { Button("好") {} }
     }
 
@@ -231,7 +770,8 @@ struct RecordSheet: View {
     @State private var elapsed: TimeInterval = 0
     @State private var recording = false
     @State private var pendingStart = false
-    @State private var message: String?
+    private static let permissionNotice = "请在系统设置中允许访问麦克风。"
+    @State private var message: String? = AVAudioApplication.shared.recordPermission == .denied ? permissionNotice : nil
 
     private var active: Bool { phase == .active && lock?.covered != true }
 
@@ -258,32 +798,38 @@ struct RecordSheet: View {
                 .accessibilityIdentifier("record.save")
                 .disabled(elapsed < 0.1)
             }
-            if let message {
-                Text(message).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            } else {
-                Waveform(levels: levels.peaks, progress: 1).frame(height: 48)
-                Button {
-                    if recording { pause() }
-                    else { resume() }
-                } label: {
-                    Image(systemName: recording ? "pause.fill" : "mic.fill")
-                        .frame(width: 50, height: 50)
-                        .glassEffect(.regular.interactive(), in: Circle())
+            VStack(spacing: 18) {
+                if let message {
+                    Text(message).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                } else {
+                    Waveform(levels: levels.peaks, progress: 1).frame(height: 48)
+                    Button {
+                        if recording { pause() }
+                        else { resume() }
+                    } label: {
+                        Image(systemName: recording ? "pause.fill" : "mic.fill")
+                            .frame(width: 50, height: 50)
+                            .glassEffect(.regular.interactive(), in: Circle())
+                    }
+                    .accessibilityLabel(recording ? "暂停录音" : "继续录音")
+                    .accessibilityIdentifier("record.pause")
+                    .disabled(recorder == nil)
                 }
-                .accessibilityLabel(recording ? "暂停录音" : "继续录音")
-                .accessibilityIdentifier("record.pause")
-                .disabled(recorder == nil)
             }
+            // Keep the timer and actions at the same height after a denial.
+            .frame(minHeight: 48 + 18 + 50)
+            .animation(.easeOut(duration: 0.14), value: message != nil)
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 28)
         .presentationDetents([.height(246)])
         .interactiveDismissDisabled(start != nil)
         .task {
+            guard message == nil else { return }
             let granted = await AVAudioApplication.requestRecordPermission()
             guard !Task.isCancelled else { return }
             guard granted else {
-                message = "请在系统设置中允许访问麦克风。"
+                message = Self.permissionNotice
                 return
             }
             pendingStart = true

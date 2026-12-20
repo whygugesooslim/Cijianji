@@ -1,9 +1,14 @@
 import SwiftUI
 
-enum HomePanel { case themes, search }
+enum HomePanel { case themes(ScenePortraits), search }
 
 private enum Destination: Hashable {
-    case settings, fonts, lock, backup, export
+    case settings, fonts, lock, backup, export, storage(LibraryUsage)
+}
+
+extension EnvironmentValues {
+    @Entry var measuringDrawer = false
+    @Entry var drawerHasKeyboard = false
 }
 
 private let panelSurface = Color(uiColor: WritingInk.pair(0xf6f4f1, 0.069, 0.081, 0.10))
@@ -24,8 +29,12 @@ struct HomePanels: View {
     @Binding var panel: HomePanel?
     @Binding var fingerGlow: Bool
     let book: Notebook
+    let readyTheme: SkyTheme?
+    @Environment(ThemePreferences.self) private var themes
+    @State private var pendingDismiss: SkyTheme?
     @State private var busy = false
     @State private var closing = false
+    @State private var openingResult: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -34,9 +43,10 @@ struct HomePanels: View {
             ZStack(alignment: .bottom) {
                 if let panel {
                     switch panel {
-                    case .themes:
-                        ThemePanel(fingerGlow: $fingerGlow, book: book, busy: $busy,
+                    case .themes(let portraits):
+                        ThemePanel(fingerGlow: $fingerGlow, book: book, portraits: portraits, busy: $busy,
                                    size: box.size, dismiss: dismiss)
+                            .onAppear { DiaryImages.trim(keeping: [], aggressive: true) }
                             .transition(.opacity)
                     case .search:
                         Color.black.opacity(0.32)
@@ -45,9 +55,17 @@ struct HomePanels: View {
                             .onTapGesture { dismiss() }
                             .accessibilityHidden(true)
                             .transition(.opacity)
-                        SearchPanel(store: book.store, size: box.size, dismiss: dismiss) { result in
-                            dismiss()
-                            book.perform { try await book.read(result.id, late: result.late) }
+                        SearchPanel(store: book.store, revision: book.libraryRevision, size: box.size,
+                                    dismiss: dismiss, cancelOpen: cancelOpen) { result in
+                            cancelOpen()
+                            openingResult = Task {
+                                do {
+                                    try await book.read(result.id, late: result.late)
+                                    guard !Task.isCancelled else { return }
+                                    dismiss()
+                                } catch is CancellationError { }
+                                catch { if !Task.isCancelled { book.notice = error.localizedDescription } }
+                            }
                         }
                         .transition(entry)
                     }
@@ -63,12 +81,30 @@ struct HomePanels: View {
             }
         }
         .allowsHitTesting(panel != nil || closing)
+        .onDisappear(perform: cancelOpen)
+        .onChange(of: readyTheme) { _, painted in
+            if let pendingDismiss, pendingDismiss == painted, case .themes = panel { dismiss() }
+        }
+        .onChange(of: themes.current) { _, current in
+            if pendingDismiss != current { pendingDismiss = nil }
+        }
+    }
+
+    private func cancelOpen() {
+        openingResult?.cancel()
+        openingResult = nil
     }
 
     private var slide: Animation { reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.36) }
 
     private func dismiss() {
         guard !busy, !closing, panel != nil else { return }
+        if case .themes = panel, let theme = themes.current, theme != readyTheme {
+            pendingDismiss = theme
+            return
+        }
+        pendingDismiss = nil
+        cancelOpen()
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         closing = true
         withAnimation(slide, completionCriteria: .removed) {
@@ -82,6 +118,8 @@ private struct BottomDrawer<Content: View>: View {
     let preferredHeight: CGFloat
     var compactLimit: CGFloat?
     var handleTarget: CGFloat = 48
+    var shortReveal = false
+    var preserveFormHeight = false
     var busy = false
     let dismiss: () -> Void
     let escape: () -> Void
@@ -89,20 +127,29 @@ private struct BottomDrawer<Content: View>: View {
 
     @State private var expanded = false
     @State private var unobscuredHeight: CGFloat = 0
+    @State private var restingHeight: CGFloat = 0
     @GestureState private var drag: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        let natural = min(size.height, preferredHeight)
+        // Keep the form's original footprint when its inner spacing contracts.
+        // A password bar can appear after focus moves to the second field.
+        let editing = preserveFormHeight && size.height < unobscuredHeight
+        let requested = editing ? max(restingHeight, preferredHeight) : preferredHeight
+        let natural = min(size.height, requested)
         let fitted = typeSize.isAccessibilitySize ? natural : min(natural, compactLimit ?? natural)
         let height = expanded ? natural : fitted
+        // A single line should clear the keyboard early, then settle gently.
+        // Longer moves keep the original spring and its interruption behavior.
+        let resize = shortReveal ? Animation.timingCurve(0.24, 0.92, 0.3, 1, duration: 0.15) : .smooth(duration: 0.42)
         let stretch = reduceMotion ? 0 : min(12, max(0, -drag * 0.09))
         let ceiling = min(size.height, natural + stretch)
         let rim = UnevenRoundedRectangle(topLeadingRadius: 34, topTrailingRadius: 34)
         VStack(spacing: 0) {
             DrawerHandle()
             content()
+                .environment(\.drawerHasKeyboard, editing)
         }
         .frame(maxWidth: .infinity)
         .frame(height: min(ceiling, max(fitted, height - drag)), alignment: .top)
@@ -121,10 +168,13 @@ private struct BottomDrawer<Content: View>: View {
         }
         .allowsHitTesting(!busy)
         .offset(y: max(0, drag - (height - fitted)))
-        .animation(reduceMotion ? nil : .smooth(duration: 0.42), value: height)
+        .animation(reduceMotion ? nil : resize, value: editing ? requested : height)
         .animation(reduceMotion || drag != 0 ? nil : .smooth(duration: 0.23), value: drag == 0)
         .onChange(of: size.height, initial: true) { _, available in
             if available > unobscuredHeight { unobscuredHeight = available }
+        }
+        .onChange(of: preferredHeight, initial: true) { _, value in
+            if preserveFormHeight && !editing { restingHeight = value }
         }
         .onChange(of: natural > fitted) { _, canExpand in
             if !canExpand { expanded = false }
@@ -146,25 +196,68 @@ private struct BottomDrawer<Content: View>: View {
     }
 }
 
+// Switching two secure fields can drop the password bar from the reported
+// keyboard frame and put it straight back, with zero animation. Reserve its
+// space only for that exact resize. Use a delta, never a screen-space origin.
+struct CredentialKeyboard {
+    private var held: (size: CGSize, expectedHeight: CGFloat)?
+
+    mutating func change(from begin: CGRect, to end: CGRect, duration: Double, available: CGSize) {
+        guard duration == 0, begin.minX == end.minX, begin.width == end.width,
+              begin.maxY == end.maxY, end.height > 0 else {
+            held = nil
+            return
+        }
+        let drop = begin.height - end.height
+        guard drop != 0 else { return }
+        // A change larger than a single control row is a different layout,
+        // for example when a hardware keyboard is connected.
+        held = drop > 0 && drop <= 44 ? (available, available.height + drop) : nil
+    }
+
+    func fit(_ size: CGSize) -> CGSize {
+        guard let held, size.width == held.size.width,
+              abs(size.height - held.expectedHeight) < 0.5 else { return size }
+        return held.size
+    }
+}
+
 private struct ThemePanel: View {
     @Environment(ThemePreferences.self) private var preferences
     @Binding var fingerGlow: Bool
     let book: Notebook
+    let portraits: ScenePortraits
     @Binding var busy: Bool
     let size: CGSize
     let dismiss: () -> Void
 
     @State private var inSettings = false
+    @State private var keyboard = CredentialKeyboard()
     @State private var path = [Destination]()
     @State private var sizes: [Destination: CGFloat] = [:]
+    @State private var initialSizes: [Destination: CGFloat] = [:]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.diaryResourcesLimited) private var limited
+    @Environment(PrivacyLock.self) private var lock
+
+    // Keep only heights. Measure a single lightweight form at a time, while
+    // its parent is visible. The empty storage form never scans the library.
+    private var measurement: Destination? {
+        guard path.isEmpty, !busy, !lock.covered else { return nil }
+        guard !limited else { return nil }
+        let candidates: [Destination] = inSettings ? [.lock, .fonts, .backup, .export, .storage(LibraryUsage())] : [.settings]
+        return candidates.first { initialSizes[$0] == nil }
+    }
 
     var body: some View {
-        let settingsHeight = min(size.height, (sizes[.settings] ?? 0) + handleHeight)
+        let available = keyboard.fit(size)
+        let settingsHeight = min(available.height, (sizes[.settings] ?? initialSizes[.settings] ?? 0) + handleHeight)
         let limit = path.last == .export ? max(560, settingsHeight) : nil
         ZStack(alignment: .bottom) {
             // Keep the preview mounted when the settings drawer is open.
-            ThemeSelector(initial: preferences.current ?? .nebula, first: false, paused: inSettings,
+            ThemeSelector(initial: preferences.current ?? .nebula, first: false, portraits: portraits,
+                          controlsHidden: inSettings,
                           settings: { withAnimation(slide) { inSettings = true } },
                           dismiss: dismiss, apply: preferences.choose)
                 .allowsHitTesting(!inSettings)
@@ -175,18 +268,47 @@ private struct ThemePanel: View {
                     .contentShape(Rectangle())
                     .onTapGesture { closeSettings() }
                     .accessibilityHidden(true)
+                    .zIndex(1)
                     .transition(.opacity)
-                BottomDrawer(size: size, preferredHeight: contentHeight, compactLimit: limit,
-                             busy: busy, dismiss: closeSettings, escape: back) {
+                BottomDrawer(size: available, preferredHeight: contentHeight, compactLimit: limit,
+                             preserveFormHeight: path.last == .lock, busy: busy, dismiss: closeSettings, escape: back) {
                     SettingsHost(content: settings)
                         .frame(minHeight: max(0, settingsHeight - handleHeight), alignment: .top)
                 }
+                .padding(.bottom, size.height - available.height)
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+                    guard path.last == .backup || path.last == .lock,
+                          let info = note.userInfo,
+                          let begin = info[UIResponder.keyboardFrameBeginUserInfoKey] as? CGRect,
+                          let end = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+                          let duration = info[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double else { return }
+                    keyboard.change(from: begin, to: end, duration: duration, available: size)
+                }
+                // A removing sibling at the default Z position would slip
+                // behind the opaque sky on its first frame.
+                .zIndex(2)
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom))
             }
         }
+        .background {
+            if let screen = measurement {
+                SettingsHost(content: NavigationStack { page(screen, measuring: true) })
+                    .environment(\.measuringDrawer, true)
+                    .id(screen)
+                    .frame(width: size.width, height: size.height)
+                    .frame(width: 0, height: 0).clipped()
+                    .allowsHitTesting(false).accessibilityHidden(true)
+                    .transaction { $0.disablesAnimations = true }
+            }
+        }
         .onChange(of: path) { _, current in
+            keyboard = CredentialKeyboard()
             sizes = sizes.filter { $0.key == .settings || current.contains($0.key) }
         }
+        .onChange(of: size.width) { initialSizes.removeAll(); keyboard = CredentialKeyboard() }
+        .onChange(of: typeSize) { initialSizes.removeAll() }
+        .onChange(of: lock.enabled) { initialSizes[.lock] = nil }
+        .onChange(of: book.days.isEmpty) { initialSizes[.export] = nil }
     }
 
     private var slide: Animation {
@@ -223,14 +345,20 @@ private struct ThemePanel: View {
     }
 
     private var contentHeight: CGFloat {
-        if let measured = sizes[path.last ?? .settings] ?? sizes[.settings] { return measured + handleHeight }
+        let target = path.last ?? .settings
+        let template: Destination
+        if case .storage = target { template = .storage(LibraryUsage()) } else { template = target }
+        if let measured = sizes[target] ?? initialSizes[template] ?? sizes[.settings] ?? initialSizes[.settings] {
+            return measured + handleHeight
+        }
         return min(size.height, 565)
     }
 
-    private func page(_ screen: Destination) -> some View {
+    private func page(_ screen: Destination, measuring: Bool = false) -> some View {
         Group {
             switch screen {
-            case .settings: SettingsPanel(book: book, fingerGlow: $fingerGlow)
+            case .settings: SettingsPanel(book: book, fingerGlow: $fingerGlow) { path.append(.storage($0)) }
+            case .storage(let usage): StoragePanel(usage: usage)
             case .fonts: FontPanel()
             case .lock: LockSettingsView()
             case .backup: BackupPanel(book: book, busy: $busy)
@@ -247,7 +375,13 @@ private struct ThemePanel: View {
             guard geometry.contentInsets.top > 0, geometry.contentSize.height > 0 else { return 0 }
             return ceil(geometry.contentSize.height + geometry.contentInsets.top)
         } action: { _, measured in
-            if measured > 0 { sizes[screen] = measured }
+            guard measured > 0 else { return }
+            if measuring {
+                guard measurement == screen else { return }
+                initialSizes[screen] = measured
+            } else if screen == .settings || path.contains(screen) {
+                sizes[screen] = measured
+            }
         }
     }
 }
@@ -267,11 +401,15 @@ private struct SettingsHost<Content: View>: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> Controller {
         let host = Controller(rootView: AnyView(content.environment(\.self, context.environment)))
         host.safeAreaRegions = []
+        host.overrideUserInterfaceStyle = context.environment.colorScheme == .dark ? .dark : .light
         host.view.backgroundColor = .clear
         return host
     }
 
     func updateUIViewController(_ host: Controller, context: Context) {
+        // Secure fields borrow their keyboard style from the UIKit host.
+        let style: UIUserInterfaceStyle = context.environment.colorScheme == .dark ? .dark : .light
+        if host.overrideUserInterfaceStyle != style { host.overrideUserInterfaceStyle = style }
         host.rootView = AnyView(content.environment(\.self, context.environment))
     }
 }
@@ -279,6 +417,10 @@ private struct SettingsHost<Content: View>: UIViewControllerRepresentable {
 private struct SettingsPanel: View {
     let book: Notebook
     @Binding var fingerGlow: Bool
+    let showStorage: (LibraryUsage) -> Void
+    @State private var inspecting = false
+    @State private var showInspectionHint = false
+    @Environment(\.measuringDrawer) private var measuring
     @AppStorage(JournalFace.preference) private var face = JournalFace.defaultFace
     @Environment(PrivacyLock.self) private var lock
     @Environment(ThemePreferences.self) private var themes
@@ -314,12 +456,12 @@ private struct SettingsPanel: View {
                     guard let id = book.sync.account else { return }
                     Task {
                         await book.sync.choose(state, for: id)
-                        if state { await book.updateCloud() }
+                        if state { await book.updateCloud(manual: true) }
                     }
                 }))
                 .disabled(book.sync.account == nil || book.sync.running || book.sync.invitation != nil)
                 if book.sync.enabled {
-                    Button { Task { await book.updateCloud() } } label: {
+                    Button { Task { await book.updateCloud(manual: true) } } label: {
                         HStack {
                             Text("现在同步")
                             Spacer()
@@ -331,12 +473,46 @@ private struct SettingsPanel: View {
             } footer: {
                 if book.sync.invitation != nil { Text("请先回到首页确认当前 iCloud 账号。") }
                 else if let message = book.sync.message { Text(message) }
+                if book.sync.limited && book.sync.enabled { Text("已暂停自动同步，仍可点按“现在同步”。") }
             }
             Section {
                 NavigationLink("加密备份与恢复", value: Destination.backup)
                     .accessibilityIdentifier("settings.backup")
                 NavigationLink("导出日记", value: Destination.export)
                     .accessibilityIdentifier("settings.export")
+                Button { inspecting.toggle() } label: {
+                    HStack {
+                        Text("本机储存空间")
+                        Spacer()
+                        if inspecting && showInspectionHint {
+                            Text("正在统计，轻点取消").font(.footnote).foregroundStyle(.secondary)
+                        } else {
+                            Image(systemName: "chevron.forward").font(.footnote.bold()).foregroundStyle(.tertiary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("settings.storage")
+                .task(id: inspecting) {
+                    showInspectionHint = false
+                    guard inspecting else { return }
+                    do { try await Task.sleep(for: .milliseconds(230)) } catch { return }
+                    showInspectionHint = true
+                }
+                .task(id: inspecting) {
+                    guard inspecting else { return }
+                    defer { if !Task.isCancelled { inspecting = false } }
+                    do {
+                        let usage = try await book.store.storageUsage()
+                        guard !Task.isCancelled, !lock.covered else { return }
+                        showStorage(usage)
+                    } catch {
+                        if !Task.isCancelled { book.notice = error.localizedDescription }
+                    }
+                }
+                .onChange(of: lock.covered) { _, covered in if covered { inspecting = false } }
+                .onDisappear { inspecting = false }
             } footer: {
                 if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
                     Text(verbatim: "\(DiaryApp.displayName)　\(version)")
@@ -347,7 +523,44 @@ private struct SettingsPanel: View {
         }
         .navigationTitle("设置")
         .navigationBarTitleDisplayMode(.inline)
-        .task(priority: .utility) { await JournalFace.prepare([.kai, .song]) }
+        .task(priority: .utility) {
+            if !measuring { await JournalFace.prepare([.kai, .song]) }
+        }
+    }
+}
+
+private struct StoragePanel: View {
+    let usage: LibraryUsage
+    @State private var memory = DiaryImages.cachedBytes
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("正文和索引", value: LibraryUsage.label(usage.journal))
+                LabeledContent("照片", value: LibraryUsage.label(usage.photos))
+                LabeledContent("录音", value: LibraryUsage.label(usage.recordings))
+                LabeledContent("手绘", value: LibraryUsage.label(usage.drawings))
+                if usage.other > 0 { LabeledContent("其他附件", value: LibraryUsage.label(usage.other)) }
+                LabeledContent("合计", value: LibraryUsage.label(usage.total))
+                    .accessibilityIdentifier("storage.total")
+            } footer: {
+                Text("按本机文件大小统计，包含加密开销。多处引用的同一份原件只计算一次。")
+                if usage.missing > 0 { Text("有 \(usage.missing) 份附件在本机找不到，未计入合计。") }
+            }
+            Section {
+                LabeledContent("阅读图片缓存", value: LibraryUsage.label(UInt64(memory)))
+                if memory > 0 {
+                    Button("清除图片缓存") {
+                        DiaryImages.purgeAll()
+                        memory = DiaryImages.cachedBytes
+                    }
+                }
+            } footer: {
+                Text("图片缓存仅占用运行内存，离开阅读页后会逐步释放。原件保留在本机，离线也能查看。")
+            }
+        }
+        .navigationTitle("本机储存空间")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -389,9 +602,16 @@ private struct FontPanel: View {
 }
 
 private struct SearchPanel: View {
+    private struct Request: Equatable {
+        let term: String
+        let revision: Int
+    }
+
     let store: JournalStore
+    let revision: Int
     let size: CGSize
     let dismiss: () -> Void
+    let cancelOpen: () -> Void
     let open: (Match) -> Void
     @Environment(\.scenePhase) private var phase
     @Environment(PrivacyLock.self) private var lock
@@ -399,22 +619,29 @@ private struct SearchPanel: View {
     @ScaledMetric(relativeTo: .body) private var inputHeight: CGFloat = 44
     @State private var query = ""
     @State private var composing = false
-    @State private var resolved: String?
+    @State private var firstQuery = true
+    @State private var shortReveal = false
+    @State private var resolved: Request?
     @State private var matches: [Match] = []
     @State private var error: String?
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var activeTerm: String? { phase == .active && !lock.covered && !composing ? term : nil }
+    private var request: Request? {
+        phase == .active && !lock.covered && !composing ? Request(term: term, revision: revision) : nil
+    }
+    private var current: Bool { resolved != nil && resolved == request && !term.isEmpty }
     private var notice: String? {
-        guard resolved != nil, !term.isEmpty else { return nil }
+        guard current else { return nil }
         return error ?? (matches.isEmpty ? "没有找到" : nil)
     }
 
     var body: some View {
         let bar = max(44, inputHeight)
-        let rows = term.isEmpty ? 0 : notice == nil ? matches.count : 1
+        // Retain the last resolved height across edits, including an empty
+        // search. Shrinking to the field and opening again hides the first hit.
+        let rows = term.isEmpty || resolved == nil ? 0 : max(1, matches.count)
         let natural = handleHeight + bar + 16 + rowHeight * CGFloat(rows)
-        BottomDrawer(size: size, preferredHeight: natural, compactLimit: 490, handleTarget: 24,
+        BottomDrawer(size: size, preferredHeight: natural, compactLimit: 490, handleTarget: 24, shortReveal: shortReveal,
                      dismiss: dismiss, escape: dismiss) {
             HStack(spacing: 12) {
                 SearchInput(text: $query, composing: $composing)
@@ -438,7 +665,7 @@ private struct SearchPanel: View {
                             .frame(maxWidth: .infinity, minHeight: rowHeight)
                     } else if !term.isEmpty {
                         ForEach(matches) { match in
-                            Button { open(match) } label: {
+                            Button { if current { open(match) } } label: {
                                 VStack(alignment: .leading, spacing: 7) {
                                     Text(match.id.description)
                                         .font(.custom("Georgia", size: 13, relativeTo: .footnote))
@@ -455,35 +682,49 @@ private struct SearchPanel: View {
                     }
                 }
                 .padding(.horizontal, 22)
+                // Only the drawer travels. Never crossfade thousands of old
+                // rows through a new result or the empty-state message.
+                .transaction { $0.animation = nil }
             }
             .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
             .clipped()
             .scrollBounceBehavior(.basedOnSize)
             .scrollDismissesKeyboard(.interactively)
-            .disabled(composing || resolved != term)
-            .accessibilityHidden(composing || resolved != term)
+            .allowsHitTesting(current)
+            .accessibilityHidden(!current)
         }
-        .task(id: activeTerm) {
-            guard let text = activeTerm else { return }
-            guard !text.isEmpty else {
+        .onChange(of: request) { cancelOpen() }
+        .task(id: request) {
+            guard let target = request else { return }
+            guard !target.term.isEmpty else {
                 matches = []
                 error = nil
                 resolved = nil
+                firstQuery = true
+                shortReveal = false
                 return
             }
             // Keep the previous rows in place during typing, but never open stale results.
             do {
-                try await Task.sleep(for: .milliseconds(80))
-                let found = try await store.matches(text)
-                try Task.checkCancellation()
-                error = nil
-                matches = found
-                resolved = text
+                // An IME or paste can commit a whole word in one edit. Only
+                // the first such edit bypasses coalescing. A continued burst
+                // still cancels stale work and waits for the user to pause.
+                let immediate = firstQuery && !target.term.dropFirst().isEmpty
+                firstQuery = false
+                if !immediate { try await Task.sleep(for: .milliseconds(45)) }
+                for try await found in store.searchResults(target.term) {
+                    guard !Task.isCancelled, target == request else { return }
+                    error = nil
+                    shortReveal = resolved == nil && found.count <= 1
+                    matches = found
+                    resolved = target
+                }
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, target == request, !(error is CancellationError) else { return }
                 self.error = error.localizedDescription
+                shortReveal = resolved == nil
                 matches = []
-                resolved = text
+                resolved = target
             }
         }
     }

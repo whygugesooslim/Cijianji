@@ -1,70 +1,242 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Present Files directly. A second SwiftUI sheet can briefly appear empty
-/// while the system document picker connects to its file provider.
-private struct DestinationPicker: UIViewControllerRepresentable {
-    @Binding var file: TransferFile?
+private enum FileRequest {
+    case export(TransferFile)
+    case restore(UTType)
+}
+
+private enum TransferPhase {
+    case idle, showingProgress, inFiles
+}
+
+struct FilePickerTiming {
+    static let progressDelay = Duration.milliseconds(230)
+    var lastDismissal: ContinuousClock.Instant?
+
+    func preparation(started: ContinuousClock.Instant, now: ContinuousClock.Instant = .now,
+                     loadedAt: ContinuousClock.Instant? = nil, reduced: Bool = false) -> Duration {
+        // viewDidAppear reports presentation, not the first row in Files.
+        let elapsed = now - started
+        let retry = lastDismissal.map { started - $0 < .seconds(30) && elapsed < .seconds(2) } ?? false
+        let estimate = min(retry ? .milliseconds(280) : .seconds(1), max(.zero, elapsed - Self.progressDelay) / 2)
+        // Only a reused document picker can take credit for work before the tap.
+        // The first 50 ms of the 300 ms slide show just the top edge. A fade
+        // exposes the entire grid at once, so never borrow time from it.
+        let prepared = loadedAt.map { max(.zero, started - $0) } ?? .zero
+        let edge: Duration = reduced ? .zero : .milliseconds(50)
+        return max(.zero, estimate - prepared - edge)
+    }
+}
+
+private struct FilePicker: UIViewControllerRepresentable {
+    @Binding var request: FileRequest?
+    @Binding var phase: TransferPhase
+    let anticipatedType: UTType?
+    let didOpen: ((URL) -> Void)?
 
     func makeUIViewController(context: Context) -> Host { Host() }
 
     func updateUIViewController(_ host: Host, context: Context) {
-        guard let file, host.item == nil else { return }
-        host.item = file
-        host.done = { self.file = nil }
-        let picker = UIDocumentPickerViewController(forExporting: [file.file], asCopy: true)
+        guard host.done == nil else { return }
+        let environment = context.environment
+        let style: UIUserInterfaceStyle = environment.colorScheme == .dark ? .dark : .light
+        guard let request else {
+            let allowed = environment.scenePhase == .active && !environment.diaryResourcesLimited
+            host.prepare(allowed ? anticipatedType : nil, style: style)
+            return
+        }
+        let picker: UIDocumentPickerViewController
+        switch request {
+        case let .export(file):
+            host.item = file
+            // Only the disposable result may be moved, never a library file.
+            picker = UIDocumentPickerViewController(forExporting: [file.file], asCopy: false)
+        case let .restore(type):
+            picker = host.prepared(for: type) ?? UIDocumentPickerViewController(forOpeningContentTypes: [type])
+        }
+        let loadedAt = host.standby === picker ? host.loadedAt : nil
+        host.releasePreparation()
+        host.done = { url in
+            self.phase = .idle
+            self.request = nil
+            if case .restore = request, let url { didOpen?(url) }
+        }
+        // The sky determines the window style, but Files belongs to Settings.
+        // Supply its appearance before UIKit loads the first view.
+        picker.overrideUserInterfaceStyle = style
+        if case .export = request { picker.shouldShowFileExtensions = true }
+        host.active = picker
         picker.delegate = host
-        picker.shouldShowFileExtensions = true
-        picker.modalPresentationStyle = .pageSheet
         picker.view.tintColor = .diaryAccent
         picker.presentationController?.delegate = host
-        host.present(picker, animated: true)
+        // Start the real picker as soon as the export exists or Open is tapped.
+        // Leave the drawer live underneath it. Never inspect the provider's views.
+        picker.view.alpha = 0
+        picker.view.accessibilityElementsHidden = true
+        let reduceMotion = environment.accessibilityReduceMotion
+        let started = ContinuousClock.now
+        host.present(picker, animated: true) { [weak host] in
+            guard let host, host.active === picker else { return }
+            let preparation = host.timing.preparation(started: started, loadedAt: loadedAt, reduced: reduceMotion)
+            host.preparation = Task { @MainActor [weak host] in
+                if preparation > .zero {
+                    do { try await Task.sleep(for: preparation) } catch { return }
+                }
+                guard host?.active === picker, let surface = picker.viewIfLoaded else { return }
+                if !reduceMotion {
+                    surface.transform = CGAffineTransform(translationX: 0, y: surface.bounds.height)
+                    surface.alpha = 1
+                }
+                UIView.animate(withDuration: reduceMotion ? 0.14 : 0.3, delay: 0, options: .curveEaseInOut) {
+                    surface.transform = .identity
+                    surface.alpha = 1
+                } completion: { _ in
+                    guard host?.active === picker else { return }
+                    surface.accessibilityElementsHidden = false
+                    // Restore the button only after the sheet covers it.
+                    self.phase = .inFiles
+                    if UIAccessibility.isVoiceOverRunning {
+                        UIAccessibility.post(notification: .screenChanged, argument: nil)
+                    }
+                }
+            }
+        }
     }
 
     static func dismantleUIViewController(_ host: Host, coordinator: ()) {
-        host.item?.discard()
-        host.item = nil
-        host.done = nil
+        host.reset()
     }
 
     final class Host: UIViewController, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+        weak var active: UIDocumentPickerViewController?
+        var timing = FilePickerTiming()
+        var preparation: Task<Void, Never>?
         var item: TransferFile?
-        var done: (() -> Void)?
-        private func finish() {
-            guard let item else { return }
-            self.item = nil
-            done?()
-            done = nil
-            item.discard()
+        var done: ((URL?) -> Void)?
+
+        private var anticipated: UTType?
+        private(set) var standby: UIDocumentPickerViewController?
+        private(set) var loadedAt: ContinuousClock.Instant?
+
+        func prepare(_ type: UTType?, style: UIUserInterfaceStyle) {
+            // A directory picker starts Files without supplying an unfinished
+            // export. Restore can reuse its own picker. Never present the primer.
+            guard type != anticipated else { return }
+            releasePreparation()
+            anticipated = type
+            guard let type else { return }
+            preparation = Task { @MainActor [weak self] in
+                // Let the settings navigation settle. A tap always takes priority.
+                do { try await Task.sleep(for: FilePickerTiming.progressDelay) } catch { return }
+                guard let self, self.done == nil else { return }
+                let picker = UIDocumentPickerViewController(forOpeningContentTypes: [type])
+                picker.overrideUserInterfaceStyle = style
+                picker.loadViewIfNeeded()
+                standby = picker
+                loadedAt = .now
+            }
         }
-        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) { finish() }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish() }
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { finish() }
+
+        func prepared(for type: UTType) -> UIDocumentPickerViewController? {
+            type == anticipated ? standby : nil
+        }
+
+        func releasePreparation() {
+            // A cancelled restore may immediately request the same type again.
+            anticipated = nil
+            preparation?.cancel()
+            preparation = nil
+            standby = nil
+            loadedAt = nil
+        }
+
+        func reset() {
+            releasePreparation()
+            active = nil
+            done = nil
+            // Cancelling an originals export can leave thousands of files.
+            if let item { Task.detached(priority: .utility) { item.discard() } }
+            item = nil
+        }
+
+        private func finish(_ picker: UIViewController, url: URL? = nil) {
+            guard active === picker, let done else { return }
+            timing.lastDismissal = .now
+            reset()
+            done(url)
+        }
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            finish(presentationController.presentedViewController)
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(controller) }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            finish(controller, url: urls.first)
+        }
+    }
+}
+
+private struct TransferRing: ProgressViewStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        if let fraction = configuration.fractionCompleted, fraction > 0 {
+            Circle()
+                .stroke(.primary.opacity(0.16), lineWidth: 2.5)
+                .overlay {
+                    Circle().trim(from: 0, to: fraction)
+                        .stroke(.primary, style: .init(lineWidth: 2.5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
+                // One last unit belongs to the move or database commit.
+                .accessibilityValue(fraction.formatted(.percent.precision(.fractionLength(0)).rounded(rule: .down)))
+        } else {
+            ProgressView().progressViewStyle(.circular)
+        }
+    }
+}
+
+private struct TransferIndicator: View {
+    let waiting: Bool
+    let progress: Progress
+
+    var body: some View {
+        Group {
+            if waiting { ProgressView().accessibilityLabel("正在打开文件") }
+            else { ProgressView(progress).progressViewStyle(TransferRing()).accessibilityLabel("处理进度") }
+        }
+        .frame(width: 20, height: 20)
+        .accessibilityIdentifier("transfer.progress")
+        .transition(.opacity)
     }
 }
 
 private struct TransferProgress: ViewModifier {
     let busy: Bool
-    @Binding var file: TransferFile?
+    @Binding var phase: TransferPhase
+    @Binding var request: FileRequest?
     @Binding var message: String?
-    @State private var showProgress = false
+    let anticipatedType: UTType?
+    var didOpen: ((URL) -> Void)? = nil
+    @Environment(\.measuringDrawer) private var measuring
 
     func body(content: Content) -> some View {
+        let active = busy || (request != nil && phase != .inFiles)
         content
-            .allowsHitTesting(!busy)
+            .allowsHitTesting(!busy && request == nil)
             .interactiveDismissDisabled(busy)
-            .overlay {
-                if busy && showProgress {
-                    ProgressView().padding(20).glassEffect(in: Circle())
+            .task(id: active) {
+                guard active else {
+                    if phase == .showingProgress { phase = .idle }
+                    return
+                }
+                do { try await Task.sleep(for: FilePickerTiming.progressDelay) } catch { return }
+                if phase == .idle { phase = .showingProgress }
+            }
+            .background {
+                if !measuring {
+                    FilePicker(request: $request, phase: $phase, anticipatedType: busy ? nil : anticipatedType, didOpen: didOpen)
+                        .frame(width: 0, height: 0)
                 }
             }
-            .task(id: busy) {
-                showProgress = false
-                guard busy else { return }
-                do { try await Task.sleep(for: .milliseconds(230)) } catch { return }
-                showProgress = true
-            }
-            .background { DestinationPicker(file: $file).frame(width: 0, height: 0) }
             .alert(DiaryApp.displayName, isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
                 Button("好") {}
             } message: { Text(message ?? "") }
@@ -78,10 +250,11 @@ struct BackupPanel: View {
     private let backupType = UTType(exportedAs: (Bundle.main.bundleIdentifier ?? "app.diary.local") + ".backup",
                                     conformingTo: .data)
     @State private var restoring = false
-    @State private var picking = false
     @Binding var busy: Bool
+    @State private var progress = Progress(totalUnitCount: -1)
     @State private var message: String?
-    @State private var file: TransferFile?
+    @State private var request: FileRequest?
+    @State private var phase = TransferPhase.idle
 
     var body: some View {
         Form {
@@ -102,10 +275,30 @@ struct BackupPanel: View {
                 if restoring { Text("仅补入空缺的日期。有差异时保留本机原文。") }
                 else { Text("完整备份包含所有日记和原始媒体。请单独保管备份密码，换机恢复时需要它。") }
             }
-            Button(restoring ? "选择备份并恢复" : "导出加密备份") {
-                if restoring { picking = true }
-                else if password != confirmation { message = "两次密码不一致。" }
-                else { transfer(from: nil) }
+            Button {
+                guard !busy, request == nil else { return }
+                if !restoring && password != confirmation {
+                    message = "两次密码不一致。"
+                    return
+                }
+                // Ending editing from updateUIViewController re-enters SwiftUI
+                // while the password field is updating its focus.
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                if restoring {
+                    request = .restore(backupType)
+                } else {
+                    transfer(from: nil)
+                }
+            } label: {
+                HStack {
+                    Text(restoring ? "选择备份并恢复" : "导出加密备份")
+                    Spacer()
+                    Color.clear.frame(width: 20, height: 20).overlay {
+                        if phase == .showingProgress {
+                            TransferIndicator(waiting: request != nil, progress: progress)
+                        }
+                    }
+                }
             }
             .accessibilityIdentifier("backup.proceed")
             .disabled(password.isEmpty || (!restoring && (confirmation.isEmpty || book.days.isEmpty)))
@@ -113,28 +306,25 @@ struct BackupPanel: View {
         .onChange(of: restoring) { _, _ in password = ""; confirmation = "" }
         .navigationTitle("加密备份与恢复")
         .navigationBarTitleDisplayMode(.inline)
-        .fileImporter(isPresented: $picking, allowedContentTypes: [backupType]) { result in
-            switch result {
-            case .success(let url): transfer(from: url)
-            case .failure(let error): message = error.localizedDescription
-            }
-        }
-        .modifier(TransferProgress(busy: busy, file: $file, message: $message))
+        .modifier(TransferProgress(busy: busy, phase: $phase, request: $request, message: $message,
+                                   anticipatedType: restoring ? backupType : (book.days.isEmpty ? nil : .folder),
+                                   didOpen: { transfer(from: $0) }))
     }
 
     private func transfer(from input: URL?) {
-        guard !busy, file == nil else { return }
+        guard !busy, request == nil else { return }
+        progress = Progress(totalUnitCount: -1)
         busy = true
         Task {
             defer { busy = false }
             do {
                 if let input {
-                    let report = try await book.store.restore(input, password: password)
+                    let report = try await book.store.restore(input, password: password, progress: progress)
                     try await book.refresh()
                     message = report.message
                     Task { await book.updateCloud() }
                 } else {
-                    file = try await book.store.backup(password: password)
+                    request = .export(try await book.store.backup(password: password, progress: progress))
                 }
                 password = ""
                 confirmation = ""
@@ -172,7 +362,9 @@ struct ExportPanel: View {
     @State private var start = Date()
     @State private var end = Date()
     @Binding var busy: Bool
-    @State private var file: TransferFile?
+    @State private var progress = Progress(totalUnitCount: -1)
+    @State private var request: FileRequest?
+    @State private var phase = TransferPhase.idle
     @State private var message: String?
 
     private var selection: Set<Day> {
@@ -238,20 +430,34 @@ struct ExportPanel: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("导出", systemImage: "square.and.arrow.up") {
-                    guard !busy, file == nil else { return }
+                Button {
+                    guard !busy, request == nil else { return }
                     let selected = selection
+                    progress = Progress(totalUnitCount: -1)
                     busy = true
                     Task {
                         defer { busy = false }
-                        do { file = try await book.store.export(kind, days: selected) }
+                        do { request = .export(try await book.store.export(kind, days: selected, progress: progress)) }
                         catch { message = error.localizedDescription }
                     }
+                } label: {
+                    ZStack {
+                        Image(systemName: "square.and.arrow.up").opacity(phase == .showingProgress ? 0 : 1)
+                        if phase == .showingProgress {
+                            TransferIndicator(waiting: request != nil, progress: progress)
+                                .tint(Color(uiColor: .systemBackground))
+                        }
+                    }
                 }
+                .buttonStyle(.glassProminent).buttonBorderShape(.circle)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("导出")
+                .accessibilityAddTraits(.isButton)
                 .disabled(selection.isEmpty)
                 .accessibilityIdentifier("export.go")
             }
         }
-        .modifier(TransferProgress(busy: busy, file: $file, message: $message))
+        .modifier(TransferProgress(busy: busy, phase: $phase, request: $request, message: $message,
+                                   anticipatedType: book.days.isEmpty ? nil : .folder))
     }
 }

@@ -39,21 +39,35 @@ final class PrivacyTests: XCTestCase {
         let original = Data(repeating: 7, count: (2 << 20) + 17)
         try source.save(original, as: image)
         try source.save(Data([1, 2, 3]), as: audio)
-        try DiaryBackup.write(entries: [first, second], media: source, password: password, to: archive)
+        let entries = [first, second]
+        let written = Progress(totalUnitCount: -1)
+        try DiaryBackup.write(count: entries.count, media: source, password: password, to: archive, progress: written) {
+            entries[$0]
+        }
+        XCTAssertEqual(written.totalUnitCount, 5)
+        XCTAssertTrue(written.isFinished)
         let bytes = try Data(contentsOf: archive)
         XCTAssertNil(bytes.range(of: Data(title.utf8)))
         XCTAssertLessThan(bytes.count, 4 << 20)
-        let result = try DiaryBackup.read(from: archive, password: password, staging: stage)
+        var result = [JournalEntry]()
+        let files = try DiaryBackup.read(from: archive, password: password, staging: stage) { day in
+            result.append(day)
+            return day.day == second.day
+        }
         XCTAssertEqual(result, [first, second])
+        XCTAssertEqual(Set(files), [stage.url(for: audio), stage.url(for: image)])
         XCTAssertEqual(try stage.load(image), original)
         XCTAssertEqual(try stage.load(audio), Data([1, 2, 3]))
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: stage.directory.path).count, 2)
         // Never overwrite previously staged files, or a good archive on a failed replacement.
         try stage.save(Data([99]), as: image)
-        XCTAssertThrowsError(try DiaryBackup.read(from: archive, password: password, staging: stage))
+        XCTAssertThrowsError(try DiaryBackup.read(from: archive, password: password, staging: stage) { _ in true })
         XCTAssertEqual(try stage.load(image), Data([99]))
         try fm.removeItem(at: source.url(for: audio))
-        XCTAssertThrowsError(try DiaryBackup.write(entries: [first, second], media: source, password: password, to: archive))
+        let failed = Progress(totalUnitCount: -1)
+        XCTAssertThrowsError(try DiaryBackup.write(count: entries.count, media: source, password: password,
+                                                    to: archive, progress: failed) { entries[$0] })
+        XCTAssertFalse(failed.isFinished)
         XCTAssertEqual(try Data(contentsOf: archive), bytes)
         XCTAssertFalse(try fm.contentsOfDirectory(atPath: root.path).contains { $0.hasSuffix(".partial") })
     }
@@ -71,8 +85,11 @@ final class PrivacyTests: XCTestCase {
         let chunk = 1 << 20
         let password = "临时备份 02"
         try source.save(Data(repeating: 7, count: 2 * chunk + 17), as: file)
-        try DiaryBackup.write(entries: [day], media: source, password: password, to: archive)
-        XCTAssertThrowsError(try DiaryBackup.read(from: archive, password: "错误", staging: stage))
+        try DiaryBackup.write(count: 1, media: source, password: password, to: archive) { _ in day }
+        XCTAssertThrowsError(try DiaryBackup.read(from: archive, password: "错误", staging: stage) { _ in true })
+        let skipped = try DiaryBackup.read(from: archive, password: password, staging: stage) { _ in false }
+        XCTAssertTrue(skipped.isEmpty)
+        XCTAssertFalse(fm.fileExists(atPath: stage.url(for: file).path))
         let bytes = try Data(contentsOf: archive)
         // Format 1 adds 12 bytes of nonce and 16 bytes of tag per encrypted frame.
         let frame = chunk + 28
@@ -83,9 +100,9 @@ final class PrivacyTests: XCTestCase {
         reordered.replaceSubrange(mid..<(mid + frame), with: bytes[start..<mid])
         var corrupted = bytes
         corrupted[mid + 1] ^= 1
-        for broken in [reordered, corrupted, Data(bytes.dropLast()), bytes + [42]] {
+        for (broken, needed) in [(reordered, true), (corrupted, false), (Data(bytes.dropLast()), true), (bytes + [42], true)] {
             try broken.write(to: archive)
-            XCTAssertThrowsError(try DiaryBackup.read(from: archive, password: password, staging: stage))
+            XCTAssertThrowsError(try DiaryBackup.read(from: archive, password: password, staging: stage) { _ in needed })
             XCTAssertFalse(fm.fileExists(atPath: stage.url(for: file).path))
         }
     }
@@ -164,6 +181,10 @@ final class PrivacyTests: XCTestCase {
         XCTAssertTrue(PasswordKind.sixDigits.accepts("010101"))
         XCTAssertTrue(PasswordKind.digits.accepts("000000000000"))
         XCTAssertFalse(PasswordKind.digits.accepts("5.3"))
+        XCTAssertFalse(PasswordKind.digits.accepts("12"))
+        XCTAssertFalse(PasswordKind.phrase.accepts("短"))
+        XCTAssertTrue(PasswordKind.digits.acceptsExisting("12"))
+        XCTAssertTrue(PasswordKind.phrase.acceptsExisting("短"))
         XCTAssertFalse(PasswordKind.phrase.accepts("     "))
         let code = RecoveryCode()
         let phrase = "星海 2087🌒!"
@@ -175,6 +196,52 @@ final class PrivacyTests: XCTestCase {
         let bytes = try JSONEncoder().encode(lock)
         XCTAssertNil(bytes.range(of: Data(phrase.utf8)))
         XCTAssertNil(bytes.range(of: Data(code.groups.joined().utf8)))
+    }
+
+    @MainActor
+    func testPasswordBackoffSurvivesRestartAndExcludesFaceCancellation() async throws {
+        final class Clock {
+            var time = Sample.midday
+            var calls = 0
+            var cancel = true
+        }
+        let clock = Clock()
+        let storage = TestCredentials()
+        let recovery = RecoveryCode()
+        let old = try LockCredential(password: "012345", kind: .sixDigits, recovery: recovery)
+        await storage.set(old)
+        func makeLock() -> PrivacyLock {
+            PrivacyLock(now: { clock.time }, storage: storage) {
+                clock.calls += 1
+                if clock.cancel { throw CancellationError() }
+                return true
+            }
+        }
+        let gate = makeLock()
+        await gate.start()
+        do { try await gate.unlock(password: "654321"); XCTFail() } catch is CancellationError {}
+        clock.cancel = false
+        for attempt in 1...3 {
+            do { try await gate.unlock(password: "654321"); XCTFail() } catch LockIssue.invalidPassword {}
+            XCTAssertEqual(gate.waitSeconds, attempt == 3 ? 5 : 0)
+        }
+        let next = makeLock()
+        await next.start()
+        XCTAssertEqual(next.waitSeconds, 5)
+        let calls = clock.calls
+        do { try await next.unlock(password: "012345"); XCTFail() } catch LockIssue.waiting(5) {}
+        XCTAssertEqual(clock.calls, calls)
+        clock.time += 5
+        do { try await next.unlock(password: "654321"); XCTFail() } catch LockIssue.invalidPassword {}
+        XCTAssertEqual(next.waitSeconds, 10)
+        clock.time += 10
+        try await next.unlock(password: "012345")
+        let saved = try await storage.load()
+        XCTAssertNil(saved?.attempts)
+        XCTAssertEqual(try saved?.master(recovery: recovery.groups.joined()), try old.master(password: "012345"))
+        next.lockNow()
+        do { try await next.unlock(password: "654321"); XCTFail() } catch LockIssue.invalidPassword {}
+        XCTAssertEqual(next.waitSeconds, 0)
     }
 
     @MainActor
@@ -222,6 +289,16 @@ final class PrivacyTests: XCTestCase {
         gate.activate(at: time.advanced(by: .seconds(60)), protectedData: true)
         XCTAssertEqual(gate.status, .locked)
         XCTAssertTrue(gate.mounted)
+        let visible = UUID(), offscreen = UUID()
+        var restored = 0, cleared = 0
+        gate.trackMedia(visible, clear: { cleared += 1 }) {
+            XCTAssertTrue(gate.covered)
+            XCTAssertFalse(gate.access.locked)
+            await Task.yield()
+            restored += 1
+        }
+        gate.trackMedia(offscreen, clear: { XCTFail() }) { XCTFail("不应为离屏内容延迟解锁") }
+        gate.forgetMedia(offscreen)
         face.matches = false
         do {
             try await gate.unlock(password: "012345")
@@ -234,8 +311,13 @@ final class PrivacyTests: XCTestCase {
             XCTFail("没有核对日记密码")
         } catch LockIssue.invalidPassword {}
         XCTAssertEqual(gate.status, .locked)
+        XCTAssertEqual(restored, 0)
         try await gate.unlock(password: "012345")
+        XCTAssertEqual(restored, 1)
+        XCTAssertFalse(gate.covered)
         gate.activate(protectedData: false)
+        XCTAssertEqual(cleared, 1)
+        gate.forgetMedia(visible)
         XCTAssertEqual(gate.status, .locked)
         let restarted = PrivacyLock(storage: storage, verifyFace: { true })
         await restarted.start()
@@ -246,13 +328,13 @@ final class PrivacyTests: XCTestCase {
             XCTFail("未核对原恢复密钥")
         } catch LockIssue.invalidKey {}
         let next = try await restarted.prepare(
-            .recovery(first.groups.joined()), password: "测试 + 12", kind: .phrase
+            .recovery(first.groups.joined()), password: "测试 + 123", kind: .phrase
         )
         try await restarted.confirm(next.groups[next.challenge])
         XCTAssertTrue(restarted.mounted)
         let credential = try await storage.load()
         XCTAssertNil(try XCTUnwrap(credential).master(recovery: first.groups.joined()))
-        try await restarted.disable(password: "测试 + 12")
+        try await restarted.disable(password: "测试 + 123")
         XCTAssertFalse(restarted.enabled)
     }
 
@@ -337,18 +419,19 @@ final class PrivacyTests: XCTestCase {
             XCTFail("未签名时不应声称同步成功")
         } catch CloudVault.Failure.unavailable {}
         do {
-            _ = try await cloud.fetch(id: "media-../../bad")
+            _ = try await cloud.fetch(["media-../../bad"])
             XCTFail("拒绝异常对象标识")
         } catch CloudVault.Failure.invalidObject {}
         do {
-            try await cloud.put(Data([1]), id: "media-" + UUID().uuidString)
+            _ = try await cloud.save(["media-" + UUID().uuidString: .asset(try CloudAsset())])
             XCTFail("未配置账号时禁止上传")
         } catch CloudVault.Failure.unavailable {}
         let record = CKRecord(recordType: "DiaryObject")
-        XCTAssertThrowsError(try CloudVault.bytes(of: record))
+        XCTAssertThrowsError(try CloudVault.payload(record))
         record.encryptedValues["payload"] = Data([0, 1, 2, 3]) as NSData
-        XCTAssertEqual(try CloudVault.bytes(of: record), Data([1, 2, 3]))
+        XCTAssertThrowsError(try CloudVault.payload(record))
+        XCTAssertEqual(try CloudVault.payload(record, legacy: true).body(), Data([1, 2, 3]))
         record.encryptedValues["payload"] = Data([1]) as NSData
-        XCTAssertThrowsError(try CloudVault.bytes(of: record))
+        XCTAssertThrowsError(try CloudVault.payload(record, legacy: true))
     }
 }

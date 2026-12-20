@@ -17,7 +17,7 @@
         <key>UIApplicationSupportsMultipleScenes</key><true/>
         <key>UISceneConfigurations</key><dict/>
     </dict>
-    <key>UILaunchScreen</key><dict/>
+    <key>UILaunchStoryboardName</key><string>Launch</string>
     <key>CADisableMinimumFrameDurationOnPhone</key><true/>
     <key>NSFaceIDUsageDescription</key><string>与独立日记密码一起解锁「此间集」。</string>
     <key>NSLocationWhenInUseUsageDescription</key><string>只在落笔时获取所在城市，显示在日期和时间旁。你也可以手动填写。</string>

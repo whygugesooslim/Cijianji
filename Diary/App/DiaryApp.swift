@@ -9,11 +9,26 @@ extension UIColor {
 struct DiaryApp: App {
     nonisolated static let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "此间集"
 
+    init() {
+        // Every calendar uses Kai for month labels, whatever the writing font.
+        // Register only this bundled face while the system prepares the window.
+        if !DiaryImages.powerLimited {
+            Task.detached(priority: .userInitiated) { await JournalFace.prepare([.kai]) }
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             #if DEBUG
             if NSClassFromString("XCTestCase") != nil && !ProcessInfo.processInfo.arguments.contains("-DiaryUI") {
-                Color.black
+                // A hosted unit test owns a separate app on the trial simulator.
+                // Keep its launch art visible without opening the user's library.
+                LaunchSurface().overlay {
+                    Text("正在运行单元测试")
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 20).padding(.vertical, 12)
+                        .background(.background.opacity(0.88), in: Capsule())
+                }
             } else {
                 diary
             }
@@ -135,9 +150,9 @@ private struct DiaryAppearance: UIViewRepresentable {
 
         private func applyStyle() {
             guard let window, window.overrideUserInterfaceStyle != style else { return }
-            window.overrideUserInterfaceStyle = style
-            Task { @MainActor [weak window] in
-                window?.rootViewController?.setNeedsStatusBarAppearanceUpdate()
+            UIView.performWithoutAnimation {
+                window.overrideUserInterfaceStyle = style
+                window.rootViewController?.setNeedsStatusBarAppearanceUpdate()
             }
         }
 
@@ -186,7 +201,11 @@ private struct LibraryRoot: View {
     @State private var interrupted = false
     @State private var visit = 1
     @State private var opening = true
+    @State private var powerLimited = DiaryImages.powerLimited
+    @State private var memoryWarning = false
+    private var limited: Bool { powerLimited || memoryWarning }
     @State private var entrance: ColorScheme?
+    @State private var launchScheme: ColorScheme?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -198,10 +217,14 @@ private struct LibraryRoot: View {
 
     var body: some View {
         let daylight = themes.previewDaylight ?? paintedDaylight ?? (themes.current?.isDaylight == true)
+        let previewReady = first && themes.previewDaylight != nil
+        let launchFade = Animation.easeInOut(duration: reduced ? 0.14 : 0.32)
+        let showingCover = opening && problem == nil && entrance == nil && !previewReady
         ZStack {
             if let book {
-                Home(book: book, visit: visit) { theme in
+                Home(book: book, visit: visit, limited: limited) { theme in
                     guard book.page == nil, theme == (themes.current ?? .nebula) else { return }
+                    guard theme != .cloudDream || book.cloudHours != nil else { return }
                     paintedDaylight = theme.isDaylight
                     guard opening else { return }
                     let duration = reduced ? 0.14 : (entrance == nil ? 0.32 : 0.46)
@@ -218,11 +241,14 @@ private struct LibraryRoot: View {
                 }
                     .environment(themes)
                     .accessibilityHidden(opening)
-                    .task(id: !opening && phase == .active && !lock.covered, priority: .utility) {
-                        guard !opening, phase == .active, !lock.covered else { return }
-                        // Upgrade old libraries after the first sky. Searching can
-                        // finish any outstanding batches, even after suspension.
+                    .task(id: !opening && !limited && phase == .active && !lock.covered, priority: .utility) {
+                        guard !opening, !limited, phase == .active, !lock.covered else { return }
+                        // Upgrade old libraries and prune unreferenced media only after
+                        // the first sky is up, never while editing, restoring, or downloading.
                         try? await book.store.prepareIndex()
+                        guard !Task.isCancelled, phase == .active, !lock.covered,
+                              !book.writing, !book.sync.running else { return }
+                        try? await book.store.pruneMedia()
                     }
                     .onChange(of: book.page == nil) { _, home in
                         if !home { paintedDaylight = nil }
@@ -236,7 +262,7 @@ private struct LibraryRoot: View {
             // Keep the launch surface (or the first-run preview) until the
             // selected sky has drawn its actual journal positions.
             if first || entrance != nil {
-                ThemeSelector(initial: .whiteNebula, first: true) { choice in
+                ThemeSelector(initial: .whiteNebula, first: true, controlsHidden: entrance != nil) { choice in
                     entrance = scheme
                     themes.choose(choice)
                 }
@@ -244,17 +270,49 @@ private struct LibraryRoot: View {
                 .allowsHitTesting(first)
                 .environment(\.colorScheme, entrance ?? scheme)
                 .zIndex(1).transition(.opacity)
-            } else if opening && problem == nil {
-                (scheme == .dark ? Color.black : .white)
-                    .ignoresSafeArea().accessibilityHidden(true)
-                    .zIndex(1).transition(.opacity)
+            }
+            // Both paths keep the same cover outside the preview's changing
+            // appearance. The preview announces its style only once it can draw.
+            ZStack {
+                if showingCover {
+                    LaunchSurface()
+                        .environment(\.colorScheme, launchScheme ?? scheme)
+                        .transition(.opacity)
+                }
+            }
+            .animation(launchFade, value: previewReady)
+            .zIndex(2)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            powerLimited = DiaryImages.powerLimited
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+            powerLimited = DiaryImages.powerLimited
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            memoryWarning = true
+            SkyCache.trim(background: false)
+        }
+        .onChange(of: phase) { old, _ in
+            if old == .background {
+                memoryWarning = false
+                powerLimited = DiaryImages.powerLimited
             }
         }
+        .environment(\.diaryResourcesLimited, limited)
+        .onChange(of: limited, initial: true) { _, value in DiaryImages.setConstrained(value) }
+        .onChange(of: scheme, initial: true) { _, current in
+            if launchScheme == nil { launchScheme = current }
+        }
         .background {
-            let waiting = opening && themes.previewDaylight == nil
-            DiaryAppearance(style: waiting || lock.covered ? .unspecified : (daylight ? .light : .dark)) {
-                themes.observe(dark: $0, first: first)
+            // Keep status bar contrast until the new sky dominates the cover.
+            // The window can have the opposite colour from the system scene.
+            ScenePosition(position: showingCover ? 0 : 1) { progress in
+                DiaryAppearance(style: progress < 0.5 || lock.covered ? .unspecified : (daylight ? .light : .dark)) {
+                    themes.observe(dark: $0, first: first)
+                }
             }
+            .animation(launchFade, value: previewReady)
         }
         .task(priority: .utility) { await JournalFace.prepare([.current]) }
         .onChange(of: lock.status) { _, status in
@@ -287,6 +345,10 @@ private struct LibraryRoot: View {
                 let notebook = Notebook(store: store, locate: locate)
                 try await notebook.load()
                 guard !Task.isCancelled else { return }
+                if (themes.current ?? .nebula) == .cloudDream {
+                    try await notebook.loadCloudHours()
+                    guard !Task.isCancelled else { return }
+                }
                 visit = min(count + 1, 3)
                 count = visit
                 book = notebook
@@ -309,15 +371,18 @@ private struct LibraryRoot: View {
 private struct Home: View {
     @Bindable var book: Notebook
     let visit: Int
+    let limited: Bool
     let painted: (SkyTheme) -> Void
     @Environment(ThemePreferences.self) private var themes
     private var theme: SkyTheme { themes.current ?? .nebula }
     @AppStorage("fingerGlow") private var fingerGlow = true
     @AppStorage("learned") private var learned = false
     @State private var panel: HomePanel?
+    @State private var readyTheme: SkyTheme?
     @State private var hint = false
     @Environment(PrivacyLock.self) private var lock
     @Environment(\.scenePhase) private var phase
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var inviting: Bool {
@@ -335,10 +400,11 @@ private struct Home: View {
             // text and controls participate in keyboard layout and scale.
             ZStack {
                 WritingInk.paper
-                if book.page == nil {
+                if book.page == nil || book.returning {
                     sky.zIndex(1).transition(.asymmetric(insertion: .identity, removal: .opacity))
-                } else {
-                    SkyBackdrop(theme: theme).id(theme).zIndex(2).transition(.opacity)
+                }
+                if book.page != nil {
+                    SkyBackdrop(theme: theme).zIndex(2).transition(.opacity)
                 }
             }
             .ignoresSafeArea(.all)
@@ -360,27 +426,37 @@ private struct Home: View {
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.38), value: book.page == nil)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { _, size in
+            book.updateViewport(size: size, scale: displayScale)
+        }
+        .onChange(of: displayScale) { _, scale in
+            book.updateViewport(size: book.viewport, scale: scale)
+        }
         .environment(\.colorScheme, appearance)
         .accessibilityHidden(panel != nil)
         .overlay {
-            HomePanels(panel: $panel, fingerGlow: $fingerGlow, book: book)
+            HomePanels(panel: $panel, fingerGlow: $fingerGlow, book: book, readyTheme: readyTheme)
                 .environment(\.colorScheme, themes.systemDark == true ? .dark : .light)
         }
         .alert(DiaryApp.displayName, isPresented: Binding(get: { book.notice != nil }, set: { if !$0 { book.notice = nil } })) {
             Button("好", role: .cancel) {}
         } message: { Text(book.notice ?? "") }
+        .sheet(item: Binding(get: { book.sync.pairing }, set: { book.sync.pairing = $0 })) { request in
+            SyncKeyPanel(book: book, request: request)
+                .environment(lock)
+        }
         .alert("启用 iCloud 加密同步？", isPresented: Binding(
             get: { inviting },
             set: { if !$0 { book.sync.invitation = nil } }),
             presenting: book.sync.invitation) { request in
-                Button("开启") { Task { await book.sync.choose(true, for: request.id); await book.updateCloud() } }
+                Button("开启") { Task { await book.sync.choose(true, for: request.id); await book.updateCloud(manual: true) } }
                 Button("仅在本机", role: .cancel) { Task { await book.sync.choose(false, for: request.id) } }
         } message: { request in
             Text(request.changed ? "iCloud 账号已更换。开启后，本机所有日记，包括曾从原账号同步的内容，都会合入新账号。"
-                                 : "启用后，会与当前 iCloud 账号下的其他设备合并日记。")
+                                 : "正文和附件在本机加密后同步，换机需要同步恢复密钥。旧版云记录会保留原有保护方式。")
         }
-        .task(id: book.sync.enabled && phase == .active && !lock.covered) {
-            if phase == .active && !lock.covered {
+        .task(id: book.sync.enabled && phase == .active && !lock.covered && !limited) {
+            if book.sync.enabled && phase == .active && !lock.covered && !limited {
                 await book.sync.watchConnectivity { Task { await book.updateCloud() } }
             }
         }
@@ -388,40 +464,62 @@ private struct Home: View {
             if state != .active { book.preserveDraft() }
             if state == .background {
                 book.places.forget()
+                book.firstScreen?.clear()
                 SkyCache.trim(background: true)
+                DiaryImages.trim(keeping: [], aggressive: true)
             }
+        }
+        .onChange(of: lock.status) { _, state in
+            if state == .locked { book.firstScreen?.clear() }
         }
         .onChange(of: phase == .active && !lock.covered, initial: true) { wasActive, active in
             book.sync.active = active
+            book.sync.limited = limited
+            book.pausePredictions(!active || limited)
             if active { resume(refresh: !wasActive) }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            SkyCache.trim(background: false)
+        .onChange(of: limited) { _, value in
+            book.sync.limited = value
+            book.pausePredictions(value || !book.sync.active)
+            if !value && book.sync.active { resume(refresh: false) }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in resume() }
         .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)) { _ in
-            if book.sync.active { Task { await book.updateCloud() } }
+            Task {
+                await book.sync.accountChanged()
+                if book.sync.active { await book.updateCloud() }
+            }
         }
     }
 
     private var sky: some View {
-        DiarySky(days: book.days, focus: book.focus, theme: theme, cloudHours: book.cloudHours ?? [:],
-                 previewing: panel != nil && phase == .active && !lock.covered,
-                 fingerGlow: fingerGlow, visit: learned ? 0 : visit, painted: painted,
+        DiarySky(days: book.days, focus: book.focus, theme: theme, cloudHours: book.cloudHours, limited: limited,
+                 previewing: (panel != nil || book.returning) && phase == .active && !lock.covered,
+                 fingerGlow: fingerGlow, visit: learned ? 0 : visit, painted: { ready in
+                    guard ready == theme, !lock.covered, phase == .active,
+                          ready != .cloudDream || book.cloudHours != nil else { return }
+                    readyTheme = ready
+                    if book.returning { book.close() }
+                    painted(ready)
+                 },
                  onCompose: {
                     book.perform {
                         try await book.start()
                         learned = true
                     }
                  },
-                 onRead: { day in book.perform { try await book.read(day) } },
-                 onPanel: { panel = $0 },
+                 bookmark: book.returning ? book.skyOrigin : nil,
+                 onVisible: book.updateVisibleDays,
+                 onRead: { mark in
+                    book.requestRead(mark.day, origin: mark)
+                 },
+                 onPanel: { book.cancelRead(); panel = $0 },
                  onRandom: {
                     if let day = book.days.dropFirst().randomElement() ?? book.days.first {
-                        book.perform { try await book.read(day) }
+                        book.requestRead(day)
                     } else { hint = true }
                  })
-        .disabled(panel != nil || book.busy || book.notice != nil || lock.covered || inviting)
+        .disabled(panel != nil || book.busy || book.returning || book.notice != nil || lock.covered || inviting)
         .task(id: needsHours) {
             if needsHours { try? await book.loadCloudHours() }
         }

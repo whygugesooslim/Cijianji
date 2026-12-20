@@ -1,5 +1,49 @@
 import Metal
 import SwiftUI
+import Synchronization
+
+// Core Animation can retain a CGImage for several display cycles. Reuse
+// storage only after the provider releases it, never on a frame counter.
+final class DustBuffers: Sendable {
+    private final class Canvas: @unchecked Sendable {
+        let pixels: UnsafeMutableRawPointer
+        let capacity: Int
+        init?(_ count: Int) {
+            guard let pixels = calloc(1, count) else { return nil }
+            self.pixels = pixels
+            capacity = count
+        }
+        deinit { free(pixels) }
+    }
+
+    private let spare = Mutex<Canvas?>(nil)
+    #if DEBUG
+    private let reuseCount = Mutex(0)
+    var reused: Int { reuseCount.withLock { $0 } }
+    #endif
+
+    func paint(_ count: Int, _ draw: (UnsafeMutablePointer<UInt8>) -> Void) -> NSData? {
+        let cached = spare.withLock { slot in
+            defer { slot = nil }
+            return slot
+        }
+        let canvas: Canvas
+        if let cached, cached.capacity == count {
+            canvas = cached
+            memset(canvas.pixels, 0, count)
+            #if DEBUG
+            reuseCount.withLock { $0 += 1 }
+            #endif
+        } else {
+            guard let fresh = Canvas(count) else { return nil }
+            canvas = fresh
+        }
+        draw(canvas.pixels.bindMemory(to: UInt8.self, capacity: count))
+        return NSData(bytesNoCopy: canvas.pixels, length: count) { [weak self, canvas] _, _ in
+            self?.spare.withLock { slot in if slot == nil { slot = canvas } }
+        }
+    }
+}
 
 /// One sRGB surface backs both the layer and its CPU sampler.
 struct SkyTexture: Sendable {
@@ -12,7 +56,8 @@ struct SkyTexture: Sendable {
     var cost: Int { (gpu?.cost ?? pixels.count) + (daylight?.cost ?? 0) }
 
     init?(width: Int, height: Int, span: Int? = nil, firstRow: Int = 0,
-          daylight: Daylight? = nil, gpu: DaylightBuffer? = nil, paint: (UnsafeMutablePointer<UInt8>) -> Void) {
+          daylight: Daylight? = nil, gpu: DaylightBuffer? = nil, dust: DustBuffers? = nil,
+          paint: (UnsafeMutablePointer<UInt8>) -> Void) {
         self.span = span ?? width
         self.firstRow = firstRow
         self.daylight = daylight
@@ -24,6 +69,9 @@ struct SkyTexture: Sendable {
             let storage = gpu.buffer.contents()
             paint(storage.bindMemory(to: UInt8.self, capacity: count))
             bytes = NSData(bytesNoCopy: storage, length: count) { _, _ in withExtendedLifetime(gpu) {} }
+        } else if let dust {
+            guard let buffer = dust.paint(count, paint) else { return nil }
+            bytes = buffer
         } else {
             guard let storage = calloc(1, count) else { return nil }
             paint(storage.bindMemory(to: UInt8.self, capacity: count))
@@ -253,7 +301,8 @@ final class SkyArt: Sendable {
 enum SkyCache {
     private static weak var visible: SkyArt?
     private static var recent: [SkyArt] = []
-    private static var loading: (theme: SkyTheme, position: CGFloat, progress: Progress, task: Task<SkyArt?, Never>)?
+    private static var loading: (theme: SkyTheme, position: CGFloat, ahead: Bool,
+                                 progress: Progress, task: Task<SkyArt?, Never>)?
     // Use the civil day and sky seed so reordering
     // rows or switching themes cannot transfer a highlight to a different day.
     private static let highlightsKey = "riverHighlights"
@@ -281,7 +330,9 @@ enum SkyCache {
 
     static func trim(background: Bool) {
         recent.removeAll()
-        if background || visible != nil { cancelPaint() }
+        // The current sky may be the one being left. A selected scene or
+        // distant destination is still needed to complete the handoff.
+        if background || loading?.ahead == true { cancelPaint() }
     }
 
     private static func cancelPaint() {
@@ -293,8 +344,9 @@ enum SkyCache {
     static func load(_ theme: SkyTheme, at position: CGFloat = 0, advance: Bool = false) async -> SkyArt? {
         guard !Task.isCancelled else { return nil }
         if !advance, let match = ready(theme, at: position) { return match }
-        if let loading, !loading.progress.isCancelled, loading.theme == theme, abs(loading.position - position) < 0.08 {
-            return await loading.task.value
+        if let pending = loading, !pending.progress.isCancelled, pending.theme == theme, abs(pending.position - position) < 0.08 {
+            if !advance || visible?.field.bounded(position) != position { loading?.ahead = false }
+            return await pending.task.value
         }
         cancelPaint()
         let source = ready(theme) ?? visible ?? recent.first
@@ -305,7 +357,7 @@ enum SkyCache {
         let task = Task.detached(priority: ahead ? .utility : .userInitiated) {
             SkyArt(theme: theme, at: position, progress: progress, sharing: source)
         }
-        loading = (theme, position, progress, task)
+        loading = (theme, position, ahead, progress, task)
         let texture = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
@@ -336,6 +388,7 @@ struct SkyBackdrop: View {
     @State private var art: SkyArt?
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceTransparency) private var solid
+    @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var camera = SkyCache.camera
 
     // Prismatic ripples and distant stars are finer than cloud banks.
@@ -368,21 +421,29 @@ struct SkyBackdrop: View {
             let size = proxy.size
             ZStack(alignment: .top) {
                 WritingInk.paper
-                if let texture = (art ?? SkyCache.ready(theme))?.field {
+                // Keep the current full-size texture across a system colour
+                // change. Let the new paper and ink take effect immediately.
+                if let source = SkyCache.ready(theme, at: camera.scroll) ?? art ?? SkyCache.ready(theme) {
+                    let texture = source.field
                     Image(decorative: texture.image, scale: 1)
                         .resizable()
                         .frame(width: size.width * SkyArt.coverage, height: size.height * texture.length)
                         .offset(y: (texture.start + texture.bounded(camera.scroll)) * size.height)
+                        .opacity(source.theme.isDaylight == theme.isDaylight ? 1 : 0.5)
+                        .id(source.theme)
+                        .zIndex(1)
+                        .transition(.opacity)
                 }
             }
             .frame(width: size.width, height: size.height, alignment: .top)
             .clipped()
             .scaleEffect(max(1.11, camera.scale), anchor: camera.scale > 1.11 ? camera.pivot : .center)
         }
-        .task(id: phase == .background) {
-            guard phase != .background, art == nil else { return }
-            let value = await SkyCache.load(theme, at: camera.scroll)
-            if !Task.isCancelled { art = value }
+        .task(id: phase == .background ? nil : theme) {
+            guard phase != .background, art?.theme != theme else { return }
+            let blend = art != nil && !reduced && SkyCache.ready(theme, at: camera.scroll) == nil
+            guard let value = await SkyCache.load(theme, at: camera.scroll), !Task.isCancelled else { return }
+            withAnimation(blend ? .easeInOut(duration: 0.2) : nil) { art = value }
         }
     }
 }

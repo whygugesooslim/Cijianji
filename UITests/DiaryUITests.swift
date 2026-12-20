@@ -19,9 +19,9 @@ final class DiaryUITests: XCTestCase {
         #endif
     }
 
-    private func launch() {
+    private func launch(arguments: [String] = []) {
         continueAfterFailure = false
-        app.launchArguments = ["-DiaryUI", "-DiaryLibrary", UUID().uuidString]
+        app.launchArguments = ["-DiaryUI", "-DiaryLibrary", UUID().uuidString] + arguments
         app.launch()
     }
 
@@ -142,18 +142,20 @@ final class DiaryUITests: XCTestCase {
     }
 
     func testTwoDaysSwipeAndRandomRevisit() {
-        launch()
+        launch(arguments: ["-DiaryNoGesturePrediction"])
         let first = start("1701")
         see("entry.date").tap()
         see("entry.change").tap()
         let second = String(see("entry.date").label.suffix(10))
         XCTAssertNotEqual(first, second)
+        // The destination editor should accept the first key without another tap.
         let field = see("editor.text")
-        field.tap()
         field.typeText("1203")
         see("entry.finish").tap()
         let date = see("reader.date")
         XCTAssertTrue(date.label.hasSuffix(second))
+        let text = see("reader.text")
+        XCTAssertTrue(text.label.contains("1203") || (text.value as? String)?.contains("1203") == true)
         let center = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         let edge = app.coordinate(withNormalizedOffset: CGVector(dx: second > first ? 0.15 : 0.85, dy: 0.5))
         // A short pull must leave the same page ready for the next drag.

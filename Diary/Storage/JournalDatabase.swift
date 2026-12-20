@@ -11,6 +11,11 @@ final class JournalDatabase {
     private let decoder = JSONDecoder()
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private(set) var cloudHours: [Day: Int]?
+    private(set) var contentVersion: UInt64 = 0
+    private var draftParts = [UUID: (part: Passage, json: Data)]()
+    #if DEBUG
+    private(set) var reusedPassages = 0
+    #endif
 
     init(folder: URL, key: SymmetricKey? = nil) throws {
         let file = folder.appendingPathComponent("Journal.sqlite")
@@ -33,8 +38,7 @@ final class JournalDatabase {
         if existing, try query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='days'") != 1 {
             throw JournalFailure.invalid
         }
-        // Bound decrypted pages to 16 MiB, allocated on demand. This holds
-        // the ten-year search table without decrypting it for each keystroke.
+        // Bound the decrypted page cache independently of the library size.
         if key != nil { try execute("PRAGMA cache_size=-16384") }
         encoder.outputFormatting = .sortedKeys
         try FileManager.default.setAttributes(attributes, ofItemAtPath: file.path)
@@ -50,6 +54,12 @@ final class JournalDatabase {
             CREATE TABLE IF NOT EXISTS day_info(
               day TEXT PRIMARY KEY, hour INTEGER, files TEXT NOT NULL
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS draft_info(
+              day TEXT PRIMARY KEY, hour INTEGER, files TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS finish_draft AFTER INSERT ON day_info BEGIN
+              DELETE FROM draft_info WHERE day=NEW.day;
+            END;
             CREATE TABLE IF NOT EXISTS search_text(
               day TEXT NOT NULL, part INTEGER NOT NULL, late INTEGER NOT NULL, simple INTEGER NOT NULL, body TEXT NOT NULL,
               PRIMARY KEY(day DESC,part)
@@ -64,15 +74,45 @@ final class JournalDatabase {
                   DELETE FROM day_info WHERE day=\(key).day;
                   DELETE FROM search_text WHERE day=\(key).day;
                 END;
+                CREATE TRIGGER IF NOT EXISTS forget_draft_\(name) AFTER \(event) ON days BEGIN
+                  DELETE FROM draft_info WHERE day=\(key).day;
+                END;
                 """)
         }
     }
+
+    func daysWithPossibleMedia(changedOnly: Bool = false) throws -> [Day] {
+        var days = [Day]()
+        try query("""
+            SELECT day FROM days WHERE visible=1 \(changedOnly ? "AND dirty=1" : "")
+            AND NOT EXISTS (SELECT 1 FROM day_info WHERE day_info.day=days.day AND files='')
+            AND NOT EXISTS (SELECT 1 FROM draft_info WHERE draft_info.day=days.day AND files='')
+            ORDER BY day DESC
+            """) { row in
+            guard let key = sqlite3_column_text(row, 0), let day = Day(String(cString: key)) else {
+                throw JournalFailure.invalid
+            }
+            days.append(day)
+        }
+        return days
+    }
+
+    #if DEBUG
+    func journalMode() throws -> String {
+        var mode = ""
+        try query("PRAGMA journal_mode") { row in
+            if let text = sqlite3_column_text(row, 0) { mode = String(cString: text) }
+        }
+        return mode
+    }
+    #endif
 
     deinit { close() }
 
     func close() {
         if !closed { sqlite3_close_v2(db) }
         closed = true
+        draftParts.removeAll()
         cloudHours = nil
     }
 
@@ -95,7 +135,7 @@ final class JournalDatabase {
         }
     }
 
-    private func checkAccess() throws {
+    func checkAccess() throws {
         guard !closed, access?.locked != true else { throw JournalFailure.storage("请先解锁此间集。") }
     }
 
@@ -103,19 +143,20 @@ final class JournalDatabase {
         .storage(String(cString: sqlite3_errmsg(db)))
     }
 
-    private func execute(_ statement: String) throws {
+    func execute(_ statement: String) throws {
         try checkAccess()
         guard sqlite3_exec(db, statement, nil, nil, nil) == SQLITE_OK else { throw failure }
     }
 
     @discardableResult
-    private func query(_ sql: String, key: String? = nil, data: Data? = nil, cipher: SymmetricKey? = nil,
+    func query(_ sql: String, key: String? = nil, data: Data? = nil, cipher: SymmetricKey? = nil, text: String? = nil,
                        row: (OpaquePointer) throws -> Void = { _ in }) throws -> Int {
         try checkAccess()
         var handle: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &handle, nil) == SQLITE_OK, let handle else { throw failure }
         defer { sqlite3_finalize(handle) }
         if let key, sqlite3_bind_text(handle, 1, key, Int32(key.utf8.count), transient) != SQLITE_OK { throw failure }
+        if let text, sqlite3_bind_text(handle, 2, text, Int32(text.utf8.count), transient) != SQLITE_OK { throw failure }
         if let cipher {
             let bound = Self.withRawKey(cipher) { sqlite3_bind_text(handle, 2, $0, $1, transient) }
             guard bound == SQLITE_OK else { throw failure }
@@ -131,6 +172,7 @@ final class JournalDatabase {
             switch sqlite3_step(handle) {
             case SQLITE_ROW: try row(handle); count += 1
             case SQLITE_DONE: return count
+            case SQLITE_INTERRUPT where Task.isCancelled: throw CancellationError()
             default: throw failure
             }
         }
@@ -160,20 +202,23 @@ final class JournalDatabase {
 
     func transaction<T>(_ body: () throws -> T) throws -> T {
         try execute("BEGIN IMMEDIATE")
+        let originalVersion = contentVersion
         do {
             let result = try body()
             try execute("COMMIT")
             return result
         } catch {
             sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            contentVersion = originalVersion
+            draftParts.removeAll()
             cloudHours = nil
             throw error
         }
     }
 
-    private func bytes(_ statement: OpaquePointer) throws -> Data {
-        guard let address = sqlite3_column_blob(statement, 0) else { throw JournalFailure.invalid }
-        return Data(bytes: address, count: Int(sqlite3_column_bytes(statement, 0)))
+    func bytes(_ statement: OpaquePointer, column: Int32 = 0) throws -> Data {
+        guard let address = sqlite3_column_blob(statement, column) else { throw JournalFailure.invalid }
+        return Data(bytes: address, count: Int(sqlite3_column_bytes(statement, column)))
     }
 
     func days(visibleOnly: Bool = true, changedOnly: Bool = false) throws -> [Day] {
@@ -200,14 +245,15 @@ final class JournalDatabase {
         try checkAccess()
         if let cloudHours { return cloudHours }
         var hours = [Day: Int]()
-        try query("SELECT day,hour FROM day_info WHERE hour IS NOT NULL") { handle in
+        try query("SELECT day,hour FROM day_info WHERE hour IS NOT NULL UNION ALL " +
+                  "SELECT day,hour FROM draft_info WHERE hour IS NOT NULL") { handle in
             try Task.checkCancellation()
             guard let key = sqlite3_column_text(handle, 0), let day = Day(String(cString: key)) else {
                 throw JournalFailure.invalid
             }
             hours[day] = Int(sqlite3_column_int(handle, 1))
         }
-        try query("SELECT entry FROM days WHERE " + missing) { handle in
+        try query("SELECT entry FROM days WHERE " + missingReferences) { handle in
             try Task.checkCancellation()
             let entry = try decoder.decode(JournalEntry.self, from: bytes(handle))
             hours[entry.day] = entry.cloudHour
@@ -226,21 +272,73 @@ final class JournalDatabase {
         return result
     }
 
-    func put(_ entry: JournalEntry, dirty: Bool = true) throws {
+    func put(_ entry: JournalEntry, dirty: Bool = true, draft: Bool = false) throws {
         // Moves, restores, sync and automatic seals already own a transaction.
         try checkAccess()
         if sqlite3_get_autocommit(db) != 0 {
-            try transaction { try write(entry, dirty: dirty) }
+            try transaction { try write(entry, dirty: dirty, draft: draft) }
         } else {
-            try write(entry, dirty: dirty)
+            try write(entry, dirty: dirty, draft: draft)
         }
     }
 
-    private func write(_ entry: JournalEntry, dirty: Bool) throws {
+    // Only the live, multi-passage draft keeps encoded fragments. Codable
+    // owns every value and the envelope. The only join is an array of its
+    // complete JSON objects, never text from a diary or a filename.
+    private func encode(_ entry: JournalEntry, draft: Bool) throws -> Data {
+        #if DEBUG
+        reusedPassages = 0
+        #endif
+        guard draft, entry.passages.count > 1, entry.late.isEmpty, entry.sealedAt == nil else {
+            draftParts.removeAll()
+            return try encoder.encode(entry)
+        }
+        var shell = entry
+        shell.passages = []
+        let header = try encoder.encode(shell)
+        guard let range = header.range(of: Data(#""passages":[]"#.utf8)) else {
+            draftParts.removeAll()
+            return try encoder.encode(entry)
+        }
+        let closing = range.upperBound - 1
+        var result = Data(header[..<closing])
+        var next = [UUID: (Passage, Data)]()
+        var budget = 512 * 1024
+        for (i, part) in entry.passages.enumerated() {
+            if i > 0 { result.append(0x2C) }
+            let bytes: Data
+            if let cached = draftParts[part.id], cached.part == part {
+                #if DEBUG
+                reusedPassages += 1
+                #endif
+                bytes = cached.json
+            } else {
+                bytes = try encoder.encode(part)
+            }
+            result.append(bytes)
+            if bytes.count <= budget {
+                next[part.id] = (part, bytes)
+                budget -= bytes.count
+            }
+        }
+        result.append(header[closing...])
+        draftParts = next
+        return result
+    }
+
+    private func write(_ entry: JournalEntry, dirty: Bool, draft: Bool) throws {
         let visible = entry.isEmpty ? 0 : 1
-        let sql = "INSERT OR REPLACE INTO days VALUES(?,?,\(visible),\(dirty ? 1 : 0),\(entry.sealedAt == nil ? 0 : 1))"
-        try query(sql, key: entry.day.description, data: encoder.encode(entry))
-        if !entry.isEmpty { try index(entry) }
+        let sql = """
+            INSERT INTO days VALUES(?,?,\(visible),\(dirty ? 1 : 0),\(entry.sealedAt == nil ? 0 : 1))
+            ON CONFLICT(day) DO UPDATE SET entry=excluded.entry, visible=excluded.visible,
+              dirty=excluded.dirty, sealed=excluded.sealed
+            """
+        try query(sql, key: entry.day.description, data: encode(entry, draft: draft))
+        contentVersion &+= 1
+        if !entry.isEmpty {
+            if draft { try indexReferences(entry, draft: true) }
+            else { try index(entry) }
+        }
         if cloudHours != nil {
             let hour = entry.cloudHour
             if cloudHours?[entry.day] != hour { cloudHours?[entry.day] = hour }
@@ -259,6 +357,11 @@ final class JournalDatabase {
         try query("INSERT OR REPLACE INTO meta VALUES(?,?)", key: key, data: encoder.encode(value))
     }
 
+    func acknowledge(_ entry: JournalEntry) throws {
+        guard try self.entry(entry.day) == entry else { return }
+        try query("UPDATE days SET dirty=0 WHERE day=? AND dirty=1", key: entry.day.description)
+    }
+
     func markAllChanged() throws {
         try execute("UPDATE days SET dirty=1")
     }
@@ -273,6 +376,17 @@ final class JournalDatabase {
 extension JournalDatabase {
     private var missing: String {
         "visible=1 AND NOT EXISTS (SELECT 1 FROM day_info WHERE day_info.day=days.day)"
+    }
+
+    private var missingReferences: String {
+        missing + " AND NOT EXISTS (SELECT 1 FROM draft_info WHERE draft_info.day=days.day)"
+    }
+
+    func finishIndex(_ entry: JournalEntry) throws {
+        draftParts.removeAll()
+        guard !entry.isEmpty, try query("SELECT 1 FROM days WHERE day=? AND " + missing,
+                                        key: entry.day.description) == 1 else { return }
+        try transaction { try index(entry) }
     }
 
     // In plain Chinese and ASCII, literal prefiltering cannot lose a match.
@@ -304,11 +418,18 @@ extension JournalDatabase {
             try query("INSERT INTO search_text VALUES(?,\(part),\(late ? 1 : 0),\(simple ? 1 : 0),CAST(? AS TEXT))",
                       key: key, data: Data(text.utf8))
         }
-        // Insert this marker last, including for days with only audio or pictures.
+        // Older clients treat day_info as the search completion marker. Drafts
+        // must keep it absent so they can rebuild the index after an interruption.
+        try indexReferences(entry, draft: false)
+    }
+
+    private func indexReferences(_ entry: JournalEntry, draft: Bool) throws {
+        let key = entry.day.description
+        let table = draft ? "draft_info" : "day_info"
         // fileName is a generated UUID + alphanumeric extension, never a user path.
         let files = entry.media.map(\.fileName).joined(separator: "\n")
         let hour = entry.cloudHour.map(String.init) ?? "NULL"
-        try query("INSERT INTO day_info VALUES(?,\(hour),COALESCE(CAST(? AS TEXT),''))",
+        try query("INSERT INTO \(table) VALUES(?,\(hour),COALESCE(CAST(? AS TEXT),''))",
                   key: key, data: Data(files.utf8))
     }
 
@@ -319,33 +440,47 @@ extension JournalDatabase {
         guard try query("SELECT 1 FROM days WHERE " + missing + " LIMIT 1") > 0 else { return false }
         return try transaction {
             var entries = [JournalEntry]()
-            try query("SELECT entry,day FROM days WHERE " + missing + " ORDER BY day DESC LIMIT \(limit)") { row in
-                try Task.checkCancellation()
-                let entry = try decoder.decode(JournalEntry.self, from: bytes(row))
-                guard let key = sqlite3_column_text(row, 1), entry.day.description == String(cString: key),
-                      !entry.isEmpty else { throw JournalFailure.invalid }
-                entries.append(entry)
-            }
+            var bytesLeft = 2 * 1024 * 1024
+            enum Batch: Error { case full }
+            var more = false
+            do {
+                try query("SELECT entry,day FROM days WHERE " + missing + " ORDER BY day DESC LIMIT \(limit)") { row in
+                    try Task.checkCancellation()
+                    let length = Int(sqlite3_column_bytes(row, 0))
+                    guard entries.isEmpty || length <= bytesLeft else { throw Batch.full }
+                    let entry = try decoder.decode(JournalEntry.self, from: bytes(row))
+                    guard let key = sqlite3_column_text(row, 1), entry.day.description == String(cString: key),
+                          !entry.isEmpty else { throw JournalFailure.invalid }
+                    entries.append(entry)
+                    bytesLeft -= length
+                }
+            } catch Batch.full { more = true }
             for entry in entries {
                 try Task.checkCancellation()
                 try index(entry)
             }
-            return entries.count == limit
+            return more || entries.count == limit
         }
     }
 
     // Incomplete reference lists must never authorize removal of a file.
     func mediaReferences() throws -> Set<String>? {
-        guard try query("SELECT 1 FROM days WHERE " + missing + " LIMIT 1") == 0 else { return nil }
+        guard try query("SELECT 1 FROM days WHERE " + missingReferences + " LIMIT 1") == 0 else { return nil }
         var files = Set<String>()
-        try query("SELECT files FROM day_info WHERE files<>''") { row in
+        try query("SELECT files FROM day_info WHERE files<>'' UNION ALL SELECT files FROM draft_info WHERE files<>''") { row in
             guard let text = sqlite3_column_text(row, 0) else { throw JournalFailure.invalid }
             files.formUnion(String(cString: text).split(separator: "\n").map(String.init))
         }
         return files
     }
 
-    func matches(_ word: String, indexed: Bool) throws -> [Match] {
+    func matches(_ word: String, limit: Int? = nil, preview: (([Match]) -> Void)? = nil) throws -> [Match] {
+        // A rare or absent term may not produce a single row for SQLite's
+        // caller. Cancel even that scan when the search field changes.
+        try checkAccess()
+        try Task.checkCancellation()
+        sqlite3_progress_handler(db, 1000, { _ in Task.isCancelled ? 1 : 0 }, nil)
+        defer { sqlite3_progress_handler(db, 0, nil, nil) }
         let letters = word.unicodeScalars.filter { $0.properties.generalCategory != .nonspacingMark }
         let han = letters.allSatisfy(\.properties.isIdeographic) ? Array(letters) : []
         let literalHan = !han.isEmpty && word.unicodeScalars.allSatisfy { (0x3400...0x9FFF).contains($0.value) }
@@ -385,33 +520,78 @@ extension JournalDatabase {
                 pending = result
             }
         }
-        if indexed {
-            let sql = "SELECT day,late,body,simple FROM search_text" + predicate + " ORDER BY day DESC,part"
+        // Read draft or legacy rows directly. The indexed half stays ordered by
+        // its primary key, so common exact matches can end the query after a screen.
+        let sql = """
+            SELECT day,late,body,simple,NULL,part FROM search_text\(predicate)
+            UNION ALL SELECT day,0,NULL,0,entry,0 FROM days WHERE \(missing)
+            ORDER BY day DESC,part
+            """
+        let needle = literalHan && han.count >= 2 ? Array(word.utf8) : []
+        enum Stop: Error { case full }
+        do {
             try query(sql, key: predicate.isEmpty ? nil : word) { row in
                 try Task.checkCancellation()
+                try checkAccess()
                 guard let raw = sqlite3_column_text(row, 0) else { throw JournalFailure.invalid }
                 let key = String(cString: raw)
                 guard key != lastExact else { return }
-                guard let body = sqlite3_column_text(row, 2) else { throw JournalFailure.invalid }
-                let size = Int(sqlite3_column_bytes(row, 2))
-                let text = String(decoding: UnsafeBufferPointer(start: body, count: size), as: UTF8.self)
-                try consider(text, key: key, late: sqlite3_column_int(row, 1) != 0, simple: sqlite3_column_int(row, 3) != 0)
-            }
-        } else {
-            try query("SELECT entry,day FROM days WHERE visible=1 ORDER BY day DESC") { row in
-                try Task.checkCancellation()
-                let entry = try decoder.decode(JournalEntry.self, from: bytes(row))
-                let key = entry.day.description
-                guard let raw = sqlite3_column_text(row, 1), key == String(cString: raw) else { throw JournalFailure.invalid }
-                for (part, passage) in (entry.passages + entry.late).enumerated() {
-                    if key == lastExact { break }
-                    let text = passage.plainText
-                    try consider(text, key: key, late: part >= entry.passages.count, simple: isSimple(text))
+                if let blob = sqlite3_column_blob(row, 4) {
+                    let bytes = Data(bytes: blob, count: Int(sqlite3_column_bytes(row, 4)))
+                    let entry = try decoder.decode(JournalEntry.self, from: bytes)
+                    guard key == entry.day.description else { throw JournalFailure.invalid }
+                    for (part, passage) in (entry.passages + entry.late).enumerated() {
+                        if key == lastExact { break }
+                        try consider(passage.plainText, key: key, late: part >= entry.passages.count, simple: false)
+                    }
+                } else {
+                    guard let body = sqlite3_column_text(row, 2) else { throw JournalFailure.invalid }
+                    let size = Int(sqlite3_column_bytes(row, 2))
+                    let simple = sqlite3_column_int(row, 3) != 0
+                    if simple, !needle.isEmpty, !possibleMatch(body, size, needle) { return }
+                    let text = String(decoding: UnsafeBufferPointer(start: body, count: size), as: UTF8.self)
+                    try consider(text, key: key, late: sqlite3_column_int(row, 1) != 0, simple: simple)
+                }
+                // Emit once, on the row that actually completes this prefix.
+                if lastExact == key, exact.count == limit {
+                    guard let preview else { throw Stop.full }
+                    preview(exact)
                 }
             }
-        }
+        } catch Stop.full { return exact }
         if let pending { nearby.append(pending) }
-        return exact + nearby
+        let result = exact + nearby
+        if let limit, preview == nil { return Array(result.prefix(limit)) }
+        return result
+    }
+
+    // A simple Han match must contain the first two characters, with at
+    // most three ideographs between them. Filter misses in SQLite's UTF-8
+    // buffer before copying a passage to Swift. Rare supplementary characters
+    // go through the full Unicode matcher, which also produces the excerpt.
+    private func possibleMatch(_ body: UnsafePointer<UInt8>, _ count: Int, _ word: [UInt8]) -> Bool {
+        guard count >= word.count else { return false }
+        return word.withUnsafeBytes { raw in
+            let first = raw.baseAddress!
+            let second = first + 3
+            let end = body + count
+            var cursor = body
+            while end - cursor >= word.count, let match = memmem(cursor, end - cursor, first, 3) {
+                cursor = UnsafePointer(match.assumingMemoryBound(to: UInt8.self)) + 3
+                var next = cursor
+                var gap = 0
+                while end - next >= 3 {
+                    if memcmp(next, second, 3) == 0 { return true }
+                    guard gap < 3, next[0] >= 0xe0 else { break }
+                    if next[0] >= 0xf0 { return true }
+                    let scalar = Int(next[0] & 15) << 12 | Int(next[1] & 63) << 6 | Int(next[2] & 63)
+                    guard Unicode.Scalar(scalar)?.properties.isIdeographic == true else { break }
+                    next += 3
+                    gap += 1
+                }
+            }
+            return false
+        }
     }
 
     private func nearbyStart(_ word: [Unicode.Scalar], in text: String, literal: Bool) -> String.Index? {

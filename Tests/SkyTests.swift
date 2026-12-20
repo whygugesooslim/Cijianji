@@ -261,7 +261,10 @@ final class SkyTests: XCTestCase {
 
     @MainActor func testFloatingControlsKeepTheirHitAreasWithoutCoveringTheGaps() throws {
         let sky = SkyControls()
+        var presses: [Bool] = []
+        sky.onThemePress = { presses.append($0) }
         for width: CGFloat in [320, 402, 440] {
+            presses.removeAll()
             sky.frame = CGRect(x: 0, y: 0, width: width, height: 852)
             sky.setMenu(true, motion: false)
             sky.layoutIfNeeded()
@@ -277,6 +280,13 @@ final class SkyTests: XCTestCase {
                 XCTAssertTrue(sky.hitTest(CGPoint(x: area.midX - 27, y: area.midY + 22), with: nil) === button)
             }
             let first = try XCTUnwrap(keys.first)
+            keys.dropFirst().forEach { $0.sendActions(for: .touchDown) }
+            XCTAssertTrue(presses.isEmpty)
+            first.sendActions(for: .touchDown)
+            first.sendActions(for: .touchUpOutside)
+            first.sendActions(for: .touchDown)
+            first.sendActions(for: .touchCancel)
+            XCTAssertEqual(presses, [true, false, true, false])
             let center = first.convert(CGPoint(x: first.bounds.midX, y: first.bounds.midY), to: sky)
             XCTAssertNil(sky.hitTest(CGPoint(x: (center.x + sky.bounds.midX) / 2, y: center.y), with: nil))
             sky.setMenu(false, motion: false)
@@ -686,11 +696,51 @@ final class SkyTests: XCTestCase {
         XCTAssertNil(SkyArt(theme: .nebula, progress: stopped))
     }
 
+    @MainActor func testPressureKeepsSelectedSkyAndDistantLanding() async throws {
+        defer { SkyCache.trim(background: true) }
+        let initial = try XCTUnwrap(SkyArt(theme: .whiteNebula))
+        SkyCache.keep(initial)
+        let switching = Task.immediate { await SkyCache.load(.galaxy) }
+        SkyCache.trim(background: false)
+        let changed = await switching.value
+        let selected = try XCTUnwrap(changed)
+        XCTAssertEqual(selected.theme, .galaxy)
+        let destination: CGFloat = -4
+        let landing = Task.immediate { await SkyCache.load(.galaxy, at: destination, advance: true) }
+        SkyCache.trim(background: false)
+        let arrived = await landing.value
+        XCTAssertEqual(arrived?.field.bounded(destination), destination)
+        withExtendedLifetime((initial, selected)) {}
+    }
+
     @MainActor func testFullSizeArcPortraitsTilesAndSilentLoops() async throws {
-        defer { SceneArt.discardStills() }
+        let portraits = ScenePortraits()
+        XCTAssertNil(portraits.frame(at: 0, crystal: false, dissolving: false))
+        await portraits.prepareMenu(.glass)
+        XCTAssertEqual(Set(portraits.images.keys), [6])
+        await portraits.prepareMenu(.whiteNebula)
+        let menuCover = try XCTUnwrap(portraits.images[0])
+        XCTAssertEqual(Set(portraits.images.keys), [0])
+        await portraits.prepare([0, 5, 1])
+        XCTAssertTrue(portraits.images[0] === menuCover)
+        XCTAssertEqual(portraits.frame(at: 0.5, crystal: false, dissolving: false)?.position, 0.5)
+        XCTAssertEqual(portraits.frame(at: 3.25, crystal: false, dissolving: false)?.position, 0.5)
+        portraits.trim()
+        XCTAssertEqual(Set(portraits.images.keys), [0, 1])
+        let material = SceneArt.visible(at: 1, crystal: true, dissolving: true)
+        await portraits.prepare(material, required: material.count)
+        XCTAssertEqual(Set(portraits.images.keys), [1, 6])
+        XCTAssertEqual(portraits.frame(at: 1, crystal: true, dissolving: true)?.visible, material)
+        let jump = SceneArt.window(at: 3.25, crystal: false, dissolving: false)
+        await portraits.prepare(jump, required: 2)
+        XCTAssertEqual(portraits.frame(at: 3.25, crystal: false, dissolving: false)?.position, 3.25)
+        XCTAssertEqual(portraits.images.count, 3)
         XCTAssertEqual(SceneArt.all.count, SkyTheme.allCases.count)
         for (index, art) in SceneArt.all.enumerated() {
-            let image = try XCTUnwrap(art.portrait.cgImage)
+            let position = CGFloat(index == 6 ? 1 : index)
+            await portraits.prepare(SceneArt.window(at: position, crystal: index == 6, dissolving: false))
+            XCTAssertEqual(portraits.images.count, 3)
+            let image = try XCTUnwrap(portraits.images[index]?.cgImage)
             let cut = try XCTUnwrap(art.cut.cgImage)
             XCTAssertEqual(image.width, 1440)
             XCTAssertEqual(image.height, 3132)
@@ -710,6 +760,12 @@ final class SkyTests: XCTestCase {
                 XCTAssertNil(art.movie)
             }
         }
+        XCTAssertNil(portraits.images[ThemeArc.index(.galaxy)])
+        let pending = Task.immediate { await portraits.prepareMenu(.galaxy) }
+        portraits.trim(keepingFrame: false)
+        await pending.value
+        XCTAssertTrue(portraits.images.isEmpty)
+        XCTAssertNil(portraits.frame(at: 0, crystal: false, dissolving: false))
     }
 
     @MainActor func testAllThemesReuseLayersAndReleaseRenderer() throws {

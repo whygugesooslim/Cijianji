@@ -104,8 +104,13 @@ final class SkyUITests: XCTestCase {
         XCTAssertEqual(next.value as? String, "琉璃")
         XCTAssertEqual(wait(app.staticTexts["theme.name"]).frame, title)
         XCTAssertEqual(app.buttons["theme.confirm"].frame, entry)
-        wait(app.buttons["theme.confirm"]).tap()
-        wait(sky)
+        let enter = wait(app.buttons["theme.confirm"])
+        enter.tap()
+        XCTAssertTrue(wait(sky).wait(for: \.isHittable, toEqual: true, timeout: 4))
+        XCTAssertTrue(enter.waitForNonExistence(timeout: 3))
+        // Exercise the first live sky before restarting and checking persistence.
+        sky.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.46)).tap()
+        wait(app.buttons["sky.theme"])
         app.terminate()
         app.launch()
         let blank = wait(sky).coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.46))
@@ -135,6 +140,34 @@ final class SkyUITests: XCTestCase {
         XCTAssertTrue(wait(top).isSelected)
         XCTAssertEqual(top.frame.midX, home.midX, accuracy: 2)
         XCTAssertEqual(top.frame.midY, home.midY, accuracy: 2)
+    }
+
+    func testColdAppearanceWhileWriting() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("只在试用模拟器切换外观。")
+        #endif
+        let device = XCUIDevice.shared
+        let before = device.appearance
+        defer { device.appearance = before }
+        device.appearance = .dark
+        let app = try launch()
+        let sky = wait(app.descendants(matching: .any)["sky.surface"])
+        sky.pinch(withScale: 2.5, velocity: 2)
+        let field = wait(app.textViews["editor.text"].firstMatch)
+        field.typeText("2626")
+        try checkPaper(field, light: false)
+        device.appearance = .light
+        field.typeText("17")
+        try checkPaper(field, light: true)
+        device.appearance = .dark
+        field.typeText("38")
+        try checkPaper(field, light: false)
+        XCTAssertTrue((field.value as? String ?? "").contains("26261738"))
+        wait(app.buttons["entry.finish"]).tap()
+        device.appearance = .light
+        try checkPaper(wait(app.textViews["reader.text"].firstMatch), light: true)
+        wait(app.buttons["reader.close"]).tap()
+        wait(sky)
     }
 
     func testSystemAppearanceUpdatesOpenArcAndKeepsRiverTexture() throws {

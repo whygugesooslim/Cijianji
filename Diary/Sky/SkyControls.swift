@@ -34,6 +34,7 @@ final class SkyControls: UIView {
     private static let pearl = UIColor(red: 1, green: 0.964, blue: 0.887, alpha: 1)
     var onSelect: ((Int) -> Void)?
     var onMenu: ((Int) -> Void)?
+    var onThemePress: ((Bool) -> Void)?
     var onExit: (() -> Void)?
     var onSpread: (() -> Void)?
     var onPinch: (() -> Void)?
@@ -78,6 +79,12 @@ final class SkyControls: UIView {
             button.accessibilityLabel = icon.0
             button.accessibilityIdentifier = icon.1
             button.addAction(UIAction { [weak self] _ in self?.onMenu?(index) }, for: .touchUpInside)
+            if index == 0 {
+                // Opening the menu alone must not decode a full-screen image.
+                button.addAction(UIAction { [weak self] _ in self?.onThemePress?(true) }, for: .touchDown)
+                button.addAction(UIAction { [weak self] _ in self?.onThemePress?(false) },
+                                 for: [.touchCancel, .touchUpOutside])
+            }
         }
         back.isHidden = true
         back.accessibilityLabel = "回到首页"
@@ -163,6 +170,7 @@ final class SkyControls: UIView {
     func setMenu(_ show: Bool, motion: Bool) {
         guard showMenu != show else { return }
         showMenu = show
+        if !show { onThemePress?(false) }
         lastLevel = nil
         menu.isUserInteractionEnabled = show
         UIView.animate(withDuration: motion ? 0.28 : 0, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {

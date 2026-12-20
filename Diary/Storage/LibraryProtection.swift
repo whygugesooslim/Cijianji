@@ -5,11 +5,14 @@ import Foundation
 /// both the database and its attachments, even if the process exits mid-copy.
 enum LibraryProtection {
     enum Failure: LocalizedError {
-        case unavailable, committed
+        case unavailable, committed, full, space(required: UInt64, available: UInt64)
         var errorDescription: String? {
             switch self {
             case .unavailable: "转换未完成，原件已保留。请确认有空间另存一份日记和附件，再重试。"
+            case .full: "转换过程中存储空间已用完，原库已保留。请腾出空间后重试。"
             case .committed: "日记库已切换，请重新解锁以完成检查。"
+            case let .space(required, available):
+                "需临时使用约 \(LibraryUsage.label(required))，请再腾出 \(LibraryUsage.label(required - available)) 后重试。"
             }
         }
     }
@@ -66,19 +69,53 @@ enum LibraryProtection {
         return database
     }
 
+    // Estimate the target generation. SQLite page encryption and the journal
+    // need headroom. Media is written and verified one file at a time.
+    private static func preflight(_ folder: URL, files: [URL], encrypt: Bool, progress: Progress?,
+                                  availableBytes: UInt64?) throws -> UInt64 {
+        let journal = try LibraryUsage.journalSize(folder)
+        var required = journal + journal / 4 + (16 << 20)
+        var attachments: UInt64 = 0
+        for file in files {
+            try Task.checkCancellation()
+            if progress?.isCancelled == true { throw CancellationError() }
+            let bytes = try FileFrames.regularSize(file)
+            let target = try encrypt ? FileFrames.encryptedSize(bytes) : bytes
+            required += (target + 4095) / 4096 * 4096
+            attachments += bytes
+        }
+        let available: UInt64?
+        if let availableBytes { available = availableBytes }
+        else if let bytes = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage {
+            available = UInt64(clamping: bytes)
+        } else {
+            let attributes = try FileManager.default.attributesOfFileSystem(forPath: folder.path)
+            available = (attributes[.systemFreeSize] as? NSNumber)?.uint64Value
+        }
+        if let available, required > available { throw Failure.space(required: required, available: available) }
+        progress?.totalUnitCount = Int64(clamping: journal + 2 * attachments + 1)
+        return journal
+    }
+
     static func convert(_ folder: URL, source: JournalDatabase, media: MediaVault,
-                        to key: SymmetricKey?, holdingOriginal: Bool = false) throws -> JournalDatabase {
+                        to key: SymmetricKey?, holdingOriginal: Bool = false,
+                        progress: Progress? = nil, availableBytes: UInt64? = nil) throws -> JournalDatabase {
         let fm = FileManager.default
         var area = workArea(folder)
         let stage = area.appending(path: key == nil ? "Disabling" : "Enabling", directoryHint: .isDirectory)
         let file = stage.appending(path: "Journal.sqlite")
         let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.complete]
         do {
-            let known = ["Journal.sqlite", "Journal.sqlite-journal", "Journal.sqlite-wal", "Journal.sqlite-shm",
-                         "Media", ".DS_Store"]
+            let known = LibraryUsage.databaseFiles + ["Media", ".DS_Store"]
             let contents = try fm.contentsOfDirectory(atPath: folder.path)
             guard Set(contents).isSubset(of: known) else { throw Failure.unavailable }
             if fm.fileExists(atPath: area.path) { try fm.removeItem(at: area) }
+            let files = try media.storedFiles()
+            let journal = try preflight(folder, files: files, encrypt: key != nil,
+                                        progress: progress, availableBytes: availableBytes)
+            try Task.checkCancellation()
+            if progress?.isCancelled == true { throw CancellationError() }
             try fm.createDirectory(at: area, withIntermediateDirectories: false, attributes: protection)
             var flags = URLResourceValues()
             flags.isExcludedFromBackup = true
@@ -87,12 +124,20 @@ enum LibraryProtection {
             try source.export(to: file, key: key)
             try JournalDatabase(folder: stage, key: key).close()
             let target = MediaVault(directory: stage.appending(path: "Media"), session: VaultSession(key))
-            try media.copyContents(to: target)
-            try Task.checkCancellation()
+            progress?.completedUnitCount = Int64(clamping: journal)
+            try media.copyContents(to: target, files: files, progress: progress)
+            guard !media.hasActiveWrites, Set(files) == Set(try media.storedFiles()) else { throw Failure.unavailable }
             _ = try media.session.read()
+            progress?.isCancellable = false
+            try Task.checkCancellation()
+            if progress?.isCancelled == true { throw CancellationError() }
             try exchange(folder, stage)
         } catch {
             try? fm.removeItem(at: area)
+            if error is CancellationError { throw CancellationError() }
+            if (error as? CocoaError)?.code == .fileWriteOutOfSpace ||
+                (error as? POSIXError)?.code == .ENOSPC { throw Failure.full }
+            if let reason = error as? Failure { throw reason }
             throw Failure.unavailable
         }
 
@@ -102,6 +147,7 @@ enum LibraryProtection {
         do {
             let result = try JournalDatabase(folder: folder, key: key)
             if !holdingOriginal { try fm.removeItem(at: area) }
+            if let progress { progress.completedUnitCount = progress.totalUnitCount }
             return result
         } catch {
             throw Failure.committed
@@ -110,11 +156,11 @@ enum LibraryProtection {
 }
 
 extension JournalStore {
-    func protect(with key: SymmetricKey?) throws {
-        guard session == nil else { throw JournalFailure.busy }
+    func protect(with key: SymmetricKey?, progress: Progress? = nil) throws {
+        guard canMaintainLibrary else { throw JournalFailure.busy }
         let access = media.session
         if try access.read() == key { return }
-        db = try LibraryProtection.convert(folder, source: db, media: media, to: key)
+        db = try LibraryProtection.convert(folder, source: db, media: media, to: key, progress: progress)
         db.access = access
         access.changeIfOpen(key)
         if access.locked { db.close() }
@@ -122,9 +168,10 @@ extension JournalStore {
 
     // Keep the ciphertext intact until the Keychain confirms removal.
     // Block access across the suspension so no write can land in the wrong copy.
-    func removeProtection(removingKey: @Sendable () async throws -> Void) async throws {
-        guard session == nil, try media.session.read() != nil else { throw JournalFailure.busy }
-        let plain = try LibraryProtection.convert(folder, source: db, media: media, to: nil, holdingOriginal: true)
+    func removeProtection(progress: Progress? = nil, removingKey: @Sendable () async throws -> Void) async throws {
+        guard canMaintainLibrary, try media.session.read() != nil else { throw JournalFailure.busy }
+        let plain = try LibraryProtection.convert(folder, source: db, media: media, to: nil,
+                                                  holdingOriginal: true, progress: progress)
         media.session.lock()
         do {
             try Task.checkCancellation()

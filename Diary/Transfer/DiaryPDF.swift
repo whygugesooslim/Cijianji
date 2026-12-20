@@ -5,21 +5,31 @@ import ImageIO
 import UIKit
 
 enum DiaryPDF {
-    static func write(entries: [JournalEntry], media: MediaVault, to url: URL) throws {
+    static func write(count: Int, media: MediaVault, to url: URL,
+                      progress: Progress? = nil, entryAt: (Int) throws -> JournalEntry) throws {
         guard url.isFileURL else { throw JournalFailure.invalid }
-        guard entries.contains(where: { !$0.isEmpty }) else { throw JournalFailure.empty }
+        guard count > 0 else { throw JournalFailure.empty }
         let fm = FileManager.default
         let part = url.deletingLastPathComponent().appending(path: ".\(UUID().uuidString).partial")
         try Data().write(to: part, options: [.withoutOverwriting, .completeFileProtection])
         defer { try? fm.removeItem(at: part) }
         let book = try Book(media: media, to: part)
         do {
-            for entry in entries where !entry.isEmpty {
+            for index in 0..<count {
                 try autoreleasepool {
+                    try Task.checkCancellation()
+                    let entry = try entryAt(index)
+                    guard !entry.isEmpty else {
+                        progress?.completedUnitCount += 1
+                        return
+                    }
+                    book.progress = progress?.transferPart(Int64(entry.media.count) + 1)
                     try book.chapter(entry.day, notes: entry.passages)
                     try book.chapter(entry.day, notes: entry.late, title: entry.additionalTitle)
+                    book.progress?.completedUnitCount += 1
                 }
             }
+            guard book.pages > 0 else { throw JournalFailure.empty }
         } catch {
             book.finish()
             throw error
@@ -51,6 +61,7 @@ enum DiaryPDF {
         private var y: CGFloat = 0
         private var runningDate = ""
         private(set) var pages = 0
+        var progress: Progress?
 
         init(media: MediaVault, to url: URL) throws {
             self.media = media
@@ -254,9 +265,12 @@ enum DiaryPDF {
                                             kCGImageSourceCreateThumbnailWithTransform: true,
                                             kCGImageSourceThumbnailMaxPixelSize: 1100]
             try requireMedia(file)
-            guard let input = try media.imageSource(file),
-                  let image = CGImageSourceCreateThumbnailAtIndex(input, 0, options as CFDictionary)
-            else { throw JournalFailure.invalid }
+            let image: CGImage = try media.withImageSource(file) { input in
+                guard let decoded = CGImageSourceCreateThumbnailAtIndex(input, 0, options as CFDictionary) else {
+                    throw JournalFailure.invalid
+                }
+                return decoded
+            }
             guard drawing else { return image }
             // Preserve the transparent canvas, darkening only the pale strokes for light paper.
             guard let bitmap = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
@@ -296,6 +310,7 @@ enum DiaryPDF {
                     }
                     y -= height + (last ? (caption.isEmpty ? 10 : 4) : 7)
                     index += count
+                    progress?.completedUnitCount += Int64(count)
                 }
             }
             if !caption.isEmpty {
@@ -321,6 +336,7 @@ enum DiaryPDF {
             }
             label(String(format: "%d:%02d", seconds / 60, seconds % 60), x: margin + 124, at: y - 16, size: 9, tracking: 0.4)
             y -= 34
+            progress?.completedUnitCount += 1
         }
     }
 }

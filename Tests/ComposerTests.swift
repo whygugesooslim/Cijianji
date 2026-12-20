@@ -1,5 +1,8 @@
 import AVFAudio
+import CryptoKit
+import ImageIO
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import Diary
 
@@ -493,7 +496,7 @@ final class ComposerTests: XCTestCase {
             let deck = DiaryPlayback()
             released = deck
             defer { deck.stop() }
-            try deck.toggle(clip, in: vault, fraction: 0.10)
+            try await deck.toggle(clip, in: vault, fraction: 0.10)
             XCTAssertEqual(deck.fileID, clip.id)
             XCTAssertTrue(deck.playing)
             let observer = Task { await deck.followPlayback() }
@@ -506,13 +509,13 @@ final class ComposerTests: XCTestCase {
                 }
                 XCTAssertGreaterThan(deck.progress, position + 0.01)
             }
-            try deck.toggle(clip, in: vault, fraction: deck.progress)
+            try await deck.toggle(clip, in: vault, fraction: deck.progress)
             await observer.value
             XCTAssertFalse(deck.playing)
             XCTAssertEqual(deck.fileID, clip.id)
             XCTAssertGreaterThan(deck.progress, 0.55)
             deck.seek(to: 0.35)
-            try deck.toggle(clip, in: vault, fraction: deck.progress)
+            try await deck.toggle(clip, in: vault, fraction: deck.progress)
             XCTAssertTrue(deck.playing)
             XCTAssertEqual(deck.progress, 0.35, accuracy: 0.001)
             deck.pause()
@@ -521,12 +524,39 @@ final class ComposerTests: XCTestCase {
             XCTAssertEqual(deck.fileID, clip.id)
             deck.pause()
             XCTAssertEqual(deck.progress, saved)
-            try deck.toggle(clip, in: vault, fraction: saved)
+            try await deck.toggle(clip, in: vault, fraction: saved)
             XCTAssertEqual(deck.progress, saved, accuracy: 0.001)
-            deck.stop()
+            // Opening a missing clip must invalidate A's queued buffers and
+            // playback state, even when the new decoder never opens.
+            do {
+                try await deck.toggle(MediaFile(name: "缺少.m4a"), in: vault, fraction: 0)
+                XCTFail("缺件不能播放")
+            } catch is CancellationError { XCTFail("缺件应向用户说明原因") } catch { }
             XCTAssertFalse(deck.playing)
             XCTAssertNil(deck.fileID)
             XCTAssertEqual(deck.progress, 0)
+            XCTAssertEqual(deck.cachedBufferBytes, 0)
+            let starting = Task { try await deck.toggle(clip, in: vault, fraction: 0.05) }
+            let seekDeadline = ContinuousClock.now + .seconds(3)
+            while deck.fileID == nil && ContinuousClock.now < seekDeadline { await Task.yield() }
+            XCTAssertTrue(deck.canPause)
+            deck.seek(to: 0.61)
+            try await starting.value
+            XCTAssertTrue(deck.playing)
+            XCTAssertEqual(deck.progress, 0.61, accuracy: 0.001)
+            deck.stop()
+            let abandoned = Task { try await deck.toggle(clip, in: vault, fraction: 0.8) }
+            let openingDeadline = ContinuousClock.now + .seconds(3)
+            while deck.fileID == nil && ContinuousClock.now < openingDeadline { await Task.yield() }
+            XCTAssertEqual(deck.fileID, clip.id)
+            deck.stop()
+            try await deck.toggle(clip, in: vault, fraction: 0.2)
+            do { try await abandoned.value } catch is CancellationError { }
+            XCTAssertTrue(deck.playing)
+            XCTAssertEqual(deck.fileID, clip.id)
+            XCTAssertEqual(deck.progress, 0.2, accuracy: 0.001)
+            XCTAssertNil(deck.failedFileID)
+            deck.stop()
         }
         XCTAssertNil(released)
     }
@@ -669,6 +699,34 @@ final class ComposerTests: XCTestCase {
         }
     }
 
+    @MainActor func testOnlyCurrentEditorGetsTheNextFrameFocus() async throws {
+        final class FocusProbe: UITextView {
+            var attempts = 0
+            override func becomeFirstResponder() -> Bool { attempts += 1; return true }
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let cursor = InkCursor()
+        let id = UUID()
+        let inputs = [DiaryBlock(text: "第一段"), DiaryBlock(text: "第二段")].map { block in
+            InkEditor(block: block, passageID: id, editing: true, requested: true, cursor: cursor) { _ in }
+        }
+        let probes = [FocusProbe(), FocusProbe()]
+        let delegates = inputs.map { $0.makeCoordinator() }
+        for index in inputs.indices {
+            window.addSubview(probes[index])
+            cursor.focus(passage: id, block: inputs[index].block.id, fromStart: true)
+            delegates[index].update(inputs[index], view: probes[index])
+            delegates[index].focusWhenReady()
+        }
+        XCTAssertEqual(probes.map(\.attempts), [0, 0])
+        let deadline = ContinuousClock.now + .seconds(3)
+        while cursor.wantsFocus != nil && ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertEqual(probes.map(\.attempts), [0, 1])
+        XCTAssertEqual(probes[1].selectedRange.location, 0)
+        XCTAssertNil(cursor.wantsFocus)
+    }
+
     @MainActor func testEditorCoordinatorCanBeReleasedAfterFocusing() async {
         weak var prior: InkCoordinator?
         weak var priorCursor: InkCursor?
@@ -686,4 +744,636 @@ final class ComposerTests: XCTestCase {
         XCTAssertNil(prior)
         XCTAssertNil(priorCursor)
     }
+
+    @MainActor func testImageFormatsHighResRegionAndZoomPreservation() async throws {
+        defer { DiaryImages.purgeAll() }
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for locked in [false, true] {
+            let vault = MediaVault(directory: root.appending(path: locked ? "locked" : "plain"),
+                                   session: VaultSession(locked ? SymmetricKey(size: .bits256) : nil))
+            // PNG with transparent margin (drawing)
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1
+            fmt.opaque = false
+            let png = UIGraphicsImageRenderer(size: CGSize(width: 120, height: 80), format: fmt).pngData { ctx in
+                UIColor.systemOrange.setFill()
+                ctx.fill(CGRect(x: 20, y: 20, width: 40, height: 40))
+            }
+            fmt.opaque = true
+            let jpg = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 160), format: fmt).jpegData(withCompressionQuality: 0.85) { ctx in
+                UIColor.systemTeal.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 240, height: 160))
+            }
+            let heicData: Data? = {
+                let mut = NSMutableData()
+                guard let dest = CGImageDestinationCreateWithData(mut, UTType.heic.identifier as CFString, 1, nil),
+                      let cg = UIGraphicsImageRenderer(size: CGSize(width: 160, height: 120), format: fmt).image(actions: { ctx in
+                          UIColor.systemIndigo.setFill()
+                          ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 120))
+                      }).cgImage else { return nil }
+                CGImageDestinationAddImage(dest, cg, nil)
+                guard CGImageDestinationFinalize(dest) else { return nil }
+                return mut as Data
+            }()
+
+            if !locked {
+                let samples: [(UTType, Data?)] = [(.png, png), (.jpeg, jpg), (.heic, heicData)]
+                for (type, bytes) in samples {
+                    guard let bytes else { continue }
+                    let provider = NSItemProvider()
+                    provider.registerDataRepresentation(for: type, visibility: .all) { completion in
+                        completion(bytes, nil)
+                        return nil
+                    }
+                    let received = try await DiaryComposer.photoData(provider)
+                    XCTAssertEqual(received, bytes)
+                }
+            }
+            let storedPng = try await DiaryImages.store(png, in: vault, drawing: true)
+            let storedJpg = try await DiaryImages.store(jpg, in: vault)
+            XCTAssertEqual(try vault.load(storedPng), png)
+            XCTAssertEqual(try vault.load(storedJpg), jpg)
+            let decPng = try await DiaryImages.load(storedPng, in: vault, pixels: 90, cacheResult: false)
+            XCTAssertEqual(decPng.width, 90)
+            XCTAssertEqual(decPng.height, 60)
+            XCTAssertNotEqual(decPng.alphaInfo, .none)
+            let decJpg = try await DiaryImages.load(storedJpg, in: vault, pixels: 120, cacheResult: false)
+            XCTAssertEqual(decJpg.width, 120)
+            XCTAssertEqual(decJpg.height, 80)
+
+            if let heicData {
+                let storedHeic = try await DiaryImages.store(heicData, in: vault)
+                XCTAssertEqual(try vault.load(storedHeic), heicData)
+                let decHeic = try await DiaryImages.load(storedHeic, in: vault, pixels: 80, cacheResult: false)
+                XCTAssertEqual(decHeic.width, 80)
+                let heicTile = try await DiaryImages.loadRegion(storedHeic, in: vault,
+                    normalizedRect: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), maxPixels: 100)
+                XCTAssertEqual(heicTile.width, 80)
+                XCTAssertEqual(heicTile.height, 60)
+            }
+        }
+
+        // Oversized (> 4096 px) high-frequency checkerboard region crop stays sharp and bounded.
+        let vault = MediaVault(directory: root.appending(path: "region"),
+                               session: VaultSession(SymmetricKey(size: .bits256)))
+        let w = 4800, h = 3600
+        let space = CGColorSpaceCreateDeviceRGB()
+        var rawPixels = [UInt8](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let on = ((x / 4) + (y / 4)) % 2 == 0
+                let v: UInt8 = on ? 245 : 15
+                let i = (y * w + x) * 4
+                rawPixels[i] = v; rawPixels[i + 1] = v; rawPixels[i + 2] = v; rawPixels[i + 3] = 255
+            }
+        }
+        let bigData = try rawPixels.withUnsafeMutableBytes { buf -> Data in
+            let ctx = try XCTUnwrap(CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                              bytesPerRow: w * 4, space: space,
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            let cg = try XCTUnwrap(ctx.makeImage())
+            let out = NSMutableData()
+            let dest = try XCTUnwrap(CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil))
+            CGImageDestinationAddImage(dest, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+            return out as Data
+        }
+        let bigFile = try await DiaryImages.store(bigData, in: vault)
+        let region = try await DiaryImages.loadRegion(bigFile, in: vault,
+                                                      normalizedRect: CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2),
+                                                      maxPixels: 960)
+        XCTAssertLessThanOrEqual(max(region.width, region.height), 960)
+        XCTAssertLessThan(region.bytesPerRow * region.height, 8 << 20)
+        let providerData = try XCTUnwrap(region.dataProvider?.data) as Data
+        var minLuma: UInt8 = 255, maxLuma: UInt8 = 0
+        for i in stride(from: 0, to: min(providerData.count, 40_000), by: 4) {
+            minLuma = min(minLuma, providerData[i])
+            maxLuma = max(maxLuma, providerData[i])
+        }
+        XCTAssertGreaterThan(Int(maxLuma) - Int(minLuma), 140)
+
+        // PhotoZoomView preserves zoomScale and contentOffset across image swap.
+        let zoomView = PhotoZoomView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        zoomView.maximumZoomScale = 5
+        zoomView.delegate = zoomView
+        zoomView.addSubview(zoomView.photo)
+        let low = try await DiaryImages.load(bigFile, in: vault, pixels: 600, cacheResult: false)
+        zoomView.photo.image = UIImage(cgImage: low)
+        zoomView.layoutIfNeeded()
+        var destination: CGRect?
+        zoomView.onZoomChange = { _, scale, area, target in
+            XCTAssertEqual(scale, 2.5)
+            XCTAssertTrue(CGRect(x: 0, y: 0, width: 1, height: 1).contains(area))
+            destination = target
+        }
+        zoomView.zoomIn(at: CGPoint(x: 389, y: 440))
+        XCTAssertLessThanOrEqual(try XCTUnwrap(destination).maxX, 390)
+        XCTAssertEqual(zoomView.zoomScale, 1, "目标区域还未就绪，不得先放大底图")
+        zoomView.onZoomChange = nil
+
+        let window = zoomView.bounds.size
+        let portrait = MediaFile(name: "portrait.jpg", width: 1500, height: 4000)
+        XCTAssertEqual(DiaryImages.previewPixels(for: window, file: portrait, scale: 3), 844 * 3)
+        XCTAssertEqual(DiaryImages.previewPixels(for: window, file: bigFile, scale: 3), 390 * 3)
+        XCTAssertEqual(DiaryImages.previewPixels(for: window, file: MediaFile(name: "legacy.jpg"), scale: 3), 844 * 3)
+        let presentation = PhotoPresentation(file: bigFile, drawing: false, image: low)
+        let area = CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2)
+        try await presentation.prepare(in: vault, size: zoomView.bounds.size, scale: 3, zoom: 5, rect: area)
+        let prepared = try XCTUnwrap(presentation.tile)
+        XCTAssertEqual(prepared.rect, area)
+        XCTAssertEqual(prepared.image.width, 960)
+        NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        defer { DiaryImages.setConstrained(false) }
+        XCTAssertTrue(presentation.image === low)
+        XCTAssertTrue(presentation.tile?.image === prepared.image)
+        presentation.clear()
+        XCTAssertNil(presentation.image)
+        XCTAssertNil(presentation.tile)
+        await presentation.restore(in: vault, size: zoomView.bounds.size, scale: 3)
+        XCTAssertNotNil(presentation.image)
+        XCTAssertEqual(presentation.tile?.rect, area)
+        XCTAssertEqual(presentation.tile?.image.width, 960)
+        zoomView.zoomScale = 2.75
+        zoomView.contentOffset = CGPoint(x: 210, y: 340)
+        zoomView.applyZoomedImage(region)
+        XCTAssertEqual(zoomView.zoomScale, 2.75, accuracy: 0.001)
+        XCTAssertEqual(zoomView.contentOffset.x, 210, accuracy: 0.001)
+        XCTAssertEqual(zoomView.contentOffset.y, 340, accuracy: 0.001)
+    }
+
+    @MainActor func testZoomRegionMatchesImageIOInEveryOrientation() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = MediaVault(directory: root, session: VaultSession(SymmetricKey(size: .bits256)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let fixture = UIGraphicsImageRenderer(size: CGSize(width: 128, height: 96), format: format)
+            .image { ctx in
+                for y in 0..<6 {
+                    for x in 0..<8 {
+                        UIColor(red: CGFloat(x) / 7, green: CGFloat(y) / 5, blue: 0.25, alpha: 1).setFill()
+                        ctx.fill(CGRect(x: x * 16, y: y * 16, width: 16, height: 16))
+                    }
+                }
+            }
+        let raw = try XCTUnwrap(fixture.cgImage)
+        func pixels(_ image: CGImage) throws -> [UInt8] {
+            let buffer = try XCTUnwrap(CGContext(data: nil, width: image.width, height: image.height,
+                bitsPerComponent: 8, bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            buffer.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            let start = try XCTUnwrap(buffer.data).assumingMemoryBound(to: UInt8.self)
+            return Array(UnsafeBufferPointer(start: start, count: image.width * image.height * 4))
+        }
+        let region = CGRect(x: 0.125, y: 0.25, width: 0.625, height: 0.625)
+        for orientation in 1...8 {
+            let bytes = NSMutableData()
+            let destination = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil))
+            CGImageDestinationAddImage(destination, raw, [kCGImagePropertyOrientation: orientation] as CFDictionary)
+            XCTAssertTrue(CGImageDestinationFinalize(destination))
+            let file = try await DiaryImages.store(bytes as Data, in: vault)
+            XCTAssertEqual(file.width, orientation < 5 ? 128 : 96)
+            let full = try await DiaryImages.load(file, in: vault, pixels: 128, cacheResult: false)
+            let rect = region.applying(CGAffineTransform(scaleX: CGFloat(full.width), y: CGFloat(full.height)))
+            let expected = try XCTUnwrap(full.cropping(to: rect))
+            let tile = try await DiaryImages.loadRegion(file, in: vault, normalizedRect: region, maxPixels: 128)
+            XCTAssertEqual(tile.width, expected.width)
+            XCTAssertEqual(tile.height, expected.height)
+            let error = try zip(pixels(tile), pixels(expected)).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+            XCTAssertLessThan(error, tile.width * tile.height * 4 * 3, "EXIF \(orientation)")
+        }
+    }
+
+    @MainActor func testBitmapCacheBudgetCoalescingAndLockPurge() async throws {
+        defer {
+            DiaryImages.setConstrained(false)
+            DiaryImages.purgeAll()
+        }
+        DiaryImages.purgeAll()
+        DiaryImages.setConstrained(false)
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = VaultSession(SymmetricKey(size: .bits256))
+        let vault = MediaVault(directory: root, session: session)
+
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1
+        let payload = UIGraphicsImageRenderer(size: CGSize(width: 1400, height: 1400), format: fmt).jpegData(withCompressionQuality: 0.7) { ctx in
+            UIColor.systemBrown.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1400, height: 1400))
+        }
+        var files: [MediaFile] = []
+        for _ in 0..<8 {
+            files.append(try await DiaryImages.store(payload, in: vault))
+        }
+        // Coalesce concurrent requests for the same key.
+        let same = files[0]
+        let images = try await withThrowingTaskGroup(of: CGImage.self) { group in
+            for _ in 0..<4 {
+                group.addTask { try await DiaryImages.load(same, in: vault, pixels: 1200) }
+            }
+            var out: [CGImage] = []
+            for try await cg in group { out.append(cg) }
+            return out
+        }
+        XCTAssertEqual(images.count, 4)
+        XCTAssertTrue(images.allSatisfy { $0 === images[0] })
+
+        // Load > 32 MiB worth of 1200x1200 bitmaps (~5.5 MiB each) -> budget caps totalBytes <= 32 MiB.
+        for f in files {
+            _ = try await DiaryImages.load(f, in: vault, pixels: 1200)
+            XCTAssertLessThanOrEqual(DiaryImages.cachedBytes, 32 << 20)
+        }
+        // Memory pressure tightens budget to 12 MiB immediately.
+        DiaryImages.setConstrained(true)
+        XCTAssertLessThanOrEqual(DiaryImages.cachedBytes, 12 << 20)
+
+        DiaryImages.trim(keeping: [files[0].id])
+        for f in files.prefix(5) {
+            _ = try await DiaryImages.load(f, in: vault, pixels: 1200)
+        }
+        XCTAssertNotNil(DiaryImages.cached(files[0], in: vault, pixels: 1200))
+        XCTAssertLessThanOrEqual(DiaryImages.cachedBytes, 12 << 20)
+
+        // Purge & lock clears cache and prevents in-flight tasks from refilling.
+        let pending = Task { try await DiaryImages.load(files[1], in: vault, pixels: 1100) }
+        session.lock()
+        DiaryImages.purgeAll()
+        XCTAssertEqual(DiaryImages.cachedBytes, 0)
+        _ = try? await pending.value
+        XCTAssertEqual(DiaryImages.cachedBytes, 0)
+        XCTAssertNil(DiaryImages.cached(files[1], in: vault, pixels: 1100))
+    }
+
+    @MainActor func testColdPhotoHandoffCanFailBeRetargetedAndResize() async throws {
+        let root = Sample.root()
+        defer {
+            DiaryImages.setConstrained(false)
+            DiaryImages.purgeAll()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = try JournalStore(folder: root, access: VaultSession(SymmetricKey(size: .bits256)))
+        let pixels = UIGraphicsImageRenderer(size: CGSize(width: 720, height: 480)).jpegData(withCompressionQuality: 0.8) {
+            UIColor.systemBrown.setFill()
+            $0.fill(CGRect(x: 0, y: 0, width: 720, height: 480))
+        }
+        let file = try await DiaryImages.store(pixels, in: store.media)
+        let now = Date()
+        let day = Day(now, zone: .current)
+        let ticket = try await store.begin(day, at: now)
+        let picture = Passage(beganAt: now, blocks: [DiaryBlock(kind: .photo, assets: [file])])
+        _ = try await store.save([picture], in: ticket, revision: 1, mode: .finish, at: now)
+        let earlier = now.addingTimeInterval(-3 * 86_400)
+        let older = try await Sample.write(store, [Sample.note("清晰的原页", at: earlier)], at: earlier, mode: .seal)
+        let book = Notebook(store: store, locate: false)
+        book.pausePredictions(true)
+        try await book.load()
+        try await book.read(older.day)
+
+        let failure: @Sendable (MediaFile) async throws -> Void = { _ in throw JournalFailure.unavailableMedia }
+        try await DiaryImages.$beforeDecode.withValue(failure) {
+            do { try await book.read(day); XCTFail() } catch JournalFailure.unavailableMedia { }
+            do { try await book.start(day); XCTFail() } catch JournalFailure.unavailableMedia { }
+        }
+        XCTAssertEqual(book.page?.day, older.day)
+        let abandoned = await store.session
+        XCTAssertNil(abandoned)
+        XCTAssertFalse(book.writing)
+
+        // Change the requested day while the first cold bitmap is still
+        // waiting. Deliver its old result after the second request.
+        let retarget: @Sendable (MediaFile) async throws -> Void = { _ in
+            try await book.read(older.day)
+        }
+        do {
+            try await DiaryImages.$beforeDecode.withValue(retarget) { try await book.read(day) }
+            XCTFail("迟到的图片不能打开已取消的日期")
+        } catch is CancellationError { }
+        XCTAssertEqual(book.page?.day, older.day)
+        DiaryImages.purgeAll()
+        let resize: @Sendable (MediaFile) async throws -> Void = { _ in
+            await MainActor.run {
+                XCTAssertEqual(book.page?.day, older.day)
+                book.updateViewport(size: CGSize(width: 320, height: 640), scale: 2)
+                NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+                NotificationCenter.default.post(name: .NSProcessInfoPowerStateDidChange, object: nil)
+            }
+        }
+        try await DiaryImages.$beforeDecode.withValue(resize) { try await book.read(day) }
+        XCTAssertTrue(DiaryImages.constrained)
+        XCTAssertEqual(book.page?.day, day)
+        let targets = DiaryComposer.mediaTargets(in: book.visible, width: 320, viewportHeight: 640, scale: 2)
+        let target = try XCTUnwrap(targets.first)
+        let image = try XCTUnwrap(book.firstScreen?.image(file, in: store.media, pixels: target.pixels))
+        XCTAssertEqual(max(image.width, image.height), target.pixels, accuracy: 1)
+        try await book.start(day)
+        DiaryImages.purgeAll()
+        var edited = book.passages
+        edited[0].blocks[0].text = "刚改的图注"
+        book.replace(edited)
+        // Simulate deactivation inside the real busy handoff, before the
+        // normal autosave deadline. The eventual failure must not seal it.
+        func leaveWhilePreparing(_ original: Day, expecting text: String,
+                                 action: @MainActor @escaping () async throws -> Void) async throws {
+            let leave: @Sendable (MediaFile) async throws -> Void = { _ in
+                await MainActor.run {
+                    XCTAssertTrue(book.busy)
+                    book.preserveDraft()
+                }
+                for _ in 0..<50 {
+                    let draft = try await store.entry(original)
+                    if draft?.passages.first?.blocks.first?.text == text {
+                        XCTAssertNil(draft?.sealedAt)
+                        throw JournalFailure.unavailableMedia
+                    }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTFail("备图时切走应立即存稿")
+                throw JournalFailure.unavailableMedia
+            }
+            book.notice = nil
+            DiaryImages.$beforeDecode.withValue(leave) { book.perform(action) }
+            for _ in 0..<150 where book.busy { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(book.busy)
+            XCTAssertEqual(book.notice, JournalFailure.unavailableMedia.localizedDescription)
+            XCTAssertEqual(book.session?.day, original)
+            XCTAssertEqual(book.sealCount, 0)
+        }
+        try await leaveWhilePreparing(day, expecting: "刚改的图注") { try await book.finish(sealing: true) }
+        try await book.finish()
+        XCTAssertFalse(book.writing)
+        XCTAssertEqual(book.page?.media, [file])
+
+        let yesterday = WritingWindow(now: now).yesterday
+        try await book.start(yesterday)
+        book.replace([Sample.note("换日前刚写下的文字", at: now)])
+        let previous = book.session?.id
+        DiaryImages.purgeAll()
+        try await leaveWhilePreparing(yesterday, expecting: "换日前刚写下的文字") { try await book.switchTo(day) }
+        XCTAssertEqual(book.session?.id, previous)
+        let duringSwitch: @Sendable (MediaFile) async throws -> Void = { _ in
+            await MainActor.run {
+                XCTAssertEqual(book.session?.id, previous)
+                XCTAssertEqual(book.page?.day, yesterday)
+            }
+        }
+        try await DiaryImages.$beforeDecode.withValue(duringSwitch) { try await book.switchTo(day) }
+        XCTAssertEqual(book.session?.day, day)
+        let editorTargets = DiaryComposer.mediaTargets(in: book.visible, width: 320, viewportHeight: 640,
+                                                      scale: 2, editing: true)
+        let editorPixels = try XCTUnwrap(editorTargets.first?.pixels)
+        let editorImage = try XCTUnwrap(book.firstScreen?.image(file, in: store.media, pixels: editorPixels))
+        XCTAssertEqual(editorImage.width, editorPixels, accuracy: 1)
+        let saved = try await store.entry(yesterday)
+        XCTAssertEqual(saved?.passages.first?.blocks.first?.text, "换日前刚写下的文字")
+        try await book.finish()
+    }
+
+    @MainActor func testLargePortraitsSurviveFirstFrameUnderMemoryPressure() async throws {
+        let root = Sample.root()
+        defer {
+            DiaryImages.setConstrained(false)
+            DiaryImages.purgeAll()
+            try? FileManager.default.removeItem(at: root)
+        }
+        DiaryImages.purgeAll()
+        DiaryImages.setConstrained(true)
+        let store = try JournalStore(folder: root, access: VaultSession(SymmetricKey(size: .bits256)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let size = CGSize(width: 1100, height: 1650)
+        let bytes = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.75) { context in
+            UIColor.brown.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+        var passages = [Passage]()
+        for _ in 0..<3 {
+            let photo = try await DiaryImages.store(bytes, in: store.media)
+            passages.append(Passage(beganAt: Sample.midday, modifiedAt: Sample.midday,
+                                    blocks: [DiaryBlock(kind: .photo, assets: [photo])]))
+        }
+        try await Sample.write(store, passages, at: Sample.midday, mode: .seal)
+        let book = Notebook(store: store, locate: false)
+        book.pausePredictions(true)
+        book.updateViewport(size: CGSize(width: 440, height: 850), scale: 3)
+        try await book.read(Day(Sample.midday, zone: .gmt))
+        let visible = DiaryComposer.mediaTargets(in: book.visible, width: 440, viewportHeight: 850,
+                                                  scale: 3, yRange: 0...850)
+        XCTAssertEqual(visible.count, 2)
+        XCTAssertLessThanOrEqual(DiaryImages.cachedBytes, 12 << 20)
+        // At least one portrait has left the LRU. Both must still be ready
+        // before the first geometry callback, even after the cache is trimmed.
+        XCTAssertTrue(visible.contains { DiaryImages.cached($0.file, in: store.media, pixels: $0.pixels) == nil })
+        let frame = try XCTUnwrap(book.firstScreen)
+        DiaryImages.trim(keeping: [], aggressive: true)
+        XCTAssertEqual(DiaryImages.cachedBytes, 0)
+        for item in visible {
+            let image = try XCTUnwrap(frame.image(item.file, in: store.media, pixels: item.pixels))
+            XCTAssertEqual(max(image.width, image.height), item.pixels, accuracy: 1)
+            XCTAssertTrue(frame.image(item.file, in: store.media, pixels: item.pixels, take: true) === image)
+            XCTAssertNil(frame.image(item.file, in: store.media, pixels: item.pixels))
+        }
+        try await book.read(Day(Sample.midday, zone: .gmt))
+        let pending = try XCTUnwrap(book.firstScreen)
+        let first = try XCTUnwrap(visible.first)
+        store.media.session.lock()
+        XCTAssertNil(pending.image(first.file, in: store.media, pixels: first.pixels))
+        book.close()
+        XCTAssertNil(book.firstScreen)
+    }
+
+    @MainActor func testTwoHundredPhotosFirstScreenOnlyAndBoundedScrollCache() async throws {
+        let originalBudget = DiaryImages.constrained
+        defer {
+            DiaryImages.setConstrained(originalBudget)
+            DiaryImages.purgeAll()
+        }
+        DiaryImages.setConstrained(false)
+        DiaryImages.purgeAll()
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root, access: VaultSession(SymmetricKey(size: .bits256)))
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1
+        let sample = UIGraphicsImageRenderer(size: CGSize(width: 900, height: 675), format: fmt).jpegData(withCompressionQuality: 0.75) { ctx in
+            UIColor.systemGreen.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 900, height: 675))
+        }
+        var photos: [MediaFile] = []
+        for _ in 0..<200 {
+            photos.append(try await DiaryImages.store(sample, in: store.media))
+        }
+        let rowsBefore = DiaryImages.rows(photos, width: 320)
+        let block = DiaryBlock(kind: .photo, assets: photos)
+        let insertion = DiaryComposer.insertionTargets(block, viewport: CGSize(width: 393, height: 852), scale: 3)
+        XCTAssertEqual(insertion.first?.file, photos.first)
+        XCTAssertEqual(insertion.last?.file, photos.last)
+        XCTAssertLessThan(insertion.count, 40)
+        XCTAssertFalse(insertion.contains { $0.file.id == photos[100].id })
+        let spread = try XCTUnwrap(DiaryImages.rows(photos, width: 393 * (1 - 2 * 0.107)).first)
+        let fitted = CGSize(width: spread.height * DiaryImages.ratio(photos[0]), height: spread.height)
+        XCTAssertEqual(insertion.first?.pixels, DiaryImages.targetPixels(for: fitted, file: photos[0], scale: 3))
+
+        try await Sample.write(store, [Passage(beganAt: Sample.midday, modifiedAt: Sample.midday,
+                                               blocks: [block])],
+                               at: Sample.midday, mode: .seal)
+        let book = Notebook(store: store, locate: false)
+        book.updateViewport(size: CGSize(width: 393, height: 852), scale: 3)
+        try await book.read(Day(Sample.midday, zone: .gmt))
+
+        let firstTargets = DiaryComposer.mediaTargets(in: book.visible, width: 393, viewportHeight: 852, scale: 3)
+        XCTAssertLessThan(firstTargets.count, 25)
+        for item in firstTargets where item.minY < 852 {
+            XCTAssertNotNil(DiaryImages.cached(item.file, in: store.media, pixels: item.pixels))
+        }
+        XCTAssertNil(DiaryImages.cached(photos[190], in: store.media, pixels: firstTargets[0].pixels))
+
+        // Use the live prediction window. Count each arrival once, including
+        // reversals, independently of repeated SwiftUI body evaluations.
+        let height: CGFloat = 852
+        var pending = [UUID: Int]()
+        var previous = Set<UUID>()
+        var prepared = 0, unused = 0, hits = 0, arrivals = 0, peak = 0
+        let all = DiaryComposer.mediaTargets(in: book.visible, width: 393, viewportHeight: height,
+                                             scale: 3, yRange: 0...CGFloat.greatestFiniteMagnitude)
+        let bottom = max(0, try XCTUnwrap(all.last).maxY - height)
+        let offsets = Array(stride(from: CGFloat(0), to: bottom, by: 600)) + [bottom]
+        XCTAssertFalse(DiaryImages.constrained)
+        for (i, offset) in (offsets + offsets.reversed()).enumerated() {
+            let velocity: CGFloat = i < offsets.count ? 3000 : -3000
+            let range = ScrollLookahead.range(offsetY: offset, height: height, velocity: velocity,
+                                               decodeTime: 0.035, limited: false)
+            let window = all.filter { $0.maxY >= range.lowerBound && $0.minY <= range.upperBound }
+            let screen = Set(window.filter { $0.maxY >= offset && $0.minY < offset + height }.map(\.file.id))
+            DiaryImages.trim(keeping: screen)
+            for item in window where !previous.contains(item.file.id) {
+                let id = item.file.id
+                let hot = DiaryImages.cached(item.file, in: store.media, pixels: item.pixels) != nil
+                let visible = screen.contains(id)
+                if visible {
+                    arrivals += 1
+                    if hot { hits += 1; pending[id] = nil }
+                }
+                if !hot {
+                    unused += pending.removeValue(forKey: id) ?? 0
+                    let image = try await DiaryImages.load(item.file, in: store.media, pixels: item.pixels,
+                                                          priority: visible ? 3 : 2)
+                    if !visible {
+                        let cost = image.bytesPerRow * image.height
+                        pending[id] = cost
+                        prepared += cost
+                    }
+                }
+                peak = max(peak, DiaryImages.cachedBytes)
+                XCTAssertLessThanOrEqual(peak, 32 << 20)
+            }
+            previous = screen
+        }
+        unused += pending.values.reduce(0, +)
+        print("[BENCH] 200图往返 就绪=\(hits)/\(arrivals) 预读=\(prepared)B 未用=\(unused)B 位图峰值=\(peak)B")
+        XCTAssertGreaterThan(prepared, 0)
+        XCTAssertEqual(hits, arrivals)
+        XCTAssertLessThan(unused, prepared)
+        let rowsAfter = DiaryImages.rows(photos, width: 320)
+        XCTAssertEqual(rowsBefore.map(\.height), rowsAfter.map(\.height))
+
+        book.pausePredictions(true)
+        DiaryImages.setConstrained(true)
+        DiaryImages.purgeAll()
+        try await book.read(Day(Sample.midday, zone: .gmt))
+        XCTAssertLessThanOrEqual(DiaryImages.cachedBytes, 12 << 20)
+        for item in firstTargets {
+            let hit = DiaryImages.cached(item.file, in: store.media, pixels: item.pixels) != nil
+            XCTAssertEqual(hit, item.minY < 852)
+        }
+        XCTAssertTrue(firstTargets.contains { $0.minY >= 852 })
+    }
+
+    #if targetEnvironment(simulator)
+    @MainActor func testEncryptedLongAudioStreamingSeekPauseAndTamperStop() async throws {
+        try XCTSkipIf(AVAudioSession.sharedInstance().isOtherAudioPlaying, "避免打断其他音频。")
+        let originalBudget = DiaryImages.constrained
+        defer { DiaryImages.setConstrained(originalBudget) }
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = VaultSession(SymmetricKey(size: .bits256))
+        let vault = MediaVault(directory: root, session: session)
+
+        let clip = try Sample.recording(in: vault, segments: 24, bitRate: 128_000)
+        let cipherSize = try FileFrames.regularSize(vault.url(for: clip))
+        XCTAssertGreaterThan(cipherSize, UInt64(3 * FileFrames.chunk))
+
+        let deck = DiaryPlayback()
+        defer { deck.stop() }
+        try await deck.toggle(clip, in: vault, fraction: 0.02)
+        XCTAssertTrue(deck.playing)
+        XCTAssertLessThanOrEqual(deck.cachedBufferBytes, 3 * FileFrames.chunk)
+        let observer = Task { await deck.followPlayback() }
+        defer { observer.cancel() }
+        // Verify no plaintext playback copy exists in scratch directory.
+        let scratchFiles = (try? FileManager.default.contentsOfDirectory(atPath: MediaVault.scratch.path)) ?? []
+        XCTAssertFalse(scratchFiles.contains(clip.fileName))
+
+        // Cross-chunk seek to 78% and verify playback advances past 78%.
+        for point in [0.32, 0.87, 0.06, 0.78] { deck.seek(to: point) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1.5))
+        while deck.playing && deck.progress <= 0.7802 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertGreaterThan(deck.progress, 0.78)
+        XCTAssertLessThanOrEqual(deck.cachedBufferBytes, 3 * FileFrames.chunk)
+
+        // Pause retains stream buffer; seeking while paused updates position without reopening; resume plays from new spot.
+        deck.pause()
+        await observer.value
+        XCTAssertFalse(deck.playing)
+        XCTAssertGreaterThan(deck.cachedBufferBytes, 0)
+        deck.seek(to: 0.25)
+        try await deck.toggle(clip, in: vault, fraction: deck.progress)
+        XCTAssertTrue(deck.playing)
+        XCTAssertEqual(deck.progress, 0.25, accuracy: 0.002)
+
+        NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        await Task.yield()
+        XCTAssertTrue(deck.playing)
+        XCTAssertLessThanOrEqual(deck.cachedBufferBytes, FileFrames.chunk)
+        deck.pause()
+        NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        await Task.yield()
+        XCTAssertEqual(deck.cachedBufferBytes, 0)
+        XCTAssertEqual(deck.fileID, clip.id)
+        try await deck.toggle(clip, in: vault, fraction: deck.progress)
+        XCTAssertTrue(deck.playing)
+
+        // Tamper chunk 1 in the encrypted file and seek into chunk 1.
+        let url = vault.url(for: clip)
+        var corrupted = try Data(contentsOf: url)
+        let tamperOffset = FileFrames.headerLength + FileFrames.chunk + FileFrames.overhead + 256
+        corrupted[tamperOffset] ^= 0xFF
+        try corrupted.write(to: url)
+        deck.stop()
+        XCTAssertEqual(deck.cachedBufferBytes, 0)
+
+        // Seek directly into tampered chunk 1 (around 45% of the file): either throws immediately or stops with streamError.
+        var rejectedCorruptedChunk = false
+        do {
+            try await deck.toggle(clip, in: vault, fraction: 0.45)
+            let errDeadline = ContinuousClock.now.advanced(by: .seconds(1.5))
+            while deck.playing && deck.failedFileID == nil && ContinuousClock.now < errDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            if !deck.playing && deck.failedFileID == clip.id {
+                rejectedCorruptedChunk = true
+            }
+        } catch {
+            rejectedCorruptedChunk = true
+        }
+        XCTAssertTrue(rejectedCorruptedChunk)
+        XCTAssertFalse(deck.playing)
+        XCTAssertNil(deck.fileID)
+        XCTAssertEqual(deck.cachedBufferBytes, 0)
+    }
+    #endif
 }

@@ -4,7 +4,10 @@
 
 static Pixel star(float x, float y, uint32_t seed) {
     float r2=x*x+y*y,edge=smooth(1,.36f,r2);
-    float core=expf(-r2*1800)+.6f*expf(-r2*218);
+    // Inverse squared radii in stamp space. Smaller coefficients widen the
+    // central light. Keep the two shoulders distinct from the axial rays.
+    const float pinFalloff=1800, shoulderFalloff=218;
+    float core=expf(-r2*pinFalloff)+.6f*expf(-r2*shoulderFalloff);
     float glow=.35f*expf(-r2*44)+.13f*expf(-r2*6);
     float rays=.83f*expf(-fabsf(x)*119-11*fabsf(y))+.92f*expf(-fabsf(y)*123-9*fabsf(x));
     float white=unit(core+rays);
@@ -75,8 +78,8 @@ void sky_paint_stamp(uint8_t *rgba, int side, SkyStamp stamp, uint32_t seed) {
 SkyLanding sky_landing(const uint8_t *rgba, int width, int height, int span, SkyPlate plate,
                        int row, float preferredX, float minOffset, float maxOffset) {
     SkyLanding best={preferredX,0};
-    if (!rgba || plate==SkyFragments || span<64 || width<span || width>2048 ||
-        height<1 || height>12000 || row<0 || row>=height) return best;
+    if (!rgba || plate==SkyFragments || span<64 || width<span || width>SkyStripMaxWidth ||
+        height<1 || height>SkyStripMaxHeight || row<0 || row>=height) return best;
     const Pixel *src=(const Pixel *)rgba;
     const int cloud=plate==SkyNebula;
     int step=(int)roundf(span*.012f);

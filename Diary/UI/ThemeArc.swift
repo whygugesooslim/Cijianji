@@ -70,45 +70,115 @@ struct SceneArt {
         guard let url, let image = UIImage(contentsOfFile: url.path) else { return UIImage() }
         return image.preparingForDisplay() ?? image
     }
-    // Pin the current scene and the two visible preview tiles on either
-    // side. A fast reversal can reach the outer tile in a few frames.
-    @MainActor private static var cache = [URL: UIImage]()
-    @MainActor private func keep(_ image: UIImage) {
-        if let still { Self.cache[still] = image }
-    }
-    // Use the full size still on the first frame, also when motion is off.
-    @MainActor var portrait: UIImage {
-        if let still, let image = Self.cache[still] { return image }
-        let image = Self.decode(still)
-        keep(image)
-        return image
-    }
-    static func window(at position: CGFloat, crystal: Bool, dissolving: Bool, dragging: Bool) -> [Int] {
-        let center = Int(position.rounded())
-        func key(_ n: Int) -> Int { ThemeArc.slot(n) == 1 && crystal ? 6 : ThemeArc.slot(n) }
-        var result = [key(center), key(center - 1), key(center + 1)]
-        if (!dragging && ThemeArc.slot(center) == 1) || (dissolving && abs(ThemeArc.delta(position - 1)) < 1) {
-            result.append(crystal ? 1 : 6)
+    // A JPEG already in ImageIO cannot be interrupted. Queue only one decode
+    // at a time, checking for a superseded target before allocating its pixels.
+    static let decoder = Decoder()
+    actor Decoder {
+        func portrait(_ index: Int) -> UIImage? {
+            guard !Task.isCancelled, let url = SceneArt.all[index].still,
+                  let image = UIImage(contentsOfFile: url.path), !Task.isCancelled else { return nil }
+            let prepared = image.preparingForDisplay() ?? image
+            return Task.isCancelled ? nil : prepared
         }
-        result += [key(center - 2), key(center + 2)]
-        // A flick can cross half the circle. Start the far plate at touch
-        // down and drop it when the gesture ends, not on each detent.
-        if dragging { result.append(key(center + 3)) }
+    }
+
+    static func visible(at position: CGFloat, crystal: Bool, dissolving: Bool) -> [Int] {
+        let mix = SceneMix(position)
+        var result = [Int]()
+        for slot in [mix.first, mix.second] where mix.weight(slot) > 0 {
+            result.append(slot == 1 && crystal ? 6 : slot)
+            if slot == 1 && dissolving { result.append(crystal ? 1 : 6) }
+        }
         return result
     }
-    @MainActor static func discardStills() { cache.removeAll() }
-    @MainActor static func prepareNeighbors(_ window: [Int]) async {
+
+    // Keep both contributors across the 5 → 0 seam. A water-material
+    // dissolve borrows one neighbor's slot until its animation finishes.
+    static func window(at position: CGFloat, crystal: Bool, dissolving: Bool) -> [Int] {
+        var result = visible(at: position, crystal: crystal, dissolving: dissolving)
+        let center = Int(position.rounded())
+        for i in [center - 1, center + 1] where result.count < 3 {
+            let slot = ThemeArc.slot(i)
+            let key = slot == 1 && crystal ? 6 : slot
+            if !result.contains(key) { result.append(key) }
+        }
+        return result
+    }
+}
+
+/// Owned by a single selector. Cache misses keep all layers of the last
+/// complete composition together, including title, status bar and glass.
+@MainActor @Observable
+final class ScenePortraits {
+    struct Frame {
+        let position: CGFloat
+        let crystal: Bool
+        let dissolving: Bool
+        var visible: [Int] { SceneArt.visible(at: position, crystal: crystal, dissolving: dissolving) }
+    }
+
+    private(set) var images: [Int: UIImage] = [:]
+    @ObservationIgnored private var last: Frame?
+    @ObservationIgnored private var revision = 0
+    @ObservationIgnored private var pending: (index: Int, task: Task<UIImage?, Never>)?
+
+    // A fast tap or an arc crossing can change the window before its first
+    // portrait finishes. Hand that exact decode to the next request.
+    private func load(_ index: Int) async -> UIImage? {
+        if let pending, pending.index == index { return await pending.task.value }
+        pending?.task.cancel()
+        let task = Task { await SceneArt.decoder.portrait(index) }
+        pending = (index, task)
+        let image = await task.value
+        if pending?.task == task { pending = nil }
+        return image
+    }
+
+    func frame(at position: CGFloat, crystal: Bool, dissolving: Bool) -> Frame? {
+        let requested = Frame(position: position, crystal: crystal, dissolving: dissolving)
+        if requested.visible.allSatisfy({ images[$0] != nil }) { last = requested }
+        guard let last, last.visible.allSatisfy({ images[$0] != nil }) else { return nil }
+        return last
+    }
+
+    // Pressing the theme button only requests its own portrait.
+    // prepare() reuses this exact image when adding the two neighbours.
+    func prepareMenu(_ theme: SkyTheme) async {
+        await prepare([theme == .glass ? 6 : ThemeArc.index(theme)])
+    }
+
+    func trim(keepingFrame: Bool = true) {
+        pending?.task.cancel()
+        pending = nil
+        revision &+= 1
+        if !keepingFrame { last = nil }
+        images = images.filter { last?.visible.contains($0.key) == true }
+    }
+
+    func prepare(_ window: [Int], required: Int = 1) async {
         guard !Task.isCancelled else { return }
-        let pinned = Set(window.compactMap { all[$0].still })
-        cache = cache.filter { pinned.contains($0.key) }
-        for i in window {
-            guard !Task.isCancelled else { return }
-            let art = all[i]
-            guard let url = art.still else { continue }
-            if cache[url] != nil { continue }
-            let image = await Task.detached(priority: .userInitiated) { decode(url) }.value
-            guard !Task.isCancelled else { return }
-            if cache[url] == nil { art.keep(image) }
+        revision &+= 1
+        let ticket = revision
+        let wanted = Array(window.prefix(3))
+        let goal = wanted.prefix(max(1, required))
+        let desired = Set(wanted)
+        // Keep the outgoing pair until all incoming layers are present.
+        // Release it *before* preparing another neighbor, especially on a
+        // jump between unrelated positions of the arc.
+        let retained = Set(last?.visible ?? []).union(desired)
+        if images.keys.contains(where: { !retained.contains($0) }) {
+            images = images.filter { retained.contains($0.key) }
+        }
+        var next = images.filter { desired.contains($0.key) }
+        for i in goal where next[i] == nil {
+            guard let image = await load(i), !Task.isCancelled, ticket == revision else { return }
+            next[i] = image
+        }
+        guard !Task.isCancelled, ticket == revision else { return }
+        if images.keys != next.keys { images = next }
+        for i in wanted.dropFirst(goal.count) where images[i] == nil {
+            guard let image = await load(i), !Task.isCancelled, ticket == revision else { return }
+            images[i] = image
         }
     }
 }

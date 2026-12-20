@@ -64,9 +64,9 @@ private struct Fan {
     }
 }
 
-// Interpolate a single coordinate. During a tap, recapturing a drag now
-// starts at the tile actually under the finger, not its future destination.
-private struct Presentation<Content: View>: View, Animatable {
+// Share the actual animation position between the image and its controls,
+// including the status bar during the launch dissolve.
+struct ScenePosition<Content: View>: View, Animatable {
     nonisolated var position: CGFloat
     let render: (CGFloat) -> Content
     nonisolated var animatableData: CGFloat {
@@ -165,7 +165,7 @@ private struct EntryFace: View {
 struct ThemeSelector: View {
     let initial: SkyTheme
     let first: Bool
-    let paused: Bool
+    let controlsHidden: Bool
     let settings: () -> Void
     let dismiss: () -> Void
     let apply: (SkyTheme) -> Void
@@ -176,6 +176,13 @@ struct ThemeSelector: View {
     @AppStorage("riverGlass") private var rememberedGlass = false
     @State private var finish: Bool?
     @State private var switchingSurface = false
+    @State private var pendingSurface: Bool?
+    @State private var portraits: ScenePortraits
+    @Environment(\.diaryResourcesLimited) private var limited
+    private struct Preparation: Equatable {
+        let order: [Int]
+        let needed: Int
+    }
     @State private var surfaceChange = 0
     @State private var target: CGFloat
     @State private var origin: CGFloat?
@@ -185,12 +192,14 @@ struct ThemeSelector: View {
     @State private var generation = 0
 
     init(
-        initial: SkyTheme, first: Bool, paused: Bool = false, settings: @escaping () -> Void = {},
+        initial: SkyTheme, first: Bool, portraits: ScenePortraits = ScenePortraits(),
+        controlsHidden: Bool = false, settings: @escaping () -> Void = {},
         dismiss: @escaping () -> Void = {}, apply: @escaping (SkyTheme) -> Void
     ) {
         self.initial = initial
         self.first = first
-        self.paused = paused
+        _portraits = State(initialValue: portraits)
+        self.controlsHidden = controlsHidden
         self.settings = settings
         self.dismiss = dismiss
         self.apply = apply
@@ -208,8 +217,26 @@ struct ThemeSelector: View {
 
     var body: some View {
         GeometryReader { geo in
-            Presentation(position: target) { current in
-                stage(geo.size, at: current)
+            ScenePosition(position: target) { current in
+                let blending = switchingSurface || pendingSurface != nil
+                let visible = SceneArt.visible(at: current, crystal: crystal, dissolving: blending)
+                let order = limited || controlsHidden ? visible
+                    : SceneArt.window(at: current, crystal: crystal, dissolving: blending)
+                let preparation = Preparation(order: phase == .active ? order : [], needed: visible.count)
+                return ZStack {
+                    if let frame = portraits.frame(at: current, crystal: crystal, dissolving: switchingSurface) {
+                        stage(geo.size, at: frame.position, crystal: frame.crystal, switchingSurface: frame.dissolving)
+                            .transition(first ? .identity : .opacity)
+                    }
+                }
+                .animation(first ? nil : .easeOut(duration: 0.16), value: portraits.images.isEmpty)
+                .task(id: preparation) {
+                    guard phase == .active else { return }
+                    await portraits.prepare(preparation.order, required: preparation.needed)
+                }
+                .onChange(of: portraits.images[1] != nil && portraits.images[6] != nil) { _, ready in
+                    if ready, let pendingSurface { switchMaterial(pendingSurface, change: surfaceChange) }
+                }
             }
         }
         .ignoresSafeArea()
@@ -222,20 +249,14 @@ struct ThemeSelector: View {
         }
         .onDisappear {
             preferences.previewDaylight = nil
-            SceneArt.discardStills()
+            portraits.trim(keepingFrame: false)
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) {
-            _ in
-            SceneArt.discardStills()
-        }
+        .onChange(of: phase) { if phase == .background { portraits.trim() } }
         .accessibilityAction(.escape) { if !first { dismiss() } }
     }
 
-    private func stage(_ size: CGSize, at current: CGFloat) -> some View {
+    private func stage(_ size: CGSize, at current: CGFloat, crystal: Bool, switchingSurface: Bool) -> some View {
         let index = ThemeArc.slot(Int(current.rounded()))
-        let window = SceneArt.window(
-            at: current, crystal: crystal, dissolving: switchingSurface,
-            dragging: origin != nil && !vertical)
         let mix = SceneMix(current)
         let ink = SceneInk(night: mix.night)
         let w = size.width, h = size.height
@@ -250,19 +271,15 @@ struct ThemeSelector: View {
             dayPaper.mix(with: nightPaper, by: mix.night)
             SkyBackground(
                 mix: mix, size: size, crystal: crystal, switchingSurface: switchingSurface,
-                running: !paused && !reduced && phase == .active
+                // A confirmed first choice keeps its motion until the live sky is ready.
+                running: (first || !controlsHidden) && !reduced && phase == .active,
+                destination: moving && origin == nil ? ThemeArc.slot(Int(target.rounded())) : nil,
+                portraits: portraits
             )
             .allowsHitTesting(false)
-            .task(id: phase == .active ? Set(window) : []) {
-                guard phase == .active else { return }
-                await SceneArt.prepareNeighbors(window)
-            }
-            .onChange(of: phase) {
-                if phase == .background { SceneArt.discardStills() }
-            }
-            // While settings owns focus retain the plate, never a second
-            // title or a live row of buttons underneath the drawer.
-            if !paused {
+            // Settings owns its own controls. On first entry, retire the fan
+            // and let the selected portrait bridge straight into the sky.
+            if !controlsHidden {
                 ZStack(alignment: .topLeading) {
                     Surface(mix: mix, size: size, crest: crest)
                         .allowsHitTesting(false)
@@ -283,7 +300,7 @@ struct ThemeSelector: View {
                     .frame(width: w, height: h, alignment: .topLeading)
                     if first {
                         Button {
-                            apply(choice(target))
+                            apply(pendingSurface.map { $0 ? .glass : .mist } ?? choice(target))
                         } label: {
                             EntryFace(night: mix.night)
                         }
@@ -316,10 +333,12 @@ struct ThemeSelector: View {
                 .contentShape(Rectangle())
                 .offset(y: dragHeight * 0.37)
                 .highPriorityGesture(swiping(width: w, at: current))
+                .zIndex(1)
                 .transition(.opacity)
             }
         }
         .frame(width: w, height: h).clipped()
+        .animation(.easeOut(duration: reduced ? 0.12 : 0.22), value: first && controlsHidden)
         .onChange(of: mix.night < 0.5, initial: true) { _, daylight in
             preferences.previewDaylight = daylight
         }
@@ -330,15 +349,24 @@ struct ThemeSelector: View {
     private func changeRiver() {
         guard !moving, origin == nil, ThemeArc.slot(Int(target.rounded())) == 1 else { return }
         surfaceChange += 1
-        let change = surfaceChange
-        let newGlass = !crystal
+        let newGlass = !(pendingSurface ?? crystal)
+        finish = crystal
+        if !first { apply(newGlass ? .glass : .mist) }
+        if portraits.images[1] != nil, portraits.images[6] != nil {
+            switchMaterial(newGlass, change: surfaceChange)
+        } else {
+            pendingSurface = newGlass == crystal ? nil : newGlass
+        }
+    }
+
+    private func switchMaterial(_ newGlass: Bool, change: Int) {
+        pendingSurface = nil
         switchingSurface = true
         withAnimation(.easeInOut(duration: reduced ? 0.12 : 0.58)) {
             finish = newGlass
         } completion: {
             if change == surfaceChange { switchingSurface = false }
         }
-        if !first { apply(newGlass ? .glass : .mist) }
     }
 
     private func swiping(width: CGFloat, at current: CGFloat) -> some Gesture {
@@ -372,6 +400,7 @@ struct ThemeSelector: View {
     }
     private func select(_ n: CGFloat, automatic: Bool = false) {
         let difference = abs(n - target)
+        if let pendingSurface { finish = pendingSurface; self.pendingSurface = nil }
         generation += 1
         let id = generation
         let end = n.rounded()
@@ -460,6 +489,8 @@ private struct SkyBackground: View {
     let crystal: Bool
     let switchingSurface: Bool
     let running: Bool
+    let destination: Int?
+    let portraits: ScenePortraits
     @State private var waterClock = SceneLoop.SharedPhase()
     var body: some View {
         let blend = mix.advance
@@ -486,16 +517,19 @@ private struct SkyBackground: View {
         return ZStack {
             // Keep the container stable for a reversible dissolve, without
             // decoding a full-screen still for the hidden side during a swipe.
-            if needed {
-                Image(uiImage: art.portrait).resizable().interpolation(.high).scaledToFill()
+            if needed, let image = portraits.images[i] {
+                Image(uiImage: image).resizable().interpolation(.high).scaledToFill()
                     .frame(width: size.width + 20, height: size.height, alignment: i == 0 ? .bottom : .center)
                     .clipped()
                     .previewLight(i)
                     .transition(.identity)
             }
-            if let url = art.movie {
-                SceneLoop(url: url, active: play, phase: water ? waterClock : nil, settled: !switchingSurface)
+            if needed, let url = art.movie {
+                // A multi-stop tap should not create a decoder for a passing scene.
+                SceneLoop(url: url, active: play, mayStart: destination == nil || destination == (water ? 1 : i),
+                          phase: water ? waterClock : nil, settled: !switchingSurface)
                     .frame(width: size.width + 20, height: size.height)
+                    .transition(.identity)
             }
         }
     }

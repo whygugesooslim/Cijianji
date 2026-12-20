@@ -67,21 +67,32 @@ struct TransferFile: Sendable {
     }()
 }
 
+// A day or attachment occupies one parent unit. Large files report
+// fractional progress as chunks are written, without a second size scan.
+extension Progress {
+    func transferPart(_ units: Int64) -> Progress {
+        let part = Progress(totalUnitCount: units)
+        addChild(part, withPendingUnitCount: 1)
+        return part
+    }
+}
+
 extension JournalStore {
-    private func snapshot(_ selected: Set<Day>? = nil) throws -> [JournalEntry] {
-        guard session == nil else { throw JournalFailure.busy }
-        return try db.days().reversed().compactMap { day in
-            try Task.checkCancellation()
-            if let selected, !selected.contains(day) { return nil }
-            guard let entry = try db.entry(day) else { throw JournalFailure.invalid }
-            return entry
-        }
+    // The store stays on its actor throughout the write. Retain the dates
+    // for a consistent snapshot and load just one day's content at a time.
+    private func transferEntry(_ day: Day) throws -> JournalEntry {
+        try Task.checkCancellation()
+        guard let entry = try db.entry(day) else { throw JournalFailure.invalid }
+        return entry
     }
 
-    func backup(password: String) throws -> TransferFile {
+    func backup(password: String, progress: Progress? = nil) throws -> TransferFile {
+        guard session == nil else { throw JournalFailure.busy }
+        let days = Array(try db.days().reversed())
         let result = try TransferFile(name: "日记-\(Day(.now)).diary")
         do {
-            try DiaryBackup.write(entries: snapshot(), media: media, password: password, to: result.file)
+            try DiaryBackup.write(count: days.count, media: media, password: password, to: result.file,
+                                   progress: progress) { try transferEntry(days[$0]) }
             return result
         } catch {
             result.discard()
@@ -89,100 +100,130 @@ extension JournalStore {
         }
     }
 
-    func restore(_ file: URL, password: String) throws -> RestoreReport {
+    func restore(_ file: URL, password: String, progress: Progress? = nil) throws -> RestoreReport {
         guard session == nil else { throw JournalFailure.busy }
+        beginTransfer()
+        defer { endTransfer() }
         let scope = file.startAccessingSecurityScopedResource()
         defer { if scope { file.stopAccessingSecurityScopedResource() } }
         let stage = try TransferFile(name: "Records", directory: true)
         defer { stage.discard() }
         let staging = MediaVault(directory: stage.file, session: media.session)
+        // Wait for the file provider before opening a write transaction.
         var coordinationError: NSError?
-        var decoded: Result<[JournalEntry], Error>?
+        var result: Result<RestoreReport, Error>?
         NSFileCoordinator().coordinate(readingItemAt: file, options: .withoutChanges, error: &coordinationError) { source in
-            decoded = Result { try DiaryBackup.read(from: source, password: password, staging: staging) }
+            result = Result { try restoreContents(of: source, password: password, staging: staging, progress: progress) }
         }
+        if let result { return try result.get() }
         if let coordinationError { throw coordinationError }
-        guard let decoded else { throw JournalFailure.invalid }
-        let entries = try decoded.get()
+        throw JournalFailure.invalid
+    }
+
+    private func restoreContents(of source: URL, password: String, staging: MediaVault,
+                                 progress: Progress?) throws -> RestoreReport {
         var report = RestoreReport()
-        var additions = [JournalEntry]()
-        for entry in entries {
-            try entry.validate()
-            guard !entry.isEmpty else { continue }
-            let current = try db.entry(entry.day)
-            if let current, !current.isEmpty {
-                if current.sameContent(as: entry) { report.unchanged += 1 }
-                else { report.conflicts.append(entry.day) }
-            } else {
-                var restored = entry
-                restored.reinstating(over: current, at: .now)
-                additions.append(restored)
-            }
-        }
         var created = [URL]()
-        var restored = Set<UUID>()
         do {
             try db.transaction {
-                let fm = FileManager.default
-                for entry in additions {
-                    try Task.checkCancellation()
-                    for item in entry.media where restored.insert(item.id).inserted {
-                        let from = staging.url(for: item)
-                        let to = media.url(for: item)
-                        if fm.fileExists(atPath: to.path) {
-                            guard try staging.digest(from) == media.digest(to) else {
-                                throw JournalFailure.invalid
-                            }
-                        } else {
-                            try fm.createDirectory(at: media.directory, withIntermediateDirectories: true)
-                            try fm.moveItem(at: from, to: to)
-                            created.append(to)
-                        }
+                // Keep only one decoded day at a time. Its rows stay private
+                // to this transaction until the whole archive is verified.
+                let files = try DiaryBackup.read(from: source, password: password, staging: staging, progress: progress) { entry in
+                    try entry.validate()
+                    guard !entry.isEmpty else { return false }
+                    let current = try db.entry(entry.day)
+                    if let current, !current.isEmpty {
+                        if current.sameContent(as: entry) { report.unchanged += 1 }
+                        else { report.conflicts.append(entry.day) }
+                        return false
                     }
-                    try db.put(entry)
+                    var restored = entry
+                    restored.reinstating(over: current, at: .now)
+                    try db.put(restored)
                     report.added += 1
+                    return true
                 }
+
+                // Publish files only after authenticating the archive through its
+                // final frame. A failure here rolls back the rows and new files.
+                let fm = FileManager.default
+                for from in files {
+                    try Task.checkCancellation()
+                    let to = media.directory.appendingPathComponent(from.lastPathComponent)
+                    if fm.fileExists(atPath: to.path) {
+                        guard try staging.digest(from) == media.digest(to) else { throw JournalFailure.invalid }
+                    } else {
+                        try fm.createDirectory(at: media.directory, withIntermediateDirectories: true)
+                        try fm.moveItem(at: from, to: to)
+                        created.append(to)
+                    }
+                }
+                try Task.checkCancellation()
+                try db.checkAccess()
             }
         } catch {
             for item in created { try? FileManager.default.removeItem(at: item) }
             throw error
         }
+        if let progress { progress.completedUnitCount = progress.totalUnitCount }
         return report
     }
 
-    func export(_ kind: ExportKind, days: Set<Day>) throws -> TransferFile {
-        let entries = try snapshot(days)
-        guard let first = entries.first, let last = entries.last else { throw JournalFailure.invalid }
-        let title = entries.count == 1 ? first.day.description : "\(first.day) 至 \(last.day)"
+    func export(_ kind: ExportKind, days: Set<Day>, progress: Progress? = nil) throws -> TransferFile {
+        guard session == nil else { throw JournalFailure.busy }
+        let selected = try db.days().reversed().filter(days.contains)
+        guard let first = selected.first, let last = selected.last else { throw JournalFailure.invalid }
+        let title = selected.count == 1 ? first.description : "\(first) 至 \(last)"
         let suffix = kind == .pdf ? ".pdf" : kind == .text ? ".txt" : ""
         let result = try TransferFile(name: title + suffix, directory: kind == .originals)
+        // The last unit belongs to closing and validating the output.
+        progress?.totalUnitCount = Int64(selected.count) + 1
         do {
             switch kind {
             case .pdf:
-                try DiaryPDF.write(entries: entries, media: media, to: result.file)
+                try DiaryPDF.write(count: selected.count, media: media, to: result.file,
+                                   progress: progress) { try transferEntry(selected[$0]) }
             case .text:
-                let text = entries.map(\.presentation).joined(separator: "\n\n\n")
-                try Data(text.utf8).write(to: result.file, options: [.withoutOverwriting, .completeFileProtection])
+                try Data().write(to: result.file, options: [.withoutOverwriting, .completeFileProtection])
+                let output = try FileHandle(forWritingTo: result.file)
+                defer { try? output.close() }
+                for day in selected {
+                    try autoreleasepool {
+                        let entry = try transferEntry(day)
+                        if day != first { try output.write(contentsOf: Data("\n\n\n".utf8)) }
+                        try output.write(contentsOf: Data(entry.presentation.utf8))
+                    }
+                    progress?.completedUnitCount += 1
+                }
+                try output.close()
             case .originals:
-                for entry in entries {
-                    try Task.checkCancellation()
+                for day in selected {
+                    let entry = try transferEntry(day)
+                    let files = entry.media
+                    let part = progress?.transferPart(Int64(files.count) + 1)
                     var folder = result.file
-                    if entries.count > 1 {
-                        folder = folder.appending(path: entry.day.description, directoryHint: .isDirectory)
+                    if selected.count > 1 {
+                        folder = folder.appending(path: day.description, directoryHint: .isDirectory)
                         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
                     }
                     try Data(entry.presentation.utf8).write(to: folder.appending(path: "日记.txt"),
                                                              options: [.withoutOverwriting, .completeFileProtection])
-                    for (index, asset) in entry.media.enumerated() {
+                    part?.completedUnitCount += 1
+                    for (index, asset) in files.enumerated() {
                         // Untrusted original names can never select a different directory.
                         let suffix = (asset.fileName as NSString).pathExtension
                         let target = folder.appending(path: String(format: "%03d.", index + 1) + suffix)
                         try media.withInput(media.url(for: asset)) { size, read in
-                            try MediaVault(directory: folder).write(target, size: size, read: read)
+                            guard size > 0 else { throw JournalFailure.unavailableMedia }
+                            try MediaVault(directory: folder).write(target, size: size,
+                                progress: part?.transferPart(Int64(clamping: size)), read: read)
                         }
                     }
                 }
             }
+            try Task.checkCancellation()
+            try db.checkAccess()
+            progress?.completedUnitCount += 1
             return result
         } catch {
             result.discard()

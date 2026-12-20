@@ -43,8 +43,14 @@ final class MediaUITests: XCTestCase {
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let deny = springboard.alerts.buttons.matching(NSPredicate(
             format: "label IN %@", ["不允许", "Don’t Allow", "Don't Allow", "不允許"])).firstMatch
-        if deny.waitForExistence(timeout: 2) { deny.tap() }
+        if deny.waitForExistence(timeout: 2) {
+            let before = find("record.cancel").frame.midY
+            deny.tap()
+            XCTAssertTrue(app.staticTexts["请在系统设置中允许访问麦克风。"].waitForExistence(timeout: 5))
+            XCTAssertEqual(find("record.cancel").frame.midY, before, accuracy: 2)
+        }
         find("record.cancel").tap()
+        XCTAssertTrue(element("record.cancel").waitForNonExistence(timeout: 4))
         XCTAssertFalse(element("audio.play").exists)
 
         find("editor.add").tap()

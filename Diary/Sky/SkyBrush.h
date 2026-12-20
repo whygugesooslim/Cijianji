@@ -4,6 +4,9 @@
 #include <stdlib.h>
 #include <math.h>
 
+// Both strip painters and the landing sampler must agree with scratch storage.
+// Width includes the offscreen margins. The normal range is 528...816 px.
+enum { SkyStripMaxWidth = 2048, SkyStripMaxHeight = 12000 };
 typedef struct { uint8_t r, g, b, a; } Pixel;
 static const float tau = 6.28318530718f;
 
@@ -44,6 +47,8 @@ static inline float noise(const float *t, float x, float y) {
     return mix(mix(t[k&65535], t[(k+1)&65535], a), mix(t[(k+256)&65535], t[(k+257)&65535], a), b);
 }
 
+// Rotate and roughly double the frequency per octave. Decay in (0, 1)
+// controls detail contrast. The two palettes have independent grain transforms.
 static inline float fbm(const float *t, float x, float y, int count, float decay, int blue) {
     float z = 0, amp = blue ? .64f : .76f;
     for (int i=0; i<count; ++i) {

@@ -4,8 +4,10 @@ import LocalAuthentication
 import Observation
 import Security
 
-enum LockIssue: LocalizedError {
+enum LockIssue: LocalizedError, Equatable {
     case unavailable, faceUnavailable, faceLocked, faceFailed, invalidPassword, invalidKey, wrongGroup, expired
+
+    case waiting(Int)
 
     var errorDescription: String? {
         switch self {
@@ -17,6 +19,7 @@ enum LockIssue: LocalizedError {
         case .invalidKey: "恢复密钥有误。"
         case .wrongGroup: "请核对这一组字符。"
         case .expired: "请重新验证。"
+        case let .waiting(seconds): "请在 \(seconds) 秒后再试。"
         }
     }
 }
@@ -81,6 +84,7 @@ final class PrivacyLock {
     private(set) var mounted = false
     private(set) var concealed = false
     private(set) var busy = false
+    private(set) var conversion: Progress?
     private(set) var revision = 0
     private(set) var unlockNotice: String?
 
@@ -90,16 +94,27 @@ final class PrivacyLock {
     var kind: PasswordKind { credential?.kind ?? .sixDigits }
     var covered: Bool { status != .open || ((enabled || settingUp) && concealed) }
 
+    // A visible view owns its bitmap. The cache alone cannot revoke it or
+    // know which pictures to restore before the separate privacy window exits.
+    private struct VisibleMedia {
+        let clear: @MainActor () -> Void
+        let restore: @MainActor () async -> Void
+    }
+    @ObservationIgnored private var visibleMedia: [UUID: VisibleMedia] = [:]
+    @ObservationIgnored private var restoring: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var awaySince: ContinuousClock.Instant?
     @ObservationIgnored let access = VaultSession()
     @ObservationIgnored weak var store: JournalStore?
     @ObservationIgnored private var pending: (credential: LockCredential, answer: String, master: SymmetricKey)?
     @ObservationIgnored private let storage: any CredentialStorage
+    @ObservationIgnored private let now: @MainActor () -> Date
     @ObservationIgnored private let verifyFace: @MainActor () async throws -> Bool
 
-    init(storage: any CredentialStorage = DeviceCredentials(),
+    init(now: @escaping @MainActor () -> Date = { .now },
+         storage: any CredentialStorage = DeviceCredentials(),
          verifyFace: @escaping @MainActor () async throws -> Bool = PrivacyLock.faceID) {
         self.storage = storage
+        self.now = now
         self.verifyFace = verifyFace
     }
 
@@ -172,18 +187,32 @@ final class PrivacyLock {
         if active { activate(protectedData: true) }
     }
 
+    func trackMedia(_ id: UUID, clear: @escaping @MainActor () -> Void,
+                    restore: @escaping @MainActor () async -> Void) {
+        visibleMedia[id] = VisibleMedia(clear: clear, restore: restore)
+    }
+
+    func forgetMedia(_ id: UUID) {
+        restoring.removeValue(forKey: id)?.cancel()
+        visibleMedia.removeValue(forKey: id)
+    }
+
     func lockNow(notice: String? = nil) {
         invalidate()
         if enabled {
             unlockNotice = notice
             status = .locked
             access.lock()
+            DiaryImages.purgeAll()
+            for view in visibleMedia.values { view.clear() }
             if let store { Task { await store.closeIfLocked() } }
         }
     }
 
     private func invalidate() {
         revision += 1
+        for task in restoring.values { task.cancel() }
+        restoring.removeAll()
         pending = nil
     }
 
@@ -199,6 +228,14 @@ final class PrivacyLock {
             access.activate(master)
             try await store?.resume()
             try validate(ticket)
+            if status == .locked && mounted {
+                // Decoding shares the ordinary one/two-slot queue. A second
+                // lock cancels all participants and invalidates this ticket.
+                restoring = visibleMedia.mapValues { view in Task { await view.restore() } }
+                for task in restoring.values { await task.value }
+                restoring.removeAll()
+                try validate(ticket)
+            }
             open()
         } catch {
             // A new revision clears the input fields. Keep the reason on the new panel.
@@ -211,9 +248,30 @@ final class PrivacyLock {
         guard ticket == revision, awaySince == nil, !Task.isCancelled else { throw LockIssue.expired }
     }
 
+    var retryDate: Date? { credential?.attempts?.until }
+
+    var waitSeconds: Int {
+        guard let until = retryDate else { return 0 }
+        return Int(max(0, min(300, ceil(until.timeIntervalSince(now())))))
+    }
+
+    private func noteFailure(_ current: LockCredential) async throws {
+        var next = current
+        // Persist with the device-only wrapped key. Three failures start the
+        // wait at five seconds. Full authentication clears the count.
+        let count = min(9, max(0, current.attempts?.failures ?? 0)) + 1
+        let delay = count < 3 ? 0 : min(300, 5 << (count - 3))
+        next.attempts = .init(failures: count, until: delay > 0 ? now().addingTimeInterval(Double(delay)) : nil)
+        credential = next
+        try await storage.set(next)
+    }
+
     // No previously successful factor can be reused in a different operation.
     private func require(_ proof: LockProof) async throws -> SymmetricKey {
+        let ticket = revision
+        if case .password = proof, waitSeconds > 0 { throw LockIssue.waiting(waitSeconds) }
         guard try await verifyFace() else { throw LockIssue.faceFailed }
+        try validate(ticket)
         switch (credential, proof) {
         case (nil, .firstSetup) where status == .open:
             return SymmetricKey(size: .bits256)
@@ -221,7 +279,18 @@ final class PrivacyLock {
             let result = try await Task.detached(priority: .userInitiated) {
                 try credential.master(password: value)
             }.value
-            guard let result else { throw LockIssue.invalidPassword }
+            try validate(ticket)
+            guard let result else {
+                try await noteFailure(credential)
+                throw LockIssue.invalidPassword
+            }
+            if credential.attempts != nil {
+                var next = credential
+                next.attempts = nil
+                try await storage.set(next)
+                self.credential = next
+                try validate(ticket)
+            }
             return result
         case let (credential?, .recovery(value)):
             guard let result = try credential.master(recovery: value) else { throw LockIssue.invalidKey }
@@ -264,6 +333,10 @@ final class PrivacyLock {
         return RecoveryCard(groups: code.groups, challenge: group)
     }
 
+    func cancelConversion() {
+        if conversion?.isCancellable == true { conversion?.cancel() }
+    }
+
     func discardChallenge() {
         pending = nil
     }
@@ -275,6 +348,7 @@ final class PrivacyLock {
         defer { busy = false }
         let ticket = revision
         let enabling = !enabled
+        defer { conversion = nil }
         // Persist the wrapped key first. After an interruption we can open
         // either the untouched original or the already converted library.
         try await storage.set(pending.credential)
@@ -282,7 +356,9 @@ final class PrivacyLock {
         if enabling {
             do {
                 try validate(ticket)
-                try await store?.protect(with: pending.master)
+                let progress = Progress(totalUnitCount: -1)
+                conversion = progress
+                try await store?.protect(with: pending.master, progress: progress)
             } catch LibraryProtection.Failure.committed {
                 lockNow(notice: LibraryProtection.Failure.committed.localizedDescription)
                 throw LibraryProtection.Failure.committed
@@ -312,7 +388,10 @@ final class PrivacyLock {
         try validate(ticket)
         do {
             if let store {
-                try await store.removeProtection { [storage] in try await storage.set(nil) }
+                let progress = Progress(totalUnitCount: -1)
+                conversion = progress
+                defer { conversion = nil }
+                try await store.removeProtection(progress: progress) { [storage] in try await storage.set(nil) }
             } else {
                 try await storage.set(nil)
             }

@@ -37,6 +37,16 @@ final class IntegrationTests: XCTestCase {
         let grid = app.images.matching(identifier: "PXGGridLayout-Info")
         // Photos can still be starting its picker service on a newly created device.
         XCTAssertTrue(grid.element(boundBy: 1).waitForExistence(timeout: 30))
+        // Dismissing a prepared picker must release its old delegate and
+        // selection. The next request starts with an untouched insertion point.
+        let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "关闭", "Cancel", "Close"])).firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 4))
+        cancel.tap()
+        XCTAssertTrue(grid.firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["media.photo"].exists)
+        see("editor.add").tap()
+        see("editor.photo").tap()
+        XCTAssertTrue(grid.element(boundBy: 1).waitForExistence(timeout: 15))
         for index in 0...1 {
             let frame = grid.element(boundBy: index).frame
             app.coordinate(withNormalizedOffset: .zero)
@@ -56,6 +66,7 @@ final class IntegrationTests: XCTestCase {
         see("entry.finish").tap()
         see("reader.close").tap()
         app.terminate()
+        app.launchArguments += ["-DiarySlowMedia", "-DiaryNoGesturePrediction"]
         app.launch()
         let day = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sky.day.'")).firstMatch
         XCTAssertTrue(day.waitForExistence(timeout: 10))
@@ -82,7 +93,7 @@ final class IntegrationTests: XCTestCase {
         "(label BEGINSWITH '我的' OR label BEGINSWITH[c] 'On My') AND label CONTAINS[c] 'iPhone'")
     private var onPhone: XCUIElement { any.matching(localStorage).firstMatch }
 
-    private func saveInFiles() {
+    private func saveInFiles(cancel: Bool = false, tag: String? = nil) {
         // A new phone can open the Locations list before it has a default folder.
         // The Save button only exists once a writable destination is selected.
         let saving = NSPredicate(format: "label IN %@", ["存储", "Save", "保存"])
@@ -92,6 +103,23 @@ final class IntegrationTests: XCTestCase {
         if !save.exists, onPhone.waitForExistence(timeout: 5), onPhone.isHittable { onPhone.tap() }
         XCTAssertTrue(save.waitForExistence(timeout: 15))
         XCTAssertTrue(save.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        if cancel {
+            let bar = app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: app.frame.width * 0.3, dy: save.frame.midY))
+            bar.press(forDuration: 0.09, thenDragTo: bar.withOffset(CGVector(dx: 0, dy: app.frame.height * 0.66)),
+                      withVelocity: .fast, thenHoldForDuration: 0)
+            XCTAssertTrue(save.waitForNonExistence(timeout: 5))
+            return
+        }
+        if let tag {
+            let name = app.textFields.matching(NSPredicate(format: "value BEGINSWITH '日记-'")).firstMatch
+            XCTAssertTrue(name.waitForExistence(timeout: 5))
+            name.tap()
+            // Sort before dated exports in a name-ordered folder.
+            app.typeText("0-" + tag)
+            let tagged = app.textFields.matching(NSPredicate(format: "value CONTAINS %@", tag)).firstMatch
+            XCTAssertTrue(tagged.waitForExistence(timeout: 3))
+        }
         save.tap()
         let keep = app.buttons.matching(NSPredicate(format: "label IN %@", ["保留两者", "两者都保留", "Keep Both"])).firstMatch
         if keep.waitForExistence(timeout: 2) { keep.tap() }
@@ -116,8 +144,14 @@ final class IntegrationTests: XCTestCase {
         see("entry.finish").tap()
         see("reader.close").tap()
         settings()
+        see("settings.storage").tap()
+        see("storage.total")
+        XCTAssertTrue(app.staticTexts["手绘"].exists)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
         see("settings.export").tap()
         let export = see("export.go")
+        XCTAssertTrue(app.buttons["export.go"].exists)
+        XCTAssertEqual(export.label, "导出")
         let compactY = export.frame.midY
         XCTAssertGreaterThan(compactY, app.frame.height * 0.6)
         let all = app.buttons["全部"], span = app.buttons["日期范围"]
@@ -139,6 +173,12 @@ final class IntegrationTests: XCTestCase {
                 let option = app.buttons.matching(NSPredicate(format: "label == %@", kind)).firstMatch
                 XCTAssertTrue(option.waitForExistence(timeout: 5))
                 option.tap()
+            }
+            if kind == "文字和原始媒体" {
+                export.tap()
+                saveInFiles(cancel: true)
+                XCTAssertTrue(export.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                XCTAssertEqual(export.frame.midY, compactY, accuracy: 3)
             }
             export.tap()
             saveInFiles()
@@ -165,6 +205,14 @@ final class IntegrationTests: XCTestCase {
         try open()
         settings()
         XCTAssertTrue(see("settings.version").label.hasPrefix("此间集"))
+        let storage = see("settings.storage")
+        let anchor = storage.frame.midY
+        storage.tap()
+        XCTAssertTrue(see("storage.total").isHittable)
+        let back = app.navigationBars["本机储存空间"].buttons.firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 4))
+        back.tap()
+        XCTAssertEqual(see("settings.storage").frame.midY, anchor, accuracy: 3)
         let toggle = see("settings.fingerGlow")
         let button = toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.89, dy: 0.5))
         XCTAssertEqual(toggle.value as? String, "1")
@@ -191,14 +239,22 @@ final class IntegrationTests: XCTestCase {
         enable.tap()
         let six = app.buttons["六位数字"], phrase = app.buttons["混合密码"]
         XCTAssertTrue(six.isSelected)
+        let field = see("lock.password")
+        let submit = see("lock.proceed")
+        XCTAssertFalse(submit.isEnabled)
+        field.tap()
+        field.typeText("3")
+        let keyboard = app.keyboards.firstMatch
+        let numeric = keyboard.exists && keyboard.frame.intersects(app.frame) && keyboard.keys["2"].exists
         phrase.tap()
         XCTAssertTrue(phrase.isSelected)
+        if numeric {
+            XCTAssertTrue(keyboard.keys["e"].waitForExistence(timeout: 4))
+            XCTAssertLessThanOrEqual(submit.frame.maxY, keyboard.frame.minY)
+        }
         six.tap()
         XCTAssertTrue(six.isSelected)
-        let field = see("lock.password")
-        see("lock.repeated")
-        XCTAssertFalse(see("lock.proceed").isEnabled)
-        field.tap()
+        if numeric { XCTAssertTrue(keyboard.keys["2"].waitForExistence(timeout: 4)) }
         field.typeText("39")
         let repeated = see("lock.repeated")
         XCTAssertTrue(repeated.isHittable)
@@ -210,6 +266,9 @@ final class IntegrationTests: XCTestCase {
     }
 
     func testEncryptedBackupPickerAndRestore() throws {
+        // An earlier backup in Recents must not make this run pass.
+        let password = String(Int.random(in: 100_000...999_999))
+        let tag = String(Int.random(in: 100_000_000...999_999_999))
         try open()
         see("sky.surface").pinch(withScale: 2.5, velocity: 2)
         let input = see("editor.text")
@@ -222,10 +281,10 @@ final class IntegrationTests: XCTestCase {
         for id in ["backup.password", "backup.confirm"] {
             let field = see(id)
             field.tap()
-            field.typeText("948376")
+            field.typeText(password)
         }
         see("backup.proceed").tap()
-        saveInFiles()
+        saveInFiles(tag: tag)
 
         app.terminate()
         try open()
@@ -235,21 +294,39 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(app.buttons["恢复"].isSelected)
         let field = see("backup.password")
         field.tap()
-        field.typeText("948376")
+        field.typeText(password)
         see("backup.proceed").tap()
-        let backup = any.matching(NSPredicate(format: "label BEGINSWITH '日记-20'")).firstMatch
+        let current = NSPredicate(format: "label CONTAINS %@", tag)
+        let backup = any.matching(current).firstMatch
         // File Provider can take over ten seconds to start on a new simulator.
         // Wait for a real document-picker element before inspecting the folder.
-        let locations = NSPredicate(format: "label BEGINSWITH '日记-20' OR label IN %@",
-                                    ["浏览", "Browse", "最近项目", "Recents"])
-        let provider = any.matching(NSCompoundPredicate(orPredicateWithSubpredicates: [locations, localStorage])).firstMatch
+        let locations = NSPredicate(format: "label IN %@", ["浏览", "Browse", "最近项目", "Recents"])
+        let provider = any.matching(NSCompoundPredicate(orPredicateWithSubpredicates: [current, locations, localStorage])).firstMatch
+        XCTAssertTrue(provider.waitForExistence(timeout: 30))
+        // Re-enter the same restore panel without changing the type or password.
+        let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "关闭", "Cancel", "Close"])).firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.tap()
+        XCTAssertTrue(provider.waitForNonExistence(timeout: 5))
+        let reopen = see("backup.proceed")
+        XCTAssertTrue(reopen.isEnabled)
+        reopen.tap()
         XCTAssertTrue(provider.waitForExistence(timeout: 30))
         if !backup.waitForExistence(timeout: 3) {
             let browse = app.tabBars.buttons.matching(NSPredicate(format: "label IN %@", ["浏览", "Browse"])).firstMatch
             if browse.exists, browse.isHittable { browse.tap() }
             if onPhone.waitForExistence(timeout: 5), onPhone.isHittable { onPhone.tap() }
+            // Files may expose only the visible cells of a long directory.
+            if !backup.waitForExistence(timeout: 3) {
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.77))
+                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.31))
+                for _ in 0..<8 {
+                    start.press(forDuration: 0.08, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
+                    if backup.exists { break }
+                }
+            }
         }
-        XCTAssertTrue(backup.waitForExistence(timeout: 7))
+        XCTAssertTrue(backup.exists)
         backup.tap()
         let openDocument = app.buttons.matching(NSPredicate(format: "label IN %@", ["打开", "Open"])).firstMatch
         if openDocument.waitForExistence(timeout: 2) && openDocument.isEnabled { openDocument.tap() }
@@ -272,6 +349,12 @@ final class IntegrationTests: XCTestCase {
             XCTAssertTrue(once.waitForNonExistence(timeout: 5))
         }
         let sky = see("sky.surface")
+        XCTAssertTrue(sky.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        // A dark system can present its location prompt over a light manual choice.
+        sky.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.48)).tap()
+        see("sky.theme").tap()
+        XCTAssertTrue(see("theme.whiteNebula").isSelected)
+        see("theme.close").tap()
         XCTAssertTrue(sky.wait(for: \.isHittable, toEqual: true, timeout: 5))
         sky.pinch(withScale: 2.5, velocity: 2)
         let input = see("editor.text")

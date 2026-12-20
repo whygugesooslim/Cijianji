@@ -22,6 +22,7 @@ final class SkyRenderer {
     private var sites: [Int: CGPoint] = [:]
     private var lightSettled = false
     private let dust = CALayer()
+    private(set) var dustBuffers: DustBuffers?
     private var lastDust: CGFloat = 0
     private var grains: [SkyGrain] = []
     private var destinations: [SkyDustAnchor] = []
@@ -64,7 +65,8 @@ final class SkyRenderer {
         overview.addSublayer(lettering.layer)
     }
 
-    /// Run the last part on the compositor so first keyboard layout cannot freeze the sky.
+    /// Keep the pinch moving on the compositor. Let the ready page do the
+    /// dissolve, so a slow first layout never fades the sky to bare paper.
     func approachPage(at pivot: CGPoint?, motion: Bool) {
         let point = pivot ?? .zero
         let x = layer.bounds.width * point.x
@@ -78,7 +80,6 @@ final class SkyRenderer {
             CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
                               tx: (layer.bounds.midX - x) * (scale - 1),
                               ty: (layer.bounds.midY - y) * (scale - 1)))
-        layer.opacity = pivot == nil ? 1 : 0.41
         CATransaction.commit()
     }
 
@@ -182,6 +183,7 @@ final class SkyRenderer {
     }
 
     private func clearDust() {
+        dustBuffers = nil
         dust.contents = nil
         grains = []
         destinations = []
@@ -226,7 +228,8 @@ final class SkyRenderer {
             let weight = Float(1 - 0.91 * smooth((f.dustPhase - 0.25) / 0.47))
             for i in destinations.indices { destinations[i].weight *= weight }
         }
-        let map = SkyTexture(width: width, height: height) { pixels in
+        if dustBuffers == nil { dustBuffers = DustBuffers() }
+        let map = SkyTexture(width: width, height: height, dust: dustBuffers) { pixels in
             sky_paint_dust(pixels, Int32(width), Int32(height), destinations, Int32(destinations.count),
                            grains, Int32(grains.count), Float(f.dustPhase))
             if art.theme == .whiteNebula {

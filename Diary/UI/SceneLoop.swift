@@ -7,6 +7,7 @@ import UIKit
 struct SceneLoop: UIViewRepresentable {
     let url: URL
     var active: Bool
+    let mayStart: Bool
     // The two renders of the river share the same six-second motion.
     // Only overlap their decoders for the duration of the dissolve.
     @MainActor final class SharedPhase {
@@ -17,7 +18,7 @@ struct SceneLoop: UIViewRepresentable {
     func makeUIView(context: Context) -> ClipView { ClipView(url: url, phase: phase) }
     func updateUIView(_ view: ClipView, context: Context) {
         view.settled = settled
-        view.playIfVisible(active)
+        view.playIfVisible(active, mayStart: mayStart)
     }
     static func dismantleUIView(_ view: ClipView, coordinator: ()) { view.releaseClip() }
 
@@ -59,6 +60,14 @@ struct SceneLoop: UIViewRepresentable {
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
                     self.screen.opacity = 1
+                    if self.active && !UIAccessibility.isReduceMotionEnabled {
+                        // Composite over the matching full-size still from the first ready frame.
+                        let blend = CABasicAnimation(keyPath: "opacity")
+                        blend.fromValue = 0
+                        blend.toValue = 1
+                        blend.duration = 0.12
+                        self.screen.add(blend, forKey: "firstFrame")
+                    }
                     CATransaction.commit()
                 }
             }
@@ -70,9 +79,10 @@ struct SceneLoop: UIViewRepresentable {
             super.didMoveToWindow()
             playIfVisible(active)
         }
-        func playIfVisible(_ requested: Bool) {
-            active = requested
-            if requested, window != nil {
+        func playIfVisible(_ requested: Bool, mayStart: Bool = true) {
+            // A clip that is already moving stays live on its way out.
+            active = requested && (mayStart || player != nil)
+            if active, window != nil {
                 let player = self.player ?? makePlayer()
                 if player.rate == 0 {
                     if let source = phase?.current, source !== player, source.rate != 0 {

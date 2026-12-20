@@ -7,6 +7,7 @@ final class InkCursor {
     var blockID: UUID?
     var keyboardOpen = false
     var wantsFocus: UUID?
+    var keyboardRequested: Bool { keyboardOpen || wantsFocus != nil }
     var startAtLeadingEdge = false
     var style = JournalTypography()
     @ObservationIgnored weak var editor: InkCoordinator?
@@ -39,6 +40,7 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
     weak var view: UITextView?
     private var rich = false
     private var changing = false
+    private var pendingFocus: CADisplayLink?
     private(set) var selection = NSRange(location: 0, length: 0)
 
     init(_ owner: InkEditor) { self.owner = owner }
@@ -81,25 +83,39 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
             }
             view.invalidateIntrinsicContentSize()
         }
-        if next.requested { focusWhenReady() }
+        focusWhenReady()
     }
 
     func focusWhenReady() {
-        guard owner.editing, owner.requested, view?.window != nil else { return }
-        Task { @MainActor [weak self] in
-            guard let self, let view, view.window != nil, view.isEditable,
-                  owner.cursor.wantsFocus == owner.block.id else { return }
-            let leading = owner.cursor.startAtLeadingEdge
-            let restore = leading ? NSRange(location: 0, length: 0) : selection
-            let prior = leading && view.textStorage.length > 0
-                ? view.textStorage.attributes(at: 0, effectiveRange: nil) : view.typingAttributes
-            if view.becomeFirstResponder() {
-                owner.cursor.wantsFocus = nil
-                view.selectedRange = restore
-                view.typingAttributes = prior
-                owner.cursor.style = JournalTypography(prior)
-                revealCaret()
-            }
+        guard owner.editing, owner.requested, let view, view.window != nil else {
+            pendingFocus?.invalidate()
+            pendingFocus = nil
+            return
+        }
+        guard pendingFocus == nil else { return }
+        // Cold keyboard setup can block the main thread. Commit the page and
+        // its entrance animation to Core Animation before requesting focus.
+        let link = CADisplayLink(target: self, selector: #selector(focusOnRefresh(_:)))
+        pendingFocus = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    @objc private func focusOnRefresh(_ link: CADisplayLink) {
+        link.invalidate()
+        guard pendingFocus === link else { return }
+        pendingFocus = nil
+        guard let view, view.window != nil, view.isEditable, owner.editing,
+              owner.cursor.wantsFocus == owner.block.id else { return }
+        let leading = owner.cursor.startAtLeadingEdge
+        let restore = leading ? NSRange(location: 0, length: 0) : selection
+        let prior = leading && view.textStorage.length > 0
+            ? view.textStorage.attributes(at: 0, effectiveRange: nil) : view.typingAttributes
+        if view.becomeFirstResponder() {
+            owner.cursor.wantsFocus = nil
+            view.selectedRange = restore
+            view.typingAttributes = prior
+            owner.cursor.style = JournalTypography(prior)
+            revealCaret()
         }
     }
 
@@ -303,7 +319,7 @@ final class InkTextView: UITextView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil { (delegate as? InkCoordinator)?.focusWhenReady() }
+        (delegate as? InkCoordinator)?.focusWhenReady()
     }
 }
 

@@ -36,7 +36,12 @@ static inline int64_t blockOf(int64_t row, int length) {
     return row/length-(row%length < 0);
 }
 
-static inline float tone(float c) { return 255 * (1 - expf(-.0052f*c)); }
+// Map nonnegative radiance to 8-bit output without hard-clipping bright ridges.
+// At 1 / exposure the response reaches ~63% of full scale.
+static inline float tone(float c) {
+    const float exposure = .0052f;
+    return 255 * (1 - expf(-exposure*c));
+}
 
 static Pixel nebula(const float *t, float x, float y, float pulse, float grit) {
     float p = fbm(t, x*2.4f+2, y*2.4f+14, 6,.51f,0);
@@ -137,7 +142,13 @@ static void galaxyRow(const Field *field, const Scene *scene, Pixel *row, int j,
         // the cut through its centre and the deep sky outside the plume.
         float scattering=cloud*(.68f+.32f*dust)*dense*(1-.65f*gap)*smooth(.32f,.06f,gas);
         veil+=11.5f*scattering;
-        float mass=(.036f+.074f*wisps+1.014f*gas*sqrtf(gas)+.404f*cloud*dust*(1-gap)*dense)*1.06f;
+        // Relative star density, calibrated against sky_landing's luminance
+        // ranges. The base survives outside the band. gas^1.5 concentrates
+        // specks in the arms and the lane term fades to zero at a full gap.
+        const float floorDensity=.036f, rimDensity=.074f, armDensity=1.014f, laneDensity=.404f;
+        const float densityGain=1.06f;
+        float mass=(floorDensity+rimDensity*wisps+armDensity*gas*sqrtf(gas)
+                    +laneDensity*cloud*dust*(1-gap)*dense)*densityGain;
         mass+=.06f*scattering;
         float tint=unit(.45f+.35f*a+.19f*b+.28f*q-.14f*lump-.16f*k+mist);
         float grain=random01(&seed), p=random01(&seed);
@@ -197,7 +208,7 @@ static inline void add(Pixel *p, float s, float warmth) {
 // touched by a bright star, so earlier specks cannot affect a later strip.
 static void stardust(Field *f) {
     int w=f->w, h=f->h;
-    uint8_t light[9][2048];
+    uint8_t light[9][SkyStripMaxWidth];
     const float perRow=(float)w/(f->plate==SkyFragments ? 29 : 75);
     for (int y=-8;y<h;++y) {
         if (y+8<h) for (int x=0;x<w;++x) light[(y+8)%9][x]=f->pixels[(y+8)*w+x].g;
@@ -238,7 +249,7 @@ static void paintLine(const Field *f, const Scene *scene, Pixel *out, int j, uin
 static void paintRows(void *context, size_t slice) {
     const Field *f=context;
     if (stopped(f)) return;
-    Pixel next[2048];
+    Pixel next[SkyStripMaxWidth];
     int first=f->reused+(int)slice*16;
     for (int i=first;i<f->h && i<first+16;++i) {
         int64_t y=f->first+i, block=blockOf(y,f->length);
@@ -306,7 +317,7 @@ static int bloom(Field *f, int bin, float strength) {
 
 int sky_paint_strip(uint8_t *rgba, int width, int height, int span, SkyPlate plate,
                     uint64_t seed, int64_t firstRow, int (^cancelled)(void)) {
-    if (!rgba || span<64 || width<span || height<1 || width>2048 || height>12000 ||
+    if (!rgba || span<64 || width<span || height<1 || width>SkyStripMaxWidth || height>SkyStripMaxHeight ||
         firstRow<INT64_MIN/2 || firstRow>INT64_MAX/2 || plate<SkyNebula || plate>SkyFragments) return 0;
     // The halo covers both blur kernels and the largest star. Keep the temporary
     // working surface bounded while painting a long jump or initial view.

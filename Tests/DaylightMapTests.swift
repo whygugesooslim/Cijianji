@@ -120,10 +120,21 @@ final class DaylightMapTests: XCTestCase {
             }
         }
         XCTAssertEqual(ThemeArc.index(.glass), ThemeArc.index(.mist))
-        let active = SceneArt.window(at: 0.99, crystal: false, dissolving: true, dragging: false)
+        let active = SceneArt.window(at: 0.99, crystal: false, dissolving: true)
         XCTAssertTrue(active.contains(1) && active.contains(6))
-        let cloud = SceneArt.window(at: -1, crystal: true, dissolving: false, dragging: true)
-        XCTAssertEqual(Set(cloud), [0, 2, 3, 4, 5, 6])
+        XCTAssertEqual(Set(SceneArt.window(at: -1, crystal: true, dissolving: false)), [0, 4, 5])
+        for step in -240...240 {
+            for crystal in [true, false] {
+                for dissolve in [true, false] {
+                    let position = CGFloat(step) / 20
+                    let window = SceneArt.window(at: position, crystal: crystal, dissolving: dissolve)
+                    let visible = SceneArt.visible(at: position, crystal: crystal, dissolving: dissolve)
+                    XCTAssertEqual(Set(window).count, 3)
+                    XCTAssertEqual(window.count, 3)
+                    XCTAssertTrue(Set(visible).isSubset(of: Set(window)))
+                }
+            }
+        }
     }
 
     @MainActor func testDaylightSharesPearlLetteringAndKeepsDateCentresLuminous() throws {

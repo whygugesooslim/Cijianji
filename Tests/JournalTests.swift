@@ -1,3 +1,4 @@
+import SQLCipher
 import XCTest
 @testable import Diary
 
@@ -151,7 +152,8 @@ final class JournalTests: XCTestCase {
             sealed.late = [Sample.note("洗脚", at: Sample.midday + 1)]
             try db.put(sealed)
             try db.put(JournalEntry(day: days[3], passages: [Sample.note("洗脚盆")]))
-            let excluded = "洗了小猫的脚。洗，脚。洗\n脚。洗A脚。脚要洗。想去杭州看场大雪。洗"
+            // A complex non-match still enters the Swift matcher after the exact prefix is complete.
+            let excluded = "洗了小猫的脚。洗，脚。洗\n脚。洗A脚。脚要洗。想去杭州看场大雪。洗\u{FE0F}"
             try db.put(JournalEntry(day: days[4], passages: [Sample.note(excluded), Sample.note("脚")]))
         }
         let store = try JournalStore(folder: root)
@@ -159,10 +161,110 @@ final class JournalTests: XCTestCase {
         XCTAssertEqual(hits.map(\.id), [days[2], days[3], days[0], days[1]])
         XCTAssertEqual(hits.map(\.excerpt), ["洗脚", "洗脚盆", newest, "洗了个热脚"])
         XCTAssertEqual(hits.map(\.late), [true, false, false, false])
+        var batches = [[Day]]()
+        for try await rows in store.searchResults("洗脚", first: 2) { batches.append(rows.map(\.id)) }
+        XCTAssertEqual(batches, [[days[2], days[3]], hits.map(\.id)])
         for word in ["想想", "去看雪"] {
             let results = try await store.matches(word)
             XCTAssertEqual(results.map(\.id), [days[0]], word)
         }
+    }
+
+    func testDraftRetainsReferencesAndFinishOnlyBuildsMissingIndex() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let date = Sample.midday
+        let day = Day(date, zone: .gmt)
+        let image = MediaFile(name: "伞.jpg")
+        var note = Sample.note("洗了个脚")
+        note.blocks.append(DiaryBlock(kind: .photo, text: "雨天", assets: [image]))
+        try store.media.save(Data([2]), as: image)
+        let ticket = try await store.begin(day, at: date, zone: .gmt)
+        let first = try await store.save([note], in: ticket, revision: 1, mode: .draft, at: date, zone: .gmt)
+        note.blocks[0].text += "。还有一把伞"
+        let next = try await store.save([note], in: ticket, revision: 2, mode: .draft, at: date, zone: .gmt)
+        let probe = try JournalDatabase(folder: root)
+        XCTAssertEqual(try probe.mediaReferences(), Set([image.fileName]))
+        XCTAssertEqual(try probe.loadCloudHours(), [day: 12])
+        let older = Day(date - 86_400, zone: .gmt)
+        try probe.put(JournalEntry(day: older, passages: [Sample.note("洗脚")]))
+        XCTAssertEqual(try probe.daysWithPossibleMedia(changedOnly: true), [day])
+        let results = try await store.matches("洗脚")
+        XCTAssertEqual(results.map(\.id), [older, day])
+        let one = try await store.matches("洗脚", limit: 1)
+        XCTAssertEqual(one.map(\.id), [older])
+        let caption = try await store.matches("雨天")
+        XCTAssertEqual(caption.map(\.id), [day])
+
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_open(root.appending(path: "Journal.sqlite").path, &db), SQLITE_OK)
+        func count(_ table: String) throws -> Int32 {
+            var cursor: OpaquePointer?
+            defer { sqlite3_finalize(cursor) }
+            let sql = "SELECT count(*) FROM \(table) WHERE day='\(day)'"
+            XCTAssertEqual(sqlite3_prepare_v2(db, sql, -1, &cursor, nil), SQLITE_OK)
+            XCTAssertEqual(sqlite3_step(cursor), SQLITE_ROW)
+            return sqlite3_column_int(cursor, 0)
+        }
+        XCTAssertEqual(try count("draft_info"), 1)
+        XCTAssertEqual(try count("day_info"), 0)
+        XCTAssertEqual(try count("search_text"), 0)
+        let stop = "CREATE TRIGGER stop_rewrite BEFORE INSERT ON days BEGIN SELECT RAISE(ABORT,'rewrite'); END"
+        XCTAssertEqual(sqlite3_exec(db, stop, nil, nil, nil), SQLITE_OK)
+        _ = try await store.save([note], in: ticket, revision: 3, mode: .draft, at: date, zone: .gmt)
+        let finished = try await store.save([note], in: ticket, revision: 4, mode: .finish, at: date, zone: .gmt)
+        XCTAssertEqual(finished, next)
+        XCTAssertEqual(try count("draft_info"), 0)
+        XCTAssertEqual(try count("day_info"), 1)
+        XCTAssertEqual(try count("search_text"), 1)
+        try probe.acknowledge(first)
+        XCTAssertTrue(try probe.days(changedOnly: true).contains(day))
+        try probe.acknowledge(next)
+        XCTAssertFalse(try probe.days(changedOnly: true).contains(day))
+        XCTAssertEqual(try count("search_text"), 1)
+        XCTAssertEqual(try probe.mediaReferences(), Set([image.fileName]))
+    }
+
+    func testDraftReorderingRollbackAndLargeIndexBatches() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try JournalDatabase(folder: root)
+        let day = Day(Sample.midday, zone: .gmt)
+        var note = Sample.note(#"原文含 "passages":[]、反斜线 \ 和 👨‍👧"#)
+        note.blocks.append(DiaryBlock(kind: .audio, assets: [MediaFile(name: "歌.m4a", waveform: [0.1, 0.7])]))
+        var entry = JournalEntry(day: day, passages: [note, Sample.note("乙"), Sample.note("丙")])
+        try db.put(entry, draft: true)
+        entry.passages.swapAt(0, 1)
+        entry.passages[0].blocks[0].text += "修改"
+        try db.put(entry, draft: true)
+        XCTAssertEqual(db.reusedPassages, 2)
+        XCTAssertEqual(try db.entry(day), entry)
+        let version = db.contentVersion
+        XCTAssertThrowsError(try db.transaction {
+            try db.put(JournalEntry(day: day))
+            throw JournalFailure.busy
+        })
+        XCTAssertEqual(db.contentVersion, version)
+        XCTAssertEqual(try db.entry(day), entry)
+        entry.passages.removeLast()
+        entry.passages[1].blocks[1].assets[0].waveform[0] = 0.6
+        try db.put(entry, draft: true)
+        XCTAssertEqual(try db.entry(day), entry)
+        for offset in 1...3 {
+            let day = Day(Sample.midday - Double(offset) * 86_400, zone: .gmt)
+            var large = Sample.note("分批补建")
+            large.blocks[0].rtf = Data(repeating: 13, count: 900_000)
+            try db.put(JournalEntry(day: day, passages: [large]), draft: true)
+        }
+        XCTAssertTrue(try db.indexBatch())
+        XCTAssertEqual(try db.query("SELECT day FROM day_info"), 2)
+        XCTAssertEqual(try db.matches("分批").count, 3)
+        XCTAssertTrue(try db.indexBatch())
+        XCTAssertFalse(try db.indexBatch())
+        XCTAssertEqual(try db.query("SELECT day FROM day_info"), 4)
+        XCTAssertEqual(try db.matches("分批").count, 3)
     }
 
     func testAutomaticAndEarlySealsCannotBeReopened() async throws {
@@ -252,6 +354,25 @@ final class JournalTests: XCTestCase {
         let kept = try await restarted.entry(day)
         XCTAssertEqual(kept?.passages, [part])
         XCTAssertNotNil(kept?.sealedAt)
+
+        // A date menu opened just before midnight can still deliver a
+        // selection after expiry. Switching must report the retained draft.
+        let live = try JournalStore(folder: root.appendingPathComponent("change-day", isDirectory: true))
+        let book = Notebook(store: live, locate: false)
+        let window = WritingWindow()
+        try await book.start(window.yesterday)
+        book.replace([Sample.note("午夜前最后一笔", at: .now)])
+        await book.flush()
+        let tomorrow = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: 1, to: Date()))
+        try await live.settle(at: tomorrow)
+        book.replace([Passage()])
+        try await book.switchTo(window.today)
+        XCTAssertEqual(book.session?.day, window.today)
+        XCTAssertTrue(book.notice?.contains("保留并封存") == true)
+        let saved = try await live.entry(window.yesterday)
+        XCTAssertEqual(saved?.passages.first?.plainText, "午夜前最后一笔")
+        XCTAssertNotNil(saved?.sealedAt)
+        try await book.finish()
     }
 
     func testMoveRejectsReplayAndDeleteAllowsNewEntry() async throws {
@@ -283,6 +404,40 @@ final class JournalTests: XCTestCase {
         XCTAssertTrue(deleted.isEmpty)
         let next = try await store.begin(window.yesterday, at: now, zone: .gmt)
         XCTAssertTrue(next.entry.isEmpty)
+    }
+
+    func testPredictionsFollowVisibleDaysWithoutTouchAndStopUnderPressure() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        for offset in (0..<14).reversed() {
+            let time = Sample.midday.addingTimeInterval(-Double(offset) * 86_400)
+            try await Sample.write(store, [Sample.note("第 \(offset) 篇", at: time)], at: time, mode: .seal)
+        }
+        let book = Notebook(store: store, locate: false)
+        try await book.load()
+        let days = book.days
+        XCTAssertEqual(days.count, 14)
+        let camera = Array(days[4...12])
+        book.updateVisibleDays(camera)
+        for _ in 0..<100 where book.entryCache.count < 7 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(Set(book.entryCache.keys), Set(camera.prefix(7)))
+        try await book.read(days[8])
+        for _ in 0..<100 where book.entryCache.count < 3 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(Set(book.entryCache.keys), Set(days[7...9]))
+        book.pausePredictions(true)
+        for day in days.prefix(6) {
+            try await book.read(day)
+            XCTAssertEqual(book.page?.day, day)
+            XCTAssertTrue(book.entryCache.isEmpty)
+        }
+        book.pausePredictions(false)
+        for _ in 0..<100 where book.entryCache.count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(Set(book.entryCache.keys), [days[4], days[6]])
+        book.requestRead(days[8])
+        book.cancelRead()
+        await Task.yield()
+        XCTAssertEqual(book.page?.day, days[5])
     }
 
     func testDebouncedSaveAndPageRelease() async throws {

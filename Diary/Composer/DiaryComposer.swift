@@ -6,6 +6,94 @@ struct ComposerBusyKey: PreferenceKey {
     static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
 }
 
+// Present the controller that prepared its own Photos UI. Warming a different
+// picker does not prevent a new remote view from opening with a loading screen.
+private struct PhotoLibraryPicker: UIViewControllerRepresentable {
+    var prepare: Bool
+    @Binding var picking: Bool
+    @Binding var selection: [PHPickerResult]
+    let didOpen: () -> Void
+
+    func makeUIViewController(context: Context) -> Host { Host() }
+
+    func updateUIViewController(_ host: Host, context: Context) {
+        guard host.finished == nil else { return }
+        guard picking || prepare else { host.standby = nil; return }
+        let picker = host.standby ?? Self.makePicker()
+        guard picking else {
+            host.standby = picker
+            picker.loadViewIfNeeded()
+            return
+        }
+        host.standby = nil
+        host.active = picker
+        host.finished = { results in
+            selection = results
+            picking = false
+        }
+        picker.delegate = host
+        picker.presentationController?.delegate = host
+        host.present(picker, animated: true) { [weak host] in
+            if host?.active === picker { didOpen() }
+        }
+    }
+
+    private static func makePicker() -> PHPickerViewController {
+        var config = PHPickerConfiguration()
+        config.filter = .images
+        config.selectionLimit = 0
+        config.selection = .ordered
+        config.preferredAssetRepresentationMode = .current
+        return PHPickerViewController(configuration: config)
+    }
+
+    final class Host: UIViewController, PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
+        var standby: PHPickerViewController?
+        weak var active: PHPickerViewController?
+        var finished: (([PHPickerResult]) -> Void)?
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            guard active === picker else { return }
+            picker.dismiss(animated: true)
+            finish(results)
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            if active === presentationController.presentedViewController { finish([]) }
+        }
+
+        private func finish(_ results: [PHPickerResult]) {
+            let reply = finished
+            finished = nil
+            active = nil
+            reply?(results)
+        }
+    }
+}
+
+// SwiftUI's onAppear runs before a sheet has covered the toolbar.
+private struct MediaPanelAppearance: UIViewControllerRepresentable {
+    let presented: () -> Void
+
+    final class Observer: UIViewController {
+        var presented: (() -> Void)?
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            presented?()
+            presented = nil
+        }
+    }
+
+    func makeUIViewController(context: Context) -> Observer {
+        let observer = Observer()
+        observer.view.isUserInteractionEnabled = false
+        observer.presented = presented
+        return observer
+    }
+
+    func updateUIViewController(_ observer: Observer, context: Context) {}
+}
+
 struct DiaryComposer: View {
     @Binding var passages: [Passage]
     let editing: Bool
@@ -15,45 +103,70 @@ struct DiaryComposer: View {
     let stamp: (UUID) -> AnyView
 
     private enum Shelf { case media, formatting }
-    private struct Preview: Identifiable {
-        let file: MediaFile
-        let drawing: Bool
-        var id: UUID { file.id }
+    private struct ImportRequest: Equatable {
+        let items: [PHPickerResult]
+        let stopping: Bool
     }
     @Environment(\.scenePhase) private var phase
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.firstScreenImages) private var firstScreen
+    @Environment(\.diaryResourcesLimited) private var limited
     @Environment(PrivacyLock.self) private var lock: PrivacyLock?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var cursor = InkCursor()
     // Caption editing leaves the insertion point and formatting of the body intact.
     @State private var captionCursor = InkCursor()
     @State private var playback = DiaryPlayback()
+    @State private var lookahead = ScrollLookahead()
     @State private var shelf: Shelf?
     @State private var insertion: InsertionPoint?
     @State private var picking = false
     @State private var drawing = false
     @State private var recording = false
-    @State private var preview: Preview?
-    @State private var photos: [PhotosPickerItem] = []
+    @State private var preview: PhotoPresentation?
+    @State private var previewTask: Task<Void, Never>?
+    @State private var previewFailed = false
+    @State private var photos: [PHPickerResult] = []
     @State private var batch: PhotoImport?
+    @State private var beforeImport: Passage?
+    @State private var insertedImages: FirstScreenImages?
+    @State private var stoppingImport = false
     @State private var importFailed = false
     @State private var priorMode: Bool?
 
     private var active: Bool { phase == .active && lock?.covered != true }
 
-    private var captioning: Bool { captionCursor.keyboardOpen || captionCursor.wantsFocus != nil }
+    private var captioning: Bool { captionCursor.keyboardRequested }
     private var activeCursor: InkCursor { captioning ? captionCursor : cursor }
 
     var body: some View {
+        let request = active && !photos.isEmpty ? ImportRequest(items: photos, stopping: stoppingImport) : nil
         GeometryReader { bounds in
-            let width = bounds.size.width
+            let viewport = bounds.size
+            let width = viewport.width
             VStack(spacing: 0) {
-                page(width: width)
+                page(width: width, viewportHeight: bounds.size.height)
+                    .environment(\.firstScreenImages, insertedImages ?? firstScreen)
                     .allowsHitTesting(photos.isEmpty)
                 if editing { toolbar(width: width) }
             }
+            .allowsHitTesting(!picking)
+            .task(id: request) {
+                if let request { await importPhotos(request, began: Date(), viewport: viewport) }
+            }
+            .fullScreenCover(isPresented: $drawing, onDismiss: discardMark) {
+                SketchSheet(vault: media, began: markMedia) { sketch, start in
+                    let block = DiaryBlock(kind: .drawing, assets: [sketch])
+                    let targets = Self.insertionTargets(block, viewport: viewport, scale: displayScale)
+                    let images = try await FirstScreenImages.prepare(targets, in: media, priority: 3)
+                    guard active, insert(block, began: start) else { throw JournalFailure.busy }
+                    insertedImages = images
+                }
+                .background { mediaAppearance }
+            }
             .onChange(of: bounds.size.height) { _, _ in activeCursor.editor?.revealCaret() }
         }
-        .preference(key: ComposerBusyKey.self, value: !photos.isEmpty)
+        .preference(key: ComposerBusyKey.self, value: picking || !photos.isEmpty)
         .onChange(of: editing, initial: true) { _, value in
             guard priorMode != value else { return }
             priorMode = value
@@ -66,28 +179,102 @@ struct DiaryComposer: View {
             if editing, !ids.contains(where: { $0 == cursor.passageID }) { focusLast() }
         }
         .onChange(of: activeCursor.keyboardOpen) { _, open in if open { shelf = nil } }
-        .onChange(of: active) { _, available in if !available { playback.pause() } }
+        .onChange(of: limited) { _, value in
+            if value { lookahead.cancelAll() }
+        }
+        .onChange(of: active) { _, available in
+            if !available {
+                insertedImages?.clear()
+                previewTask?.cancel()
+                lookahead.cancelAll()
+                if lock?.covered == true || phase == .background { playback.stop() }
+                else { playback.pause() }
+            }
+        }
         .onDisappear {
+            insertedImages?.clear()
+            previewTask?.cancel()
+            lookahead.cancelAll()
             cursor.dismiss()
             captionCursor.dismiss()
             playback.stop()
         }
         .task(id: playback.playing) { await playback.followPlayback() }
-        .photosPicker(isPresented: $picking, selection: $photos, maxSelectionCount: nil,
-                      selectionBehavior: .ordered, matching: .images, preferredItemEncoding: .current)
-        .task(id: active ? photos : []) {
-            if active && !photos.isEmpty { await importPhotos(photos, began: Date()) }
+        .background {
+            if editing {
+                PhotoLibraryPicker(prepare: active && !limited && shelf == .media && !drawing && !recording,
+                                   picking: $picking, selection: $photos) { shelf = nil }
+            }
         }
         .alert("部分照片无法读入，请检查原件能否打开后再试。", isPresented: $importFailed) {
             Button("好") {}
         }
+        .alert("图片暂时无法打开", isPresented: $previewFailed) {
+            Button("好") {}
+        }
         .sheet(isPresented: $recording, onDismiss: discardMark) {
-            RecordSheet(vault: media, began: markMedia) { clip, start in insert(.audio, files: [clip], began: start) }
+            RecordSheet(vault: media, began: markMedia) { clip, start in
+                _ = insert(DiaryBlock(kind: .audio, assets: [clip]), began: start)
+            }
+            .background { mediaAppearance }
         }
-        .fullScreenCover(isPresented: $drawing, onDismiss: discardMark) {
-            SketchSheet(vault: media, began: markMedia) { sketch, start in insert(.drawing, files: [sketch], began: start) }
+        .fullScreenCover(item: $preview) {
+            ImageViewer(photo: $0, vault: media)
         }
-        .fullScreenCover(item: $preview) { ImageViewer(file: $0.file, vault: media, drawing: $0.drawing) }
+    }
+
+    typealias MediaTarget = (file: MediaFile, pixels: Int, minY: CGFloat, maxY: CGFloat)
+
+    static func mediaTargets(in passages: [Passage], width: CGFloat, viewportHeight: CGFloat, scale: CGFloat,
+                             editing: Bool = false, yRange: ClosedRange<CGFloat>? = nil)
+    -> [MediaTarget] {
+        guard passages.contains(where: { $0.blocks.contains { $0.kind == .photo || $0.kind == .drawing } }) else { return [] }
+        let range = yRange ?? (0...(editing ? CGFloat.greatestFiniteMagnitude : max(1, viewportHeight) * 1.5))
+        let (breathingRoom, bodySize) = pageLayout(passages, editing: editing)
+        let inset = min(72, max(20, width * (0.107 + breathingRoom * 0.014)))
+        let contentWidth = max(1, width - 2 * inset)
+        // Match InkEditor instead of guessing a line count from character
+        // counts. Latin text, headings, captions and indents differ greatly.
+        func textHeight(_ block: DiaryBlock) -> CGFloat {
+            let text = JournalTypography.render(block, bodySize: bodySize)
+            let rect = text.boundingRect(with: CGSize(width: contentWidth, height: .greatestFiniteMagnitude),
+                                         options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+            return max(block.kind == .photo ? 22 : 32, ceil(rect.height))
+        }
+        var cursorY = max(14, width * (0.046 + breathingRoom * 0.035))
+        var result: [MediaTarget] = []
+        for passage in passages where editing || !passage.isEmpty {
+            for block in passage.blocks {
+                if cursorY > range.upperBound { return result }
+                if block.kind == .text {
+                    guard !block.text.isEmpty else { continue }
+                    cursorY += textHeight(block) + 6
+                } else if block.kind == .audio {
+                    cursorY += CGFloat(block.assets.count) * 50 + 8
+                } else {
+                    cursorY += 4
+                    for row in DiaryImages.rows(block.assets, width: contentWidth) {
+                        let endY = cursorY + row.height
+                        if endY >= range.lowerBound && cursorY <= range.upperBound {
+                            for file in row.photos {
+                                let size = CGSize(width: row.height * DiaryImages.ratio(file), height: row.height)
+                                let px = DiaryImages.targetPixels(for: size, file: file, scale: scale)
+                                result.append((file, px, cursorY, endY))
+                            }
+                        }
+                        cursorY = endY + DiaryImages.gap
+                        if cursorY > range.upperBound { return result }
+                    }
+                    cursorY += 10 - DiaryImages.gap
+                    if block.kind == .photo && !block.caption.isEmpty { cursorY += 6 + textHeight(block) }
+                }
+            }
+            cursorY += 41
+        }
+        if editing && yRange == nil {
+            result.removeAll { $0.maxY < cursorY - viewportHeight }
+        }
+        return result
     }
 
     // One measure for the whole entry. Do no counting or reflow while typing.
@@ -118,18 +305,22 @@ struct DiaryComposer: View {
         return (room, (size * 2).rounded() / 2)
     }
 
-    private func page(width: CGFloat) -> some View {
+    private func page(width: CGFloat, viewportHeight: CGFloat) -> some View {
         let (breathingRoom, bodySize) = Self.pageLayout(passages, editing: editing)
         let inset = min(72, max(20, width * (0.107 + breathingRoom * 0.014)))
         return ScrollViewReader { scroll in
             ScrollView {
                 VStack(spacing: 17) {
-                    ForEach(passages) { passage in
+                    ForEach(passages) { draft in
+                        // Autosave sees each successful import. The paper keeps
+                        // its last complete layout until the final rows are ready.
+                        let passage = beforeImport.flatMap { $0.id == draft.id ? $0 : nil } ?? draft
                         let active = !editing || activeCursor.passageID == passage.id
                         if editing || !passage.isEmpty {
                             VStack(spacing: 6) {
                                 ForEach(passage.blocks) { block in
-                                    content(block, in: passage, width: max(1, width - 2 * inset), bodySize: bodySize)
+                                    content(block, in: passage, width: max(1, width - 2 * inset),
+                                            viewportHeight: viewportHeight, bodySize: bodySize)
                                         .id(block.id)
                                 }
                                 if !passage.isEmpty {
@@ -146,6 +337,15 @@ struct DiaryComposer: View {
                 .padding(.top, max(14, width * (0.046 + breathingRoom * 0.035)))
                 .padding(.bottom, editing ? 28 : 52)
                 .frame(maxWidth: .infinity)
+                .background(ScrollViewBridge { lookahead.scrollView = $0 })
+            }
+            .onScrollGeometryChange(for: CGSize.self) { geo in
+                CGSize(width: geo.contentOffset.y, height: geo.containerSize.height)
+            } action: { old, new in
+                lookahead.update(offsetY: new.width, previousY: old.width,
+                                 viewportHeight: new.height > 0 ? new.height : viewportHeight,
+                                 width: width, scale: displayScale, passages: passages,
+                                 editing: editing, vault: media, active: active)
             }
             .scrollIndicators(.hidden)
             .defaultScrollAnchor(editing ? .bottom : .top, for: .initialOffset)
@@ -163,7 +363,7 @@ struct DiaryComposer: View {
     }
 
     @ViewBuilder private func content(_ block: DiaryBlock, in passage: Passage, width: CGFloat,
-                                      bodySize: CGFloat) -> some View {
+                                      viewportHeight: CGFloat, bodySize: CGFloat) -> some View {
         if block.kind == .text {
             if !block.text.isEmpty || (editing && (passage.isEmpty || cursor.blockID == block.id)) {
                 input(block, in: passage, cursor: cursor, bodySize: bodySize)
@@ -179,7 +379,7 @@ struct DiaryComposer: View {
                 } viewImage: { file in
                     activeCursor.dismiss()
                     playback.stop()
-                    preview = Preview(file: file, drawing: block.kind == .drawing)
+                    openPreview(file, drawing: block.kind == .drawing, viewport: CGSize(width: width, height: viewportHeight))
                 } change: { command in
                     guard editing, let current = passages.firstIndex(where: { $0.id == passage.id }) else { return }
                     captionCursor.dismiss()
@@ -216,7 +416,7 @@ struct DiaryComposer: View {
             DiaryWritingTools(add: { toggle(.media) },
                               format: { toggle(.formatting) },
                               dismissKeyboard: keyboard,
-                              keyboardPresented: activeCursor.keyboardOpen || shelf != nil, captioning: captioning)
+                              keyboardPresented: activeCursor.keyboardRequested || shelf != nil, captioning: captioning)
                 .padding(.horizontal, max(16, width * 0.06))
                 .padding(.vertical, 6)
         } else {
@@ -224,9 +424,10 @@ struct DiaryComposer: View {
                 ProgressView(value: Double(batch?.completed ?? 0), total: Double(photos.count))
                     .tint(Color(uiColor: InkTone.gold.color))
                     .accessibilityLabel("正在保存照片")
-                Button { finishImport() } label: {
+                Button { stoppingImport = true } label: {
                     JournalGlyph.close
                 }
+                .disabled(stoppingImport)
                 .buttonStyle(JournalButtonStyle())
                 .accessibilityLabel("停止导入剩余照片")
                 .accessibilityIdentifier("editor.stopImport")
@@ -241,9 +442,9 @@ struct DiaryComposer: View {
                     InkPalette(style: cursor.style) { cursor.editor?.apply($0) }
                 case .media:
                     HStack(spacing: 2) {
-                        mediaButton("照片", .photo, "editor.photo") { picking = true }
-                        mediaButton("录音", .sound, "editor.audio") { recording = true }
-                        mediaButton("手绘", .nib, "editor.sketch") { drawing = true }
+                        mediaButton("照片", .photo, "editor.photo", highlighted: picking) { picking = true }
+                        mediaButton("录音", .sound, "editor.audio", highlighted: recording) { recording = true }
+                        mediaButton("手绘", .nib, "editor.sketch", highlighted: drawing) { drawing = true }
                     }
                     .padding(10)
                 }
@@ -255,14 +456,22 @@ struct DiaryComposer: View {
         }
     }
 
-    private func mediaButton(_ label: String, _ glyph: JournalGlyph, _ id: String, action: @escaping () -> Void) -> some View {
+    private var mediaAppearance: some View {
+        MediaPanelAppearance { shelf = nil }
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    private func mediaButton(_ label: String, _ glyph: JournalGlyph, _ id: String,
+                             highlighted: Bool, action: @escaping () -> Void) -> some View {
         Button {
+            guard !picking, !recording, !drawing else { return }
             playback.stop()
             if let passageID = cursor.passageID, let blockID = cursor.blockID {
                 let selection = cursor.editor?.selection
                 insertion = InsertionPoint(passageID: passageID, blockID: blockID,
                                            offset: selection.map(NSMaxRange) ?? Int.max)
-                shelf = nil
                 action()
             }
         } label: {
@@ -270,8 +479,10 @@ struct DiaryComposer: View {
                 glyph
                 Text(label).font(.system(size: 12, design: .serif))
             }
-            .foregroundStyle(.primary.opacity(0.82))
+            .foregroundStyle(highlighted ? WritingInk.gold : Color.primary.opacity(0.82))
             .frame(maxWidth: .infinity, minHeight: 58)
+            .background(WritingInk.gold.opacity(highlighted ? 0.12 : 0), in: Capsule())
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: highlighted)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -296,7 +507,7 @@ struct DiaryComposer: View {
 
     private func keyboard() {
         if captioning { captionCursor.dismiss(); return }
-        if cursor.keyboardOpen || shelf != nil {
+        if cursor.keyboardRequested || shelf != nil {
             cursor.dismiss()
             shelf = nil
         } else if let block = cursor.blockID, let passage = cursor.passageID {
@@ -310,23 +521,53 @@ struct DiaryComposer: View {
         if let id = insertion?.passageID { markStart(id, time) }
     }
 
-    private func importPhotos(_ items: [PhotosPickerItem], began: Date) async {
+    // The selected group can be hundreds of photos long. Only its insertion
+    // edge and the rows that will sit above the restored caret can appear now.
+    static func insertionTargets(_ block: DiaryBlock, viewport: CGSize, scale: CGFloat) -> [MediaTarget] {
+        let rows = mediaTargets(in: [Passage(blocks: [block])], width: viewport.width,
+                                viewportHeight: viewport.height, scale: scale, editing: true,
+                                yRange: 0...CGFloat.greatestFiniteMagnitude)
+        guard let first = rows.first, let last = rows.last else { return [] }
+        return rows.filter { $0.minY < first.minY + viewport.height || $0.maxY > last.maxY - viewport.height }
+    }
+
+    // Ask only for the selected original. Keep the provider's iCloud transfer
+    // cancellable when the page closes or the user stops a batch.
+    static func photoData(_ provider: NSItemProvider) async throws -> Data {
+        let transfer = Progress(totalUnitCount: 1)
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let child = provider.loadTransferable(type: Data.self) { continuation.resume(with: $0) }
+                transfer.addChild(child, withPendingUnitCount: 1)
+            }
+        } onCancel: {
+            transfer.cancel()
+        }
+    }
+
+    private func importPhotos(_ request: ImportRequest, began: Date, viewport: CGSize) async {
+        guard !Task.isCancelled else { return }
         guard editing, let anchor = insertion else { finishImport(); return }
+        media.beginWriteActivity()
+        defer { media.endWriteActivity() }
         if batch == nil {
+            beforeImport = passages.first { $0.id == anchor.passageID }
             markMedia(began)
             batch = PhotoImport(anchor: anchor, began: began)
         }
         guard let current = batch else { return }
-        for offset in items.indices.dropFirst(current.completed) {
+        let items = request.items
+        for offset in items.indices.dropFirst(request.stopping ? items.count : current.completed) {
             guard !Task.isCancelled, batch?.id == current.id else { return }
             var file: MediaFile?
-            if let bytes = try? await items[offset].loadTransferable(type: Data.self) {
+            if let bytes = try? await Self.photoData(items[offset].itemProvider) {
                 guard !Task.isCancelled else { return }
                 file = try? await DiaryImages.store(bytes, in: media)
             }
             // A completed write can race suspension or the user stopping the picker.
             // Only the first completion for this slot may enter the live draft.
-            guard batch?.id == current.id, batch?.completed == offset,
+            guard !stoppingImport, batch?.id == current.id, batch?.completed == offset,
                   let index = passages.firstIndex(where: { $0.id == anchor.passageID }) else {
                 if let file { try? FileManager.default.removeItem(at: media.url(for: file)) }
                 continue
@@ -335,7 +576,20 @@ struct DiaryComposer: View {
             batch?.append(file, to: &passages[index])
         }
         guard !Task.isCancelled, batch?.id == current.id else { return }
-        importFailed = batch?.failed == true
+        var failed = batch?.failed == true
+        if let tailID = batch?.tailID, let passage = passages.first(where: { $0.id == anchor.passageID }),
+           let tail = passage.blocks.firstIndex(where: { $0.id == tailID }), tail > 0 {
+            let targets = Self.insertionTargets(passage.blocks[tail - 1], viewport: viewport, scale: displayScale)
+            do {
+                let images = try await FirstScreenImages.prepare(targets, in: media, priority: 3)
+                guard !Task.isCancelled, batch?.id == current.id, active else { return }
+                insertedImages = images
+            } catch {
+                guard !Task.isCancelled, batch?.id == current.id, active else { return }
+                failed = true
+            }
+        }
+        importFailed = failed
         finishImport()
     }
 
@@ -345,18 +599,178 @@ struct DiaryComposer: View {
             cursor.focus(passage: anchor.passageID, block: batch?.tailID ?? anchor.blockID,
                          fromStart: batch?.tailID != nil)
         }
+        beforeImport = nil
+        stoppingImport = false
         batch = nil
         insertion = nil
         photos = []
     }
 
-    private func insert(_ kind: DiaryBlock.Kind, files: [MediaFile], began: Date) {
-        guard editing, let anchor = insertion,
-              let index = passages.firstIndex(where: { $0.id == anchor.passageID }) else { return }
-        let block = DiaryBlock(kind: kind, assets: files)
-        if let tail = passages[index].insert(block, at: anchor, began: began) {
-            cursor.focus(passage: anchor.passageID, block: tail, fromStart: true)
+    private func openPreview(_ file: MediaFile, drawing: Bool, viewport: CGSize) {
+        previewTask?.cancel()
+        let window = lookahead.scrollView?.window?.bounds.size ?? viewport
+        let pixels = DiaryImages.previewPixels(for: window, file: file, scale: displayScale)
+        previewTask = Task {
+            do {
+                let image = try await DiaryImages.load(file, in: media, pixels: pixels, priority: 3, cacheResult: false)
+                try Task.checkCancellation()
+                guard active else { return }
+                preview = PhotoPresentation(file: file, drawing: drawing, image: image)
+            } catch {
+                if !Task.isCancelled { previewFailed = true }
+            }
         }
+    }
+
+    private func insert(_ block: DiaryBlock, began: Date) -> Bool {
+        guard editing, let anchor = insertion,
+              let index = passages.firstIndex(where: { $0.id == anchor.passageID }),
+              let tail = passages[index].insert(block, at: anchor, began: began) else { return false }
+        cursor.focus(passage: anchor.passageID, block: tail, fromStart: true)
         insertion = nil
+        return true
+    }
+}
+
+private struct ScrollViewBridge: UIViewRepresentable {
+    let attach: (UIScrollView) -> Void
+
+    final class Anchor: UIView {
+        var attach: ((UIScrollView) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            var parent = superview
+            while let current = parent {
+                if let scroll = current as? UIScrollView {
+                    attach?(scroll)
+                    return
+                }
+                parent = current.superview
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> Anchor {
+        let view = Anchor()
+        view.attach = attach
+        return view
+    }
+
+    func updateUIView(_ uiView: Anchor, context: Context) {
+        uiView.attach = attach
+    }
+}
+
+@MainActor
+final class ScrollLookahead {
+    weak var scrollView: UIScrollView?
+    private struct Request {
+        let pixels: Int
+        let token: UUID
+        let task: Task<Void, Never>
+    }
+
+    private struct Layout: Equatable {
+        let passages: [Passage]
+        let width: CGFloat
+        let scale: CGFloat
+        let editing: Bool
+        let face: JournalFace
+    }
+
+    private var layout: Layout?
+    private var rows: [DiaryComposer.MediaTarget] = []
+    private var tasks: [UUID: Request] = [:]
+    private var lastSample = ContinuousClock.now
+    private var velocity: CGFloat = 0
+
+    static func range(offsetY: CGFloat, height: CGFloat, velocity: CGFloat, decodeTime: TimeInterval,
+                      limited: Bool) -> ClosedRange<CGFloat> {
+        let avg = CGFloat(min(0.15, max(0.008, decodeTime)))
+        // A row contains up to three photos. Two decode slots may need
+        // two passes before the entire leading row is ready.
+        let extra = abs(velocity) < 40 ? 0 : abs(velocity) * avg * 2
+        let forward = limited ? 0.35 * height : min(2 * height, 0.5 * height + extra)
+        let backward = (limited ? 0.25 : 0.5) * height
+        let before = velocity >= 0 ? backward : forward
+        let after = velocity >= 0 ? forward : backward
+        return (offsetY - before)...(offsetY + height + after)
+    }
+
+    func update(offsetY: CGFloat, previousY: CGFloat, viewportHeight: CGFloat, width: CGFloat,
+                scale: CGFloat, passages: [Passage], editing: Bool, vault: MediaVault, active: Bool) {
+        guard active, !vault.session.locked else {
+            cancelAll()
+            return
+        }
+        let now = ContinuousClock.now
+        let elapsed = lastSample.duration(to: now)
+        lastSample = now
+        let dt = min(0.25, max(0.004, Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18))
+        let rawVy = (offsetY - previousY) / CGFloat(dt)
+        velocity = velocity * 0.55 + rawVy * 0.45
+
+        let height = max(200, viewportHeight)
+        let window = Self.range(offsetY: offsetY, height: height, velocity: velocity,
+                                decodeTime: DiaryImages.averageDecodeTime, limited: DiaryImages.constrained)
+        let minY = window.lowerBound, maxY = window.upperBound
+
+        let next = Layout(passages: passages, width: width, scale: scale, editing: editing, face: JournalFace.current)
+        if next != layout {
+            layout = next
+            rows = DiaryComposer.mediaTargets(in: passages, width: width, viewportHeight: height,
+                                              scale: scale, editing: editing, yRange: 0...CGFloat.greatestFiniteMagnitude)
+        }
+        let targets = rows.filter { $0.minY <= maxY && $0.maxY >= minY }
+        let keep = Set(targets.map(\.file.id))
+        for (id, request) in tasks where !keep.contains(id) {
+            request.task.cancel()
+            tasks.removeValue(forKey: id)
+        }
+        // Visible cells already hold their own bitmaps. On a large phone those
+        // can exceed the low-power LRU. A miss there must not start another
+        // decode of a displayed photo on every scroll event.
+        let visible = Set(targets.filter { $0.maxY >= offsetY && $0.minY < offsetY + height }.map(\.file.id))
+        DiaryImages.trim(keeping: visible)
+        let ahead = targets.filter { $0.maxY < offsetY || $0.minY >= offsetY + height }
+
+        let leadingEdge = velocity >= 0 ? (offsetY + height) : offsetY
+        let leadingMissing = ahead.contains { item in
+            let near = velocity >= 0
+                ? (item.minY <= leadingEdge + 0.5 * height && item.maxY >= offsetY)
+                : (item.maxY >= leadingEdge - 0.5 * height && item.minY <= offsetY + height)
+            return near && DiaryImages.cached(item.file, in: vault, pixels: item.pixels) == nil
+        }
+        let slowdown = leadingMissing ? min(1, max(0, (abs(velocity) - 150) / height)) : 0
+        let normal = UIScrollView.DecelerationRate.normal.rawValue
+        scrollView?.decelerationRate = .init(rawValue: normal + (UIScrollView.DecelerationRate.fast.rawValue - normal) * slowdown)
+
+        let sorted = ahead.sorted { a, b in
+            let da = abs(((a.minY + a.maxY) * 0.5) - leadingEdge)
+            let db = abs(((b.minY + b.maxY) * 0.5) - leadingEdge)
+            return da < db
+        }
+        for item in sorted {
+            let id = item.file.id
+            if DiaryImages.cached(item.file, in: vault, pixels: item.pixels) != nil || tasks[id]?.pixels == item.pixels {
+                continue
+            }
+            tasks[id]?.task.cancel()
+            let token = UUID()
+            let task = Task { [weak self] in
+                _ = try? await DiaryImages.load(item.file, in: vault, pixels: item.pixels, priority: 2)
+                if self?.tasks[id]?.token == token { self?.tasks.removeValue(forKey: id) }
+            }
+            tasks[id] = Request(pixels: item.pixels, token: token, task: task)
+        }
+    }
+
+    func cancelAll() {
+        for request in tasks.values { request.task.cancel() }
+        layout = nil
+        rows.removeAll()
+        velocity = 0
+        tasks.removeAll()
+        scrollView?.decelerationRate = .normal
     }
 }

@@ -21,13 +21,16 @@ static inline void over(Pixel *p,RGB c,float a) {
 // Sunlight grazes the near and far surfaces at unequal angles. The two folds
 // meet at the limb. No stroked outline, polar seam, or moving displacement.
 static Pixel sphere(Lens l,float x,float y,int white) {
-    float r=hypotf(x,y), z=sqrtf(unit(1-square(r/.493f)));
+    // Project the front hemisphere. Keep the rim inside the radius so the
+    // cloud perturbation can cross the limb without clipping the outer glow.
+    const float radius=.493f, rim=.49f;
+    float r=hypotf(x,y), z=sqrtf(unit(1-square(r/radius)));
     float k=l.phase, u=x+.17f*z, v=y-.21f*z;
     float a=fbm(l.t,4*u+k,3*v-9,5,.53f,1);
     float b=fbm(l.t,5*u+6+.43f*a,5*v+k-.38f*a,5,.56f,1);
     float n=fbm(l.t,11*u+3+1.14f*a,12*v+1.36f*b,4,.55f,1);
     float cloud=.53f*a+.44f*b+.23f*n;
-    float edge=r-.49f+.032f*cloud+.009f*n;
+    float edge=r-rim+.032f*cloud+.009f*n;
     float light=unit(.50f+.76f*cosf(k+2*x-3*y)+.44f*b);
     float band=.24f+.42f*light+.27f*unit(cloud+.76f);
     float side=unit(.5f+1.05f*(y*sinf(k)+x*cosf(k))+.21f*n);

@@ -10,6 +10,7 @@ struct JournalPage: View {
     @GestureState(resetTransaction: Transaction(animation: .smooth(duration: 0.23)))
     private var pull: CGFloat = 0
     @State private var release: (day: Day, offset: CGFloat)?
+    @State private var direction: CGFloat = -1
     @State private var seekBounds: [CGRect] = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -28,13 +29,16 @@ struct JournalPage: View {
                     .disabled(importing || (writing && book.busy))
                     .allowsHitTesting(!book.busy)
                 composition
-                    .offset(x: pageOffset)
+                    .environment(\.firstScreenImages, book.firstScreen)
                     .id(layout)
-                    .transition(pageTransition)
+                    .transition(.identity)
                     .disabled(book.busy)
                     .simultaneousGesture(pageSwipe, isEnabled: !writing && !importing)
             }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: layout)
+            .offset(x: pageOffset)
+            .id(day)
+            .transition(pageTransition(width: bounds.size.width))
+            .animation(writing || reduceMotion ? nil : .easeInOut(duration: 0.24), value: day)
         }
         .onChange(of: day) { release = nil }
         .onPreferenceChange(AudioSeekBounds.self) { seekBounds = $0 }
@@ -61,7 +65,7 @@ struct JournalPage: View {
         let ticket = book.session?.id
         let visible = book.visible
         return DiaryComposer(passages: Binding(
-            get: { ticket == nil ? visible : book.visible },
+            get: { ticket != nil && ticket == book.session?.id ? book.visible : visible },
             set: { if let ticket, ticket == book.session?.id { book.replace($0) } }),
             editing: writing, media: book.store.media,
             markStart: { book.markStart($0, at: $1) }, discardMark: book.discardMark) { id in
@@ -91,16 +95,13 @@ struct JournalPage: View {
                 .accessibilityIdentifier("entry.date")
             } else {
                 calendar(room: room)
-                    .offset(x: pageOffset)
-                    .id(day)
-                    .transition(pageTransition)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("日记 \(day.description)")
                     .accessibilityIdentifier("reader.date")
             }
             Spacer(minLength: 0)
             if !writing, book.page?.late.isEmpty == false {
-                Button { book.showingLate.toggle() } label: {
+                Button { book.requestRead(day, late: !book.showingLate) } label: {
                     (book.showingLate ? JournalGlyph.book : JournalGlyph.history).scaleEffect(0.88)
                 }
                 .buttonStyle(JournalButtonStyle())
@@ -130,12 +131,13 @@ struct JournalPage: View {
                     }
             }
             if !writing {
-                Button { book.close() } label: {
+                Button { book.requestClose() } label: {
                     JournalGlyph.close
                 }
                 .buttonStyle(JournalButtonStyle(resting: 0.62, disc: false))
                 .accessibilityLabel("回到首页")
                 .accessibilityIdentifier("reader.close")
+                .allowsHitTesting(!book.returning)
             }
         }
         .padding(.bottom, 7 * room)
@@ -169,17 +171,13 @@ struct JournalPage: View {
         return pull
     }
 
-    private var pageTransition: AnyTransition {
-        guard !reduceMotion else { return .identity }
-        let dx = release?.offset ?? pull
-        if dx == 0 {
-            return .asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.19).delay(0.09)),
-                               removal: .opacity.animation(.easeIn(duration: 0.11)))
-        }
-        let sign: CGFloat = dx < 0 ? -1 : 1
-        return .asymmetric(
-            insertion: .offset(x: -sign * 24).combined(with: .opacity).animation(.easeOut(duration: 0.24).delay(0.07)),
-            removal: .offset(x: sign * 18).combined(with: .opacity).animation(.easeInOut(duration: 0.14)))
+    private func pageTransition(width: CGFloat) -> AnyTransition {
+        // A page first mounted for writing can leave as a reader. Keep the
+        // transition on that identity and suppress only the editor's animation,
+        // otherwise SwiftUI can drop the first outgoing page at once.
+        guard !reduceMotion, width > 0 else { return .identity }
+        let distance = direction * width - (release?.offset ?? pull)
+        return .asymmetric(insertion: .offset(x: -distance), removal: .offset(x: distance))
     }
 
     private func pagePull(_ delta: CGSize) -> CGFloat {
@@ -192,26 +190,43 @@ struct JournalPage: View {
 
     // Match the origin, even when the finger leaves a waveform before lifting.
     private func canTurn(_ value: DragGesture.Value) -> Bool {
-        !book.busy && !writing && !importing && !seekBounds.contains { $0.contains(value.startLocation) }
+        !book.busy && !book.returning && !writing && !importing && !seekBounds.contains { $0.contains(value.startLocation) }
     }
 
     private var pageSwipe: some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .updating($pull) { value, shift, _ in
-                if canTurn(value) { shift = pagePull(value.translation) }
+                if canTurn(value) {
+                    shift = pagePull(value.translation)
+                    let dx = value.translation.width
+                    if abs(dx) > 18 && abs(dx) > abs(value.translation.height) * 1.5 {
+                        book.prioritizeNeighbor(older: dx < 0)
+                    }
+                }
+            }
+            .onChanged { value in
+                let x = value.translation.width
+                if canTurn(value), abs(x) > 12, abs(x) > abs(value.translation.height) {
+                    if release?.day == day {
+                        book.cancelRead()
+                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.16)) { release = nil }
+                    }
+                    direction = x < 0 ? -1 : 1
+                }
             }
             .onEnded { value in
+                defer { book.endPrioritizing() }
                 let dx = value.translation.width
                 guard abs(dx) > max(65, abs(value.translation.height) * 2), canTurn(value) else { return }
                 guard day != (dx < 0 ? book.days.last : book.days.first) else { return }
+                guard let index = book.days.firstIndex(of: day) else { return }
+                let destination = index + (dx < 0 ? 1 : -1)
+                guard book.days.indices.contains(destination) else { return }
                 release = (day, pagePull(value.translation))
-                book.perform {
-                    defer {
-                        if book.page?.day == day {
-                            withAnimation(reduceMotion ? nil : .smooth(duration: 0.23)) { release = nil }
-                        }
+                book.requestRead(book.days[destination]) {
+                    if book.page?.day == day {
+                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.23)) { release = nil }
                     }
-                    try await book.step(older: dx < 0)
                 }
             }
     }

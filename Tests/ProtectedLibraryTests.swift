@@ -51,7 +51,7 @@ final class ProtectedLibraryTests: XCTestCase {
         let hits = try await store.matches("洗脚")
         XCTAssertEqual(hits.map(\.id), [page.day])
 
-        let changed = try await gate.prepare(.password("013579"), password: "换个测试密码", kind: .phrase)
+        let changed = try await gate.prepare(.password("013579"), password: "换个测试密码23", kind: .phrase)
         try await gate.confirm(changed.groups[changed.challenge])
         gate.lockNow()
         let next = try await gate.prepare(.recovery(changed.groups.joined()), password: "321654", kind: .sixDigits)
@@ -75,6 +75,84 @@ final class ProtectedLibraryTests: XCTestCase {
         XCTAssertEqual(agreement, sync)
         XCTAssertEqual(try Data(contentsOf: restored.media.url(for: photo)), bytes)
         XCTAssertFalse(FileManager.default.fileExists(atPath: LibraryProtection.workArea(root).path))
+    }
+
+    func testConversionPreflightCancellationAndVerifiedCompletion() throws {
+        let root = Sample.root()
+        let area = LibraryProtection.workArea(root)
+        defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: area) }
+        let source = try JournalDatabase(folder: root)
+        let media = MediaVault(directory: root.appending(path: "Media"))
+        let file = MediaFile(name: "长录音.m4a")
+        let bytes = Data(repeating: 27, count: 3 * FileFrames.chunk + 7)
+        try media.save(bytes, as: file)
+        let key = SymmetricKey(size: .bits256)
+        let progress = Progress(totalUnitCount: -1)
+        XCTAssertThrowsError(try LibraryProtection.convert(root, source: source, media: media, to: key,
+                                                           progress: progress, availableBytes: 100)) { error in
+            guard case let LibraryProtection.Failure.space(required, available) = error else { return XCTFail() }
+            XCTAssertGreaterThan(required, UInt64(bytes.count))
+            XCTAssertEqual(available, 100)
+        }
+        XCTAssertFalse(source.closed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: area.path))
+        let observation = progress.observe(\.completedUnitCount, options: .new) { progress, _ in
+            if progress.completedUnitCount > FileFrames.chunk { progress.cancel() }
+        }
+        XCTAssertThrowsError(try LibraryProtection.convert(root, source: source, media: media, to: key,
+                                                           progress: progress)) { XCTAssertTrue($0 is CancellationError) }
+        observation.invalidate()
+        XCTAssertTrue(progress.isCancelled)
+        XCTAssertFalse(source.closed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: area.path))
+        XCTAssertEqual(try media.load(file), bytes)
+        let partial = Progress(totalUnitCount: -1)
+        let journal = try LibraryUsage.journalSize(root)
+        try FileFrames.$writeLimit.withValue(UInt64(FileFrames.chunk + 128)) {
+            do {
+                try LibraryProtection.convert(root, source: source, media: media, to: key, progress: partial).close()
+                XCTFail("第二块应当写满")
+            } catch LibraryProtection.Failure.full { }
+        }
+        XCTAssertEqual(partial.completedUnitCount, Int64(journal) + Int64(FileFrames.chunk))
+        XCTAssertFalse(source.closed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: area.path))
+        XCTAssertEqual(try media.load(file), bytes)
+        let next = Progress(totalUnitCount: -1)
+        try LibraryProtection.convert(root, source: source, media: media, to: key, progress: next).close()
+        XCTAssertEqual(next.fractionCompleted, 1)
+        XCTAssertFalse(next.isCancellable)
+        XCTAssertEqual(try MediaVault(directory: media.directory, session: VaultSession(key)).load(file), bytes)
+    }
+
+    func testUsageCountsStoredCopiesOnceAcrossSealedAndLatePassages() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let access = VaultSession(SymmetricKey(size: .bits256))
+        let store = try JournalStore(folder: root, access: access)
+        let image = MediaFile(name: "照片.png"), sketch = MediaFile(name: "墨迹.png")
+        let clip = MediaFile(name: "声音.m4a"), absent = MediaFile(name: "未收到.heic")
+        let other = MediaFile(name: "旧附件.dat")
+        for (i, file) in [image, sketch, clip, other].enumerated() {
+            try store.media.save(Data(repeating: 7, count: i + 1), as: file)
+        }
+        var note = Sample.note("风景")
+        note.blocks += [DiaryBlock(kind: .photo, assets: [image, absent]), DiaryBlock(kind: .audio, assets: [clip])]
+        var entry = try await Sample.write(store, [note], mode: .seal)
+        entry.late = [Passage(beganAt: Sample.midday + 1, blocks: [
+            DiaryBlock(kind: .photo, assets: [image]), DiaryBlock(kind: .drawing, assets: [sketch])
+        ])]
+        try JournalDatabase(folder: root, key: access.read()).put(entry)
+        let usage = try await store.storageUsage()
+        let overhead = UInt64(FileFrames.headerLength + FileFrames.overhead)
+        XCTAssertEqual(usage.photos, overhead + 1)
+        XCTAssertEqual(usage.drawings, overhead + 2)
+        XCTAssertEqual(usage.recordings, overhead + 3)
+        XCTAssertEqual(usage.other, overhead + 4)
+        XCTAssertEqual(usage.missing, 1)
+        XCTAssertEqual(usage.journal, try FileFrames.regularSize(root.appending(path: "Journal.sqlite")))
+        XCTAssertEqual(usage.total, usage.journal + overhead * 4 + 10)
+        XCTAssertEqual(try store.media.load(other).count, 4)
     }
 
     func testInterruptedCopyUsesOnlyLiveDirectoryAndPreservesDraft() async throws {

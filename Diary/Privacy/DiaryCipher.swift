@@ -78,7 +78,20 @@ enum PasswordKind: String, Codable, CaseIterable, Sendable {
         }
     }
 
+    var guidance: String {
+        switch self {
+        case .sixDigits: "六位数字便于输入，使用较长的混合密码更安全。"
+        case .digits: "请设置至少六位数字。"
+        case .phrase: "请设置至少八个字符，可以包含汉字、字母、数字和符号。"
+        }
+    }
+
     func accepts(_ value: String) -> Bool {
+        acceptsExisting(value) && value.count >= (self == .phrase ? 8 : 6)
+    }
+
+    // Old custom passwords did not have a minimum length.
+    func acceptsExisting(_ value: String) -> Bool {
         guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         if self == .phrase { return true }
         return (self == .digits || value.count == 6) && value.utf8.allSatisfy { (48...57).contains($0) }
@@ -101,6 +114,11 @@ struct RecoveryCode: Sendable {
 // Version 1 stored two HMACs. Version 2 keeps only the master key sealed separately under each HMAC.
 struct LockCredential: Codable, Sendable {
     let kind: PasswordKind
+    struct Attempts: Codable, Sendable {
+        let failures: Int
+        let until: Date?
+    }
+    var attempts: Attempts?
     private let version: UInt8?
     private let salt: Data
     private let passwordTag: Data
@@ -149,7 +167,7 @@ struct LockCredential: Codable, Sendable {
     }
 
     func master(password: String) throws -> SymmetricKey? {
-        guard kind.accepts(password) else { return nil }
+        guard kind.acceptsExisting(password) else { return nil }
         return try unwrap(passwordTag, using: PasswordKey.derive(password, salt: salt), context: Self.context)
     }
 

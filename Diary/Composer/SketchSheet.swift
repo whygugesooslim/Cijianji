@@ -9,7 +9,7 @@ private final class DrawingCanvas: PKCanvasView {
 struct SketchSheet: View {
     let vault: MediaVault
     let began: (Date) -> Void
-    let insert: (MediaFile, Date) -> Void
+    let insert: (MediaFile, Date) async throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var canvas = DrawingCanvas()
     @State private var beganAt: Date?
@@ -88,10 +88,19 @@ struct SketchSheet: View {
         }
         guard let bytes else { failed = true; return }
         saving = true
+        vault.beginWriteActivity()
         Task {
+            defer { vault.endWriteActivity() }
             do {
                 let file = try await DiaryImages.store(bytes, in: vault, drawing: true)
-                insert(file, time)
+                do {
+                    try await insert(file, time)
+                } catch {
+                    // The canvas still owns the original strokes. This attempt
+                    // produced an unreferenced file and the user can retry.
+                    try? FileManager.default.removeItem(at: vault.url(for: file))
+                    throw error
+                }
                 dismiss()
             } catch {
                 failed = true

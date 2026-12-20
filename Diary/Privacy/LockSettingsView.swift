@@ -2,14 +2,15 @@ import SwiftUI
 
 struct LockSettingsView: View {
     @Environment(PrivacyLock.self) private var lock
+    @Environment(\.measuringDrawer) private var measuring
 
     var body: some View {
         CredentialPanel(initial: .settings)
             .id(lock.revision)
             .navigationTitle("应用锁")
             .navigationBarTitleDisplayMode(.inline)
-            .onAppear { lock.settingUp = true }
-            .onDisappear { lock.settingUp = false }
+            .onAppear { if !measuring { lock.settingUp = true } }
+            .onDisappear { if !measuring { lock.settingUp = false } }
     }
 }
 
@@ -30,6 +31,8 @@ enum LockAction {
 
 struct CredentialPanel: View {
     @Environment(PrivacyLock.self) private var lock
+    @Environment(\.measuringDrawer) private var measuring
+    @Environment(\.drawerHasKeyboard) private var drawerHasKeyboard
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var action: LockAction
@@ -38,7 +41,8 @@ struct CredentialPanel: View {
     @State private var password = ""
     @State private var repeated = ""
     @State private var answer = ""
-    @State private var errorText = ""
+    @State private var errorText: String
+    @State private var waitSeconds: Int
     @State private var card: RecoveryCard?
     @State private var challenge: Int?
     @State private var operationTask: Task<Void, Never>?
@@ -54,18 +58,23 @@ struct CredentialPanel: View {
     }
     private enum Field { case proof, password, repeated, answer }
 
-    init(initial: LockAction) {
+    init(initial: LockAction, notice: String? = nil, retryIn: Int = 0) {
         self.initial = initial
         _action = State(initialValue: initial)
+        _errorText = State(initialValue: notice ?? "")
+        _waitSeconds = State(initialValue: retryIn)
     }
 
     private var changesKey: Bool { action == .recover || action == .enable || action == .change }
     private var inDrawer: Bool { initial == .settings }
+    // Fold the margins, leaving the type, field and button sizes unchanged.
+    private var compact: Bool { inDrawer && drawerHasKeyboard && changesKey && card == nil && challenge == nil }
+    private var spacing: CGFloat { compact ? 9 : (inDrawer ? 19 : 23) }
 
     var body: some View {
         GeometryReader { frame in
             ScrollView {
-                VStack(spacing: inDrawer ? 19 : 23) {
+                VStack(spacing: spacing) {
                     Image(systemName: card != nil || challenge != nil ? "key" : "faceid")
                         .font(.system(size: 36, weight: .light))
                         .foregroundStyle(LinearGradient(colors: [.primary, moon, moon.opacity(0.78)],
@@ -78,17 +87,31 @@ struct CredentialPanel: View {
                             }
                         }
                         .accessibilityHidden(true)
-                    step
-                        .id(action)
-                        .transition(stepTransition)
+                    if let progress = lock.conversion {
+                        Text("正在转换并校验日记和附件").font(.headline)
+                        ProgressView(progress)
+                            .progressViewStyle(.linear)
+                            .accessibilityIdentifier("lock.progress")
+                        Button("取消转换") { lock.cancelConversion() }
+                            .buttonStyle(.glass).controlSize(.large)
+                            .accessibilityIdentifier("lock.cancelConversion")
+                    } else {
+                        ZStack(alignment: .top) {
+                            step
+                                .frame(maxWidth: .infinity)
+                                .id(action)
+                                .transition(stepTransition(width: frame.size.width))
+                        }
+                        .disabled(lock.busy)
+                    }
                 }
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 360)
-                .padding(.horizontal, 32).padding(.vertical, inDrawer ? 20 : 28)
+                .padding(.horizontal, 32).padding(.vertical, compact ? 8 : (inDrawer ? 20 : 28))
                 // The drawer measures its content. Only the full-screen gate fills the viewport.
                 .frame(maxWidth: .infinity, minHeight: inDrawer ? nil : frame.size.height)
-                .disabled(lock.busy)
-                .animation(inDrawer && !reduceMotion ? .smooth(duration: 0.3) : nil, value: action)
+                .animation(inDrawer && !reduceMotion ? .smooth(duration: 0.3) : nil, value: action == initial)
+                .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: compact)
             }
             .scrollDismissesKeyboard(.interactively)
         }
@@ -101,25 +124,30 @@ struct CredentialPanel: View {
         .foregroundStyle(Color.primary.opacity(0.95))
         .tint(moon)
         .privacySensitive()
-        .onAppear {
-            if !inDrawer, let notice = lock.unlockNotice { errorText = notice }
+        .task(id: lock.retryDate) {
+            guard !measuring else { return }
+            waitSeconds = lock.waitSeconds
+            while waitSeconds > 0, !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                waitSeconds = lock.waitSeconds
+            }
         }
         .onDisappear {
+            guard !measuring else { return }
             operationTask?.cancel()
             lock.discardChallenge()
         }
     }
 
-    // Let the previous labels leave before the incoming form becomes legible.
-    // The symbol and drawer remain in place as the content changes height.
-    private var stepTransition: AnyTransition {
+    // Travel the entire drawer width under the Face ID symbol. The text
+    // column is narrower and would leave controls visible at either edge.
+    private func stepTransition(width: CGFloat) -> AnyTransition {
         guard inDrawer, !reduceMotion else { return .identity }
-        return .asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.20).delay(0.10)),
-                           removal: .opacity.animation(.easeIn(duration: 0.09)))
+        return .offset(x: action == initial ? -width : width)
     }
 
     private var step: some View {
-        VStack(spacing: inDrawer ? 19 : 23) {
+        VStack(spacing: spacing) {
             Text(card != nil || challenge != nil ? "恢复密钥" : action.title)
                 .font(.system(size: 21, weight: .light, design: .serif)).tracking(2)
             if let card {
@@ -137,7 +165,9 @@ struct CredentialPanel: View {
             } else {
                 form
             }
-            if !errorText.isEmpty {
+            if waitSeconds > 0, usesPassword {
+                Text("请在 \(waitSeconds) 秒后再试。").font(.footnote).monospacedDigit()
+            } else if !errorText.isEmpty {
                 Text(errorText).foregroundStyle(moon).font(.footnote)
             }
             if action != initial {
@@ -175,10 +205,19 @@ struct CredentialPanel: View {
         if changesKey {
             GlassSegments(name: "密码类型", options: PasswordKind.allCases, selected: kind,
                           title: \.title) { kind = $0 }
-                .onChange(of: kind) { _, _ in
+                .onChange(of: kind) { old, new in
                     password = ""
                     repeated = ""
+                    guard (old == .phrase) != (new == .phrase) else { return }
+                    // Apply the new keyboard trait to the current field without
+                    // resigning it or sending the user to the second field.
+                    Task { @MainActor in
+                        guard kind == new, focus == .password || focus == .repeated else { return }
+                        UIApplication.shared.sendAction(#selector(UIResponder.reloadInputViews),
+                                                        to: nil, from: nil, for: nil)
+                    }
                 }
+            Text(kind.guidance).font(.footnote).foregroundStyle(.secondary)
             secret("新日记密码", text: $password, input: .password, kind: kind)
             secret("再输入一次", text: $repeated, input: .repeated, kind: kind)
             if !repeated.isEmpty && repeated != password {
@@ -208,10 +247,13 @@ struct CredentialPanel: View {
         }
     }
 
+    private var usesPassword: Bool { action == .unlock || action == .change || action == .disable }
+
     private var canProceed: Bool {
+        if usesPassword, waitSeconds > 0 { return false }
         if action == .recover {
             guard RecoveryCode.normalized(proof).count == 32 else { return false }
-        } else if action != .enable && !lock.kind.accepts(proof) { return false }
+        } else if action != .enable && !lock.kind.acceptsExisting(proof) { return false }
         return !changesKey || (kind.accepts(password) && password == repeated)
     }
 

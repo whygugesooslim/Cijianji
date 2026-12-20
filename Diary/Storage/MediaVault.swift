@@ -1,13 +1,30 @@
 import CryptoKit
 import Foundation
+import ImageIO
+import Synchronization
+
+private final class WriteTracker: Sendable {
+    let count = Mutex(0)
+}
 
 struct MediaVault: Sendable {
     let directory: URL
     let session: VaultSession
+    private let writes = WriteTracker()
 
     init(directory: URL, session: VaultSession = VaultSession()) {
         self.directory = directory
         self.session = session
+    }
+
+    var hasActiveWrites: Bool { writes.count.withLock { $0 > 0 } }
+
+    func beginWriteActivity() {
+        writes.count.withLock { $0 += 1 }
+    }
+
+    func endWriteActivity() {
+        writes.count.withLock { $0 = max(0, $0 - 1) }
     }
 
     func url(for file: MediaFile) -> URL {
@@ -15,6 +32,8 @@ struct MediaVault: Sendable {
     }
 
     func save(_ data: Data, as file: MediaFile) throws {
+        beginWriteActivity()
+        defer { endWriteActivity() }
         var offset = data.startIndex
         try write(url(for: file), size: UInt64(data.count), replacing: true) { count in
             defer { offset += count }
@@ -30,6 +49,86 @@ struct MediaVault: Sendable {
             try FileFrames.chunks(size) { data.append(try read($0)) }
         }
         return data
+    }
+
+    func reader(for file: MediaFile, maxCachedChunks: Int = 1) throws -> MediaSliceReader {
+        try MediaSliceReader(url: url(for: file), session: session, maxCachedChunks: maxCachedChunks)
+    }
+
+    private final class ImageProviderContext {
+        let reader: MediaSliceReader
+        let error = Mutex<Error?>(nil)
+        var failure: Error? { error.withLock { $0 } }
+        init(reader: MediaSliceReader) { self.reader = reader }
+    }
+
+    func withImageSource<T>(_ file: MediaFile, _ body: (CGImageSource) throws -> T) throws -> T {
+        let initialKey = try session.read()
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        if initialKey == nil {
+            guard let _ = try? FileFrames.regularSize(url(for: file)) else { throw JournalFailure.unavailableMedia }
+            guard let source = CGImageSourceCreateWithURL(url(for: file) as CFURL, options) else {
+                throw JournalFailure.invalid
+            }
+            let result = try body(source)
+            try Task.checkCancellation()
+            guard try session.read() == nil else { throw JournalFailure.busy }
+            return result
+        }
+        let slice = try reader(for: file, maxCachedChunks: 1)
+        defer { slice.close() }
+        guard slice.mediaSize > 0, slice.mediaSize <= UInt64(off_t.max) else { throw JournalFailure.invalid }
+        let context = ImageProviderContext(reader: slice)
+        let retained = Unmanaged.passRetained(context).toOpaque()
+        var callbacks = CGDataProviderDirectCallbacks(
+            version: 0,
+            getBytePointer: nil,
+            releaseBytePointer: nil,
+            getBytesAtPosition: { info, buffer, position, count in
+                guard let info, count > 0, position >= 0 else { return 0 }
+                let ctx = Unmanaged<ImageProviderContext>.fromOpaque(info).takeUnretainedValue()
+                if ctx.failure != nil { return 0 }
+                do {
+                    var copied = 0
+                    while copied < count {
+                        let offset = UInt64(position) + UInt64(copied)
+                        guard offset < ctx.reader.mediaSize else { break }
+                        let length = min(count - copied, FileFrames.chunk - Int(offset % UInt64(FileFrames.chunk)))
+                        let bytes = try ctx.reader.read(offset: offset, count: length)
+                        guard !bytes.isEmpty else { break }
+                        bytes.copyBytes(to: buffer.advanced(by: copied).assumingMemoryBound(to: UInt8.self), count: bytes.count)
+                        copied += bytes.count
+                    }
+                    return copied
+                } catch {
+                    ctx.error.withLock { $0 = error }
+                    return 0
+                }
+            },
+            releaseInfo: { info in
+                guard let info else { return }
+                Unmanaged<ImageProviderContext>.fromOpaque(info).release()
+            }
+        )
+        guard let provider = CGDataProvider(directInfo: retained, size: off_t(slice.mediaSize), callbacks: &callbacks) else {
+            Unmanaged<ImageProviderContext>.fromOpaque(retained).release()
+            throw JournalFailure.invalid
+        }
+        guard let source = CGImageSourceCreateWithDataProvider(provider, options) else {
+            if let failure = context.failure { throw failure }
+            throw JournalFailure.invalid
+        }
+        let result: T
+        do {
+            result = try body(source)
+        } catch {
+            if let failure = context.failure { throw failure }
+            throw error
+        }
+        if let failure = context.failure { throw failure }
+        try Task.checkCancellation()
+        guard try session.read() == initialKey else { throw JournalFailure.busy }
+        return result
     }
 
     func withInput(_ source: URL, _ body: (UInt64, (Int) throws -> Data) throws -> Void) throws {
@@ -52,7 +151,8 @@ struct MediaVault: Sendable {
     }
 
     /// Publish only a completely written file. Bind to the final name even in a restore stage.
-    func write(_ target: URL, size: UInt64, replacing: Bool = false, read: (Int) throws -> Data) throws {
+    func write(_ target: URL, size: UInt64, replacing: Bool = false,
+               progress: Progress? = nil, validate: () throws -> Void = {}, read: (Int) throws -> Data) throws {
         let key = try session.read()
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -69,8 +169,11 @@ struct MediaVault: Sendable {
             let data = try read(count)
             guard data.count == count else { throw JournalFailure.invalid }
             try frames.write(data)
+            progress?.completedUnitCount += Int64(count)
         }
         try output.close()
+        try validate()
+        try Task.checkCancellation()
         guard try session.read() == key else { throw JournalFailure.busy }
         if replacing, fm.fileExists(atPath: target.path) {
             _ = try FileFrames.regularSize(target)
@@ -80,37 +183,51 @@ struct MediaVault: Sendable {
         }
     }
 
-    func digest(_ source: URL) throws -> SHA256.Digest {
+    func digest(_ source: URL, progress: Progress? = nil) throws -> SHA256.Digest {
         var hash = SHA256()
         try withInput(source) { size, read in
-            try FileFrames.chunks(size) { hash.update(data: try read($0)) }
+            try FileFrames.chunks(size) { count in
+                if progress?.isCancelled == true { throw CancellationError() }
+                hash.update(data: try read(count))
+                progress?.completedUnitCount += Int64(count)
+            }
         }
         return hash.finalize()
     }
 
-    /// Offline migration includes attachments not yet referenced by the index.
-    func copyContents(to target: MediaVault) throws {
+    static func isPartial(_ file: URL) -> Bool {
+        guard file.pathExtension == "partial" else { return false }
+        let stem = file.deletingPathExtension().lastPathComponent
+        guard stem.first == ".", let id = UUID(uuidString: String(stem.dropFirst())) else { return false }
+        return stem == "." + id.uuidString
+    }
+
+    func storedFiles(includingPartial: Bool = false) throws -> [URL] {
         let fm = FileManager.default
         do {
             guard try fm.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType == .typeDirectory
             else { throw JournalFailure.invalid }
-        } catch CocoaError.fileReadNoSuchFile { return }
-        for source in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+        } catch CocoaError.fileReadNoSuchFile { return [] }
+        let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        // A terminated write was never published or bound to this temporary name.
+        return includingPartial ? files : files.filter { !Self.isPartial($0) }
+    }
+
+    /// Offline migration includes attachments not yet referenced by the index.
+    func copyContents(to target: MediaVault, files: [URL]? = nil, progress: Progress? = nil) throws {
+        for source in try files ?? storedFiles() {
             try Task.checkCancellation()
-            // A terminated write was never an attachment or bound to this temporary name.
-            let stem = source.deletingPathExtension().lastPathComponent
-            if stem.hasPrefix("."), source.pathExtension == "partial",
-               UUID(uuidString: String(stem.dropFirst())) != nil { continue }
             let destination = target.directory.appending(path: source.lastPathComponent)
             var hash = SHA256()
             try withInput(source) { size, read in
-                try target.write(destination, size: size) { count in
+                try target.write(destination, size: size, progress: progress) { count in
+                    if progress?.isCancelled == true { throw CancellationError() }
                     let bytes = try read(count)
                     hash.update(data: bytes)
                     return bytes
                 }
             }
-            guard try target.digest(destination) == hash.finalize() else { throw JournalFailure.invalid }
+            guard try target.digest(destination, progress: progress) == hash.finalize() else { throw JournalFailure.invalid }
         }
     }
 
@@ -124,6 +241,8 @@ struct MediaVault: Sendable {
     }
 
     func commitTemporary(_ input: URL, as file: MediaFile) throws {
+        beginWriteActivity()
+        defer { endWriteActivity() }
         let fm = FileManager.default
         guard input.deletingLastPathComponent().standardizedFileURL.path == Self.scratch.standardizedFileURL.path,
               UUID(uuidString: input.deletingPathExtension().lastPathComponent) != nil,
