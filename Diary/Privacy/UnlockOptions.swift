@@ -6,7 +6,7 @@ import Security
 protocol FaceKeyStore: Actor {
     func add(_ key: SymmetricKey, for id: UUID) throws
     func read(_ id: UUID) throws -> SymmetricKey
-    func remove(_ id: UUID)
+    func remove(_ id: UUID) async
 }
 
 // Keychain only holds a disposable wrapping key. Replacing the grant in the

@@ -126,6 +126,45 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(save.waitForNonExistence(timeout: 10))
     }
 
+    func testCancelLongExportAndRetry() throws {
+        // Use real disk work, with no timing overrides in the app.
+        var entries = [String: String]()
+        for year in 2000..<2024 {
+            for month in 1...12 {
+                for day in 1...28 {
+                    entries[String(format: "%04d-%02d-%02d", year, month, day)] = "雨"
+                }
+            }
+        }
+        app.launchEnvironment["DiaryTestEntries"] = String(decoding: try JSONEncoder().encode(entries), as: UTF8.self)
+        try open()
+        XCTAssertTrue(any["sky.surface"].waitForExistence(timeout: 35))
+        settings()
+        see("settings.export").tap()
+        let action = app.buttons["export.go"]
+        func choose(_ name: String) {
+            see("export.kind").tap()
+            app.buttons.matching(NSPredicate(format: "label == %@", name)).firstMatch.tap()
+        }
+        choose("文字和原始媒体")
+        // Cancel first while writing, then hold Stop across the last write.
+        for hold in [false, true] {
+            action.tap()
+            if action.label != "取消导出" {
+                XCTAssertTrue(action.wait(for: \.label, toEqual: "取消导出", timeout: 3))
+            }
+            if hold { action.press(forDuration: 3) } else { action.tap() }
+            XCTAssertTrue(action.wait(for: \.label, toEqual: "导出", timeout: 4))
+            XCTAssertTrue(action.wait(for: \.isHittable, toEqual: true, timeout: 3))
+        }
+        choose("纯文字")
+        action.tap()
+        saveInFiles(cancel: true)
+        XCTAssertTrue(action.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(see("settings.export").isHittable)
+    }
+
     func testSettingsAndExport() throws {
         try open()
         see("sky.surface").pinch(withScale: 2.5, velocity: 2)

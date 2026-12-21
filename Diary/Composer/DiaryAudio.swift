@@ -335,6 +335,29 @@ final class DiaryPlayback {
                                                       object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.stop() }
         })
+        // Audio notifications can arrive on an engine queue. Never tear down
+        // an engine inline, or automatically resume a private recording.
+        resources.observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification,
+                                                      object: nil, queue: nil) { [weak self] note in
+            guard let reason = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  reason == AVAudioSession.InterruptionType.began.rawValue else { return }
+            Task { @MainActor [weak self] in self?.interruptPlayback() }
+        })
+        resources.observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification,
+                                                      object: nil, queue: nil) { [weak self] note in
+            guard let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+            Task { @MainActor [weak self] in self?.interruptPlayback() }
+        })
+        resources.observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange,
+                                                      object: nil, queue: nil) { [weak self] note in
+            guard let engine = note.object as? AVAudioEngine else { return }
+            let id = ObjectIdentifier(engine)
+            Task { @MainActor [weak self] in
+                guard let self, let current = self.currentEngine, ObjectIdentifier(current) == id else { return }
+                self.interruptPlayback()
+            }
+        })
     }
 
     var cachedBufferBytes: Int { stream?.cachedBytes ?? 0 }
@@ -479,8 +502,29 @@ final class DiaryPlayback {
         }
     }
 
+    var currentEngine: AVAudioEngine? { (resources.output ?? resources.paused)?.engine }
+
+    private func interruptPlayback() {
+        if opening {
+            let id = fileID, position = progress
+            stop()
+            fileID = id
+            progress = position
+            return
+        }
+        if playing { pause() }
+        // A route change invalidates the previous engine's sample rate and
+        // channel layout. Keep the decoder, rebuild the output on explicit play.
+        resources.stopOutput()
+    }
+
     func followPlayback() async {
         while playing, !Task.isCancelled {
+            // During a seek the player is intentionally silent while priming.
+            if let output = resources.output, !output.engine.isRunning {
+                interruptPlayback()
+                break
+            }
             updateProgressFromNode()
             try? await Task.sleep(for: .milliseconds(50))
         }

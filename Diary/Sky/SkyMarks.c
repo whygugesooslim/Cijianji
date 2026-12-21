@@ -298,11 +298,22 @@ void sky_paint_dust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
 // Screen white light over a sunlit field. R=G=B=alpha is premultiplied
 // white, so even the edge of a grain can only brighten what lies below.
 void sky_white_dust(uint8_t *rgba, int count) {
-    Pixel *pixels = (Pixel *)rgba;
-    for (int i=0; i<count; i++) {
-        unsigned a = pixels[i].a;
-        if (!a) continue;
-        uint8_t energy = (uint8_t)(255 - ((255-a)*(255-a)*(255-a)+32512)/65025);
-        pixels[i] = (Pixel){energy,energy,energy,energy};
+    if (!rgba || count<=0) return;
+    Pixel table[256];
+    for (unsigned a=0; a<256; ++a) {
+        unsigned d=255-a;
+        uint8_t energy=(uint8_t)(255-(d*d*d+32512)/65025);
+        table[a]=(Pixel){energy,energy,energy,energy};
     }
+    // Most of the sky stays transparent. Skip eight empty pixels at once
+    // without assuming aligned storage or a width divisible by eight.
+    Pixel *pixels=(Pixel *)rgba;
+    int i=0;
+    for (; i<=count-8; i+=8) {
+        uint64_t words[4];
+        memcpy(words,pixels+i,sizeof words);
+        if (!(words[0]|words[1]|words[2]|words[3])) continue;
+        for (int j=0; j<8; ++j) pixels[i+j]=table[pixels[i+j].a];
+    }
+    for (; i<count; ++i) pixels[i]=table[pixels[i].a];
 }

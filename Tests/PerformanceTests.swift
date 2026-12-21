@@ -412,6 +412,37 @@ final class PerformanceTests: XCTestCase {
         XCTAssertEqual(try FileFrames.regularSize(original), try FileFrames.encryptedSize(size))
     }
 
+    func testOverlappingPhotoAndPanoramaDetails() async throws {
+        let limited = DiaryImages.constrained
+        DiaryImages.setConstrained(false)
+        defer { DiaryImages.setConstrained(limited) }
+        for (width, height, locked) in [(8064, 6048, true), (16384, 3800, false)] {
+            let root = Sample.root()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let vault = MediaVault(directory: root, session: VaultSession(locked ? SymmetricKey(size: .bits256) : nil))
+            let jpeg = try autoreleasepool { try makePhotoPayload(width: width, height: height, seed: 4) }
+            let file = try await DiaryImages.store(jpeg, in: vault)
+            let left = CGRect(x: 0.05, y: 0.1, width: 0.25, height: 0.5)
+            let right = CGRect(x: 0.55, y: 0.1, width: 0.25, height: 0.5)
+            let start = Self.footprint()
+            let monitor = Self.monitorFootprint(from: start)
+            defer { monitor.cancel() }
+            let begin = ContinuousClock.now
+            async let a = DiaryImages.loadRegion(file, in: vault, normalizedRect: left, maxPixels: 4096)
+            async let b = DiaryImages.loadRegion(file, in: vault, normalizedRect: right, maxPixels: 4096)
+            let pair = try await (a, b)
+            let elapsed = ContinuousClock.now - begin
+            monitor.cancel()
+            let peak = await monitor.value
+            for image in [pair.0, pair.1] {
+                XCTAssertEqual(image.width, width / 4)
+                XCTAssertEqual(image.height, height / 2)
+            }
+            XCTAssertEqual(try vault.load(file), jpeg)
+            print("[BENCH] 同时请求两处 \(width)×\(height) 加锁=\(locked) 总计=\(elapsed) 起点=\(start)B 进程峰值=\(peak)B")
+        }
+    }
+
     func testEncrypted48MPPhotoPreviewAndDetail() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -555,6 +586,84 @@ final class PerformanceTests: XCTestCase {
         let current = try XCTUnwrap(next.image.dataProvider?.data) as Data
         XCTAssertEqual(original.first, 77)
         XCTAssertEqual(current.first, 21)
+    }
+
+    func testVisibleSkyEntryCostsByTheme() async throws {
+        // Compare actual day pixels, including the rim even when it is hidden.
+        func lights(_ renderer: SkyRenderer) -> [SHA256.Digest] {
+            renderer.layer.sublayers?.flatMap { day -> [SHA256.Digest] in
+                let parts = day.sublayers ?? []
+                guard parts.contains(where: { $0.name == "sky.rim" }) else { return [] }
+                return parts.compactMap { part in
+                    guard !part.isHidden || part.name == "sky.rim",
+                          let image = part.contents as! CGImage?, let data = image.dataProvider?.data else { return nil }
+                    return SHA256.hash(data: data as Data)
+                }
+            } ?? []
+        }
+
+        let seed: UInt64 = 0x517c_c1b7_2722_0a95
+        let dates = (0..<24).map { Sample.midday - Double($0) * 86_400 }
+        let timeline = SkyTimeline(dates, calendar: Calendar(identifier: .gregorian), seed: seed)
+        let scroll = (0..<100).map { timeline.last * CGFloat($0) / 100 }.max {
+            timeline.visible(at: $0).count < timeline.visible(at: $1).count
+        } ?? 0
+        for theme in SkyTheme.allCases {
+            let art = try XCTUnwrap(SkyArt(theme: theme, seed: seed, at: scroll - timeline.last))
+            let renderer = SkyRenderer(art: art)
+            var cold = [Duration](), warm = [Duration]()
+            var reference = [Int: CGPoint]()
+            var pixels = [SHA256.Digest]()
+            for iteration in 0..<10 {
+                renderer.clearDays()
+                let ahead = !iteration.isMultiple(of: 2)
+                if ahead {
+                    renderer.prepareDays(timeline, at: scroll)
+                    await renderer.preparation?.value
+                }
+                var frame = SkyFrame(size: CGSize(width: 393, height: 852), time: 0.5, timeline: timeline,
+                                     scroll: scroll, level: .home, zoom: 2, focus: 0, swipe: 0)
+                let start = ContinuousClock.now
+                renderer.locate(&frame)
+                _ = renderer.draw(frame)
+                let duration = ContinuousClock.now - start
+                if ahead { warm.append(duration) } else { cold.append(duration) }
+                if iteration == 0 {
+                    reference = frame.landings
+                    pixels = lights(renderer)
+                }
+                XCTAssertEqual(reference, frame.landings)
+                XCTAssertEqual(pixels, lights(renderer), theme.rawValue)
+            }
+            XCTAssertEqual(reference.count, 7)
+            XCTAssertFalse(pixels.isEmpty)
+            renderer.clearDays()
+            renderer.prepareDays(timeline, at: scroll)
+            let pending = try XCTUnwrap(renderer.preparation)
+            renderer.clearDays()
+            await pending.value
+            XCTAssertTrue(pending.isCancelled)
+            print("[BENCH] 回首页 \(theme.rawValue) \(reference.count)篇 即时=\(cold.sorted()[2]) 预绘=\(warm.sorted()[2])")
+        }
+    }
+
+    func testWhiteDustMatchesEveryOpacityIncludingUnalignedTail() {
+        // Deliberately offset the surface and leave canaries at both ends.
+        let count = 8 + 256 + 7
+        var pixels = [UInt8](repeating: 0, count: count * 4 + 2)
+        pixels[0] = 13
+        pixels[pixels.count - 1] = 71
+        var expected = pixels
+        for i in 8..<count {
+            let opacity = (i - 8) % 256
+            let offset = 1 + 4 * i
+            pixels[offset + 3] = UInt8(opacity)
+            let d = 255 - opacity
+            let value = UInt8(255 - (d * d * d + 32512) / 65025)
+            for j in 0..<4 { expected[offset + j] = value }
+        }
+        pixels.withUnsafeMutableBufferPointer { sky_white_dust($0.baseAddress! + 1, Int32(count)) }
+        XCTAssertEqual(pixels, expected)
     }
 
     func testSkyRenderingAndDustBaseline() throws {

@@ -231,7 +231,14 @@ final class PrivacyLock {
         do {
             credential = try await storage.load()
             guard options.valid else { throw LockIssue.unavailable }
-            if enabled { lockNow() } else { open() }
+            if enabled {
+                lockNow()
+            } else {
+                // A committed removal may still be waiting for file protection
+                // to lift. The existing store must reopen before presenting it.
+                try await store?.resume()
+                open()
+            }
         } catch {
             // A locked or corrupt Keychain must never be read as an opt-out.
             status = .unavailable
@@ -612,11 +619,7 @@ final class PrivacyLock {
             } catch {
                 do {
                     try await storage.set(nil)
-                    if let id = credential?.faceGrant?.id { await faceKeys.remove(id) }
-                    credential = nil
-                    access.activate(nil)
-                    try await store?.resume()
-                    open()
+                    try await finishRemoval()
                 } catch { lockNow(notice: "请重新解锁以检查应用锁状态。"); throw error }
                 throw error
             }
@@ -655,11 +658,25 @@ final class PrivacyLock {
             if access.locked { lockNow(notice: "应用锁未关闭，请重新解锁。") }
             throw error
         }
-        if let id = credential?.faceGrant?.id { await faceKeys.remove(id) }
+        invalidate()
+        try await finishRemoval()
+    }
+
+    // Keychain deletion has committed. Publish the new policy before any
+    // suspension, even if a lock arrived during the database swap.
+    private func finishRemoval() async throws {
+        let retired = credential?.faceGrant?.id
         credential = nil
         access.activate(nil)
-        invalidate()
-        try await store?.resume()
-        open()
+        if status == .locked { status = .starting }
+        if let retired { await faceKeys.remove(retired) }
+        do {
+            try await store?.resume()
+            open()
+        } catch {
+            mounted = false
+            status = .unavailable
+            throw error
+        }
     }
 }

@@ -1,5 +1,52 @@
 import UIKit
 
+// A frame can be prepared without touching CALayer. Only identical stamps
+// share an edge. A cloud's trace always belongs to its own ridge and tilt.
+struct SkyBeaconPaint: Sendable {
+    let location: CGPoint
+    let rank: Int
+    let angle: CGFloat
+    let variant: Int
+    let surface, rim, haze: CGImage?
+
+    init(art: SkyArt, rank: Int, location: CGPoint, sharing prior: [SkyBeaconPaint], ahead: Bool) {
+        self.location = location
+        self.rank = rank
+        angle = art.theme == .fragments ? sin(CGFloat(rank) * 2.39 + 0.35) * 1.1
+                                        : sin(CGFloat(rank) * 6.89 + 1.1) * 0.78
+        let edge: SkyRim
+        switch art.theme {
+        case .nebula, .cloudDream:
+            variant = 0
+            surface = art.field.glowMask(position: location, angle: angle, seed: rank)
+            edge = SkyCloudEdge
+        case .galaxy:
+            variant = rank % 2
+            surface = art.stars[variant]
+            edge = SkyRayEdge
+        case .fragments:
+            variant = rank % art.chips.count
+            surface = art.chips[variant]
+            edge = SkyFacetEdge
+        case .whiteNebula:
+            let count = art.chips.count
+            let order = SkyIdentity.mix(art.seed &+ UInt64(rank / count))
+            variant = (rank + Int(order % UInt64(count))) % count
+            surface = art.chips[variant]
+            edge = SkyRayEdge
+        case .glass, .mist:
+            variant = SkyIdentity.riverSlot(rank, seed: art.seed)
+            surface = art.chips[variant]
+            edge = SkyFacetEdge
+        }
+        guard let surface else { rim = nil; haze = nil; return }
+        rim = prior.first(where: { $0.surface === surface })?.rim ?? SkyTexture.rim(surface, stamp: edge)
+        // Night lights appear only on a hold. Leave those lazy as before.
+        haze = ahead && (art.theme.isRiver || art.theme == .cloudDream)
+            ? SkyTexture.afterglow(surface, warm: rank.isMultiple(of: 3), sunlight: true) : nil
+    }
+}
+
 extension SkyRenderer {
     /// The nebula's illuminated shape is cut from that exact patch of cloud.
     /// Only the light travels. The field and mask always share the same scroll offset.
@@ -22,7 +69,8 @@ extension SkyRenderer {
         private let rim = CALayer()
         private let haze = CALayer()
         private let glint: CAGradientLayer?
-        private let surface: CGImage?
+        let paint: SkyBeaconPaint
+        private var surface: CGImage? { paint.surface }
         private let theme: SkyTheme
         private let form: Form
         private let angle, phase: CGFloat
@@ -32,13 +80,16 @@ extension SkyRenderer {
         private var radiance: CGFloat = 0
         private var previous: CGFloat?
 
-        init(art: SkyArt, index: Int, location: CGPoint, entry: SkyTimeline.Entry) {
+        init(art: SkyArt, paint: SkyBeaconPaint, entry: SkyTimeline.Entry) {
+            self.paint = paint
+            let index = paint.rank
             riverKey = art.theme.isRiver ? entry.lightKey(seed: art.seed) : nil
             glint = art.theme.isRiver || art.theme == .whiteNebula ? CAGradientLayer() : nil
             theme = art.theme
             phase = SkyFrame.phase(index)
-            angle = art.theme == .fragments ? sin(CGFloat(index) * 2.39 + 0.35) * 1.1
-                                             : sin(CGFloat(index) * 6.89 + 1.1) * 0.78
+            angle = paint.angle
+            haze.contents = paint.haze
+            rim.contents = paint.rim
             haze.isHidden = true
             haze.name = "sky.afterglow"
             rim.name = "sky.rim"
@@ -50,7 +101,6 @@ extension SkyRenderer {
             case .nebula, .cloudDream:
                 form = (0.52, 0)
                 let mask = CALayer()
-                surface = art.field.glowMask(position: location, angle: angle, seed: index)
                 mask.contents = surface
                 glow.mask = mask
                 if theme == .cloudDream {
@@ -69,18 +119,12 @@ extension SkyRenderer {
                 }
             case .galaxy:
                 form = (0.37, -0.64)
-                surface = art.stars[index % 2]
                 glow.contents = art.stars[(index + 1) % 2]
             case .fragments:
                 form = (0.387 + 0.094 * cos(phase * 5.11), -angle - 0.17)
-                surface = art.chips[index % art.chips.count]
                 glow.contents = art.stars[index % 2]
             case .whiteNebula:
-                let count = art.chips.count
-                let order = SkyIdentity.mix(art.seed &+ UInt64(index / count))
-                let variant = (index + Int(order % UInt64(count))) % count
-                form = Self.rays[variant]
-                surface = art.chips[variant]
+                form = Self.rays[paint.variant]
                 glow.contents = surface
                 if let glint {
                     glint.name = "sky.starlight"
@@ -93,10 +137,8 @@ extension SkyRenderer {
                     body.addSublayer(glint)
                 }
             case .glass, .mist:
-                let variant = SkyIdentity.riverSlot(index, seed: art.seed)
-                form = Self.river[variant]
-                surface = art.chips[variant]
-                glow.contents = art.sunlit[variant]
+                form = Self.river[paint.variant]
+                glow.contents = art.sunlit[paint.variant]
                 glow.name = "sky.sunlit"
                 if let glint {
                     let mask = CALayer()
@@ -116,11 +158,6 @@ extension SkyRenderer {
                 core.shadowRadius = 5
             }
             core.contents = surface
-            if let surface {
-                let kind = (theme == .nebula || theme == .cloudDream) ? SkyCloudEdge
-                    : (theme == .galaxy || theme == .whiteNebula) ? SkyRayEdge : SkyFacetEdge
-                rim.contents = SkyTexture.rim(surface, stamp: kind)
-            }
         }
 
         func anchor(_ index: Int, scale: CGFloat) -> SkyDustAnchor {

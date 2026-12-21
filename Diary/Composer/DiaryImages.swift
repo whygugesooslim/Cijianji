@@ -97,6 +97,7 @@ private final class BitmapCache: @unchecked Sendable {
         let id: UUID
         let priority: Int
         let key: BitmapKey?
+        let detail: Bool
         let continuation: CheckedContinuation<Bool, Never>
     }
 
@@ -108,12 +109,24 @@ private final class BitmapCache: @unchecked Sendable {
         var visible: Set<UUID> = []
         var totalBytes = 0
         var active = 0
+        var detailActive = false
         var waiters: [Waiter] = []
         var inFlight: [BitmapKey: SharedDecode] = [:]
         var durations: [TimeInterval] = []
 
         var budget: Int { constrained ? 12 << 20 : 32 << 20 }
         var concurrency: Int { constrained ? 1 : 2 }
+
+        // A cancelled Core Graphics draw may still hold the source bitmap.
+        // Allow a normal thumbnail alongside it, never another large detail.
+        func available(detail: Bool) -> Bool {
+            active < concurrency && !(detail && detailActive)
+        }
+
+        mutating func reserve(detail: Bool) {
+            active += 1
+            if detail { detailActive = true }
+        }
 
         mutating func evict(to limit: Int) {
             if totalBytes <= limit { return }
@@ -249,18 +262,18 @@ private final class BitmapCache: @unchecked Sendable {
 
     // Only a continuation resumed with true owns a slot. Cancelling a queued
     // request must never release a different decoder's reservation.
-    func acquireSlot(priority: Int, key: BitmapKey? = nil) async throws {
+    func acquireSlot(priority: Int, key: BitmapKey? = nil, detail: Bool) async throws {
         try Task.checkCancellation()
         let id = UUID()
         let acquired: Bool = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let grant = state.withLock { st -> Bool? in
                     guard !Task.isCancelled else { return false }
-                    if st.active < st.concurrency {
-                        st.active += 1
+                    if st.available(detail: detail) {
+                        st.reserve(detail: detail)
                         return true
                     }
-                    st.waiters.append(Waiter(id: id, priority: priority, key: key, continuation: continuation))
+                    st.waiters.append(Waiter(id: id, priority: priority, key: key, detail: detail, continuation: continuation))
                     return nil
                 }
                 if let grant { continuation.resume(returning: grant) }
@@ -274,14 +287,15 @@ private final class BitmapCache: @unchecked Sendable {
         }
         guard acquired else { throw CancellationError() }
         if Task.isCancelled {
-            releaseSlot()
+            releaseSlot(detail: detail)
             throw CancellationError()
         }
     }
 
-    func releaseSlot() {
+    func releaseSlot(detail: Bool) {
         let ready = state.withLock { st -> [Waiter] in
-            st.active = max(0, st.active - 1)
+            st.active -= 1
+            if detail { st.detailActive = false }
             return Self.popReadyWaiters(&st)
         }
         for w in ready { w.continuation.resume(returning: true) }
@@ -296,12 +310,15 @@ private final class BitmapCache: @unchecked Sendable {
             return max(waiter.priority, shared.priority)
         }
         while st.active < st.concurrency, !st.waiters.isEmpty {
-            var best = 0
-            for i in 1..<st.waiters.count where priority(st.waiters[i]) > priority(st.waiters[best]) {
+            var best: Int?
+            for i in st.waiters.indices where st.available(detail: st.waiters[i].detail) {
+                if let best, priority(st.waiters[i]) <= priority(st.waiters[best]) { continue }
                 best = i
             }
-            st.active += 1
-            ready.append(st.waiters.remove(at: best))
+            guard let best else { break }
+            let next = st.waiters.remove(at: best)
+            st.reserve(detail: next.detail)
+            ready.append(next)
         }
         return ready
     }
@@ -429,8 +446,9 @@ enum DiaryImages {
     @concurrent private static func decode(_ file: MediaFile, in vault: MediaVault, pixels: Int,
                                priority: Int, cacheKey: BitmapKey?) async throws -> CGImage {
         let startEpoch = cache.currentEpoch
-        try await cache.acquireSlot(priority: priority, key: cacheKey)
-        defer { cache.releaseSlot() }
+        let detail = pixels > 2400
+        try await cache.acquireSlot(priority: priority, key: cacheKey, detail: detail)
+        defer { cache.releaseSlot(detail: detail) }
         try Task.checkCancellation()
         guard startEpoch == cache.currentEpoch else { throw CancellationError() }
         let started = ContinuousClock.now
@@ -475,8 +493,11 @@ enum DiaryImages {
         let clamped = normalizedRect.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
         guard !clamped.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
         let startEpoch = cache.currentEpoch
-        try await cache.acquireSlot(priority: 3)
-        defer { cache.releaseSlot() }
+        try await cache.acquireSlot(priority: 3, detail: true)
+        defer { cache.releaseSlot(detail: true) }
+        #if DEBUG
+        try await beforeDecode?(file)
+        #endif
         try Task.checkCancellation()
         guard startEpoch == cache.currentEpoch else { throw CancellationError() }
         let result = try vault.withImageSource(file) { source in
@@ -501,7 +522,8 @@ enum DiaryImages {
             // Decode enclosing pixels, then draw the exact fractional viewport.
             // Rounding position and size separately loses the far edge on a pan.
             let crop = rawRect.integral.intersection(bounds)
-            let rendered: CGImage? = autoreleasepool {
+            let rendered: CGImage? = try autoreleasepool {
+                try Task.checkCancellation()
                 guard let slice = full.cropping(to: crop) else { return nil }
                 let orientedW = orientation >= 5 ? rawRect.height : rawRect.width
                 let orientedH = orientation >= 5 ? rawRect.width : rawRect.height
@@ -518,6 +540,7 @@ enum DiaryImages {
                 applyOrientationTransform(orientation, width: CGFloat(outW), height: CGFloat(outH), in: ctx)
                 let sx = CGFloat(orientation >= 5 ? outH : outW) / rawRect.width
                 let sy = CGFloat(orientation >= 5 ? outW : outH) / rawRect.height
+                try Task.checkCancellation()
                 ctx.draw(slice, in: CGRect(x: (crop.minX - rawRect.minX) * sx,
                                            y: (rawRect.maxY - crop.maxY) * sy,
                                            width: crop.width * sx, height: crop.height * sy))

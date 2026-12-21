@@ -32,7 +32,6 @@ struct HomePanels: View {
     let readyTheme: SkyTheme?
     @Environment(ThemePreferences.self) private var themes
     @State private var pendingDismiss: SkyTheme?
-    @State private var busy = false
     @State private var closing = false
     @State private var openingResult: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -44,13 +43,11 @@ struct HomePanels: View {
                 if let panel {
                     switch panel {
                     case .themes(let portraits):
-                        ThemePanel(fingerGlow: $fingerGlow, book: book, portraits: portraits, busy: $busy,
-                                   size: box.size, dismiss: dismiss)
+                        ThemePanel(fingerGlow: $fingerGlow, book: book, portraits: portraits, size: box.size, dismiss: dismiss)
                             .onAppear { DiaryImages.trim(keeping: [], aggressive: true) }
                             .transition(.opacity)
                     case .settings:
-                        ThemePanel(fingerGlow: $fingerGlow, book: book, portraits: nil, busy: $busy,
-                                   size: box.size, dismiss: dismiss)
+                        ThemePanel(fingerGlow: $fingerGlow, book: book, portraits: nil, size: box.size, dismiss: dismiss)
                             .transition(entry)
                     case .search(let bookmark, let year):
                         Color.black.opacity(0.32)
@@ -113,7 +110,7 @@ struct HomePanels: View {
     private var slide: Animation { reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.36) }
 
     private func dismiss() {
-        guard !busy, !closing, panel != nil else { return }
+        guard !closing, panel != nil else { return }
         if case .themes = panel, let theme = themes.current, theme != readyTheme {
             pendingDismiss = theme
             return
@@ -135,7 +132,6 @@ private struct BottomDrawer<Content: View>: View {
     var handleTarget: CGFloat = 48
     var shortReveal = false
     var preserveFormHeight = false
-    var busy = false
     let dismiss: () -> Void
     let escape: () -> Void
     @ViewBuilder var content: () -> Content
@@ -181,7 +177,6 @@ private struct BottomDrawer<Content: View>: View {
                 .contentShape(Rectangle()).gesture(pull(canExpand: natural > fitted))
                 .accessibilityHidden(true)
         }
-        .allowsHitTesting(!busy)
         .offset(y: max(0, drag - (height - fitted)))
         .animation(reduceMotion ? nil : resize, value: editing ? requested : height)
         .animation(reduceMotion || drag != 0 ? nil : .smooth(duration: 0.23), value: drag == 0)
@@ -194,7 +189,7 @@ private struct BottomDrawer<Content: View>: View {
         .onChange(of: natural > fitted) { _, canExpand in
             if !canExpand { expanded = false }
         }
-        .accessibilityAction(.escape) { if !busy { escape() } }
+        .accessibilityAction(.escape) { escape() }
     }
 
     private func pull(canExpand: Bool) -> some Gesture {
@@ -242,7 +237,6 @@ private struct ThemePanel: View {
     @Binding var fingerGlow: Bool
     let book: Notebook
     let portraits: ScenePortraits?
-    @Binding var busy: Bool
     let size: CGSize
     let dismiss: () -> Void
 
@@ -261,7 +255,7 @@ private struct ThemePanel: View {
     // Keep only heights. Measure a single lightweight form at a time, while
     // its parent is visible. The empty storage form never scans the library.
     private var measurement: Destination? {
-        guard path.isEmpty, !busy, !lock.covered || (book.store.writing != nil && !lock.concealed) else { return nil }
+        guard path.isEmpty, !lock.covered || (book.store.writing != nil && !lock.concealed) else { return nil }
         guard !limited else { return nil }
         let candidates: [Destination] = inSettings ? (book.store.writing == nil ? [.lock, .fonts, .backup, .export, .storage(LibraryUsage())] : [.fonts]) : [.settings]
         return candidates.first { initialSizes[$0] == nil }
@@ -290,7 +284,7 @@ private struct ThemePanel: View {
                     .zIndex(1)
                     .transition(.opacity)
                 BottomDrawer(size: available, preferredHeight: contentHeight, compactLimit: limit,
-                             preserveFormHeight: path.last == .lock, busy: busy, dismiss: closeSettings, escape: back) {
+                             preserveFormHeight: path.last == .lock, dismiss: closeSettings, escape: back) {
                     SettingsHost(content: settings)
                         .frame(minHeight: max(0, settingsHeight - handleHeight), alignment: .top)
                 }
@@ -355,7 +349,7 @@ private struct ThemePanel: View {
     }
 
     private func closeSettings() {
-        guard !busy, inSettings else { return }
+        guard inSettings else { return }
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         guard portraits != nil else { dismiss(); return }
         withAnimation(slide, completionCriteria: .removed) {
@@ -387,7 +381,7 @@ private struct ThemePanel: View {
             case .fonts: FontPanel()
             case .lock: LockSettingsView()
             case .backup: BackupPanel(book: book)
-            case .export: ExportPanel(book: book, busy: $busy)
+            case .export: ExportPanel(book: book)
             }
         }
         .contentMargins(.top, 12, for: .scrollContent)

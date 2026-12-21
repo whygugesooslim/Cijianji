@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 struct RestoreReport: Equatable, Sendable {
     var added = 0
@@ -38,7 +39,33 @@ struct TransferFile: Sendable {
                                                 attributes: [.protectionKey: FileProtectionType.complete])
     }
 
-    func discard() { try? FileManager.default.removeItem(at: folder) }
+    // File protection may prevent removal until the device unlocks. Keep
+    // only the UUID folders already relinquished, never rescan live exports.
+    private static let deferred = Mutex(Set<URL>())
+
+    private static func remove(_ folder: URL) {
+        do { try FileManager.default.removeItem(at: folder) }
+        catch CocoaError.fileNoSuchFile { }
+        catch { _ = deferred.withLock { $0.insert(folder) } }
+    }
+
+    static func retryDiscards() {
+        let pending = deferred.withLock {
+            let batch = $0
+            $0 = []
+            return batch
+        }
+        guard !pending.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for folder in pending { remove(folder) }
+        }
+    }
+
+    func discard() { Self.remove(folder) }
+
+    func discardInBackground() {
+        Task.detached(priority: .utility) { discard() }
+    }
 
     static func removeAbandoned() { _ = cleanAtLaunch }
 
@@ -227,7 +254,42 @@ extension JournalStore {
         return report
     }
 
+    private func exportOriginals(_ entry: JournalEntry, to folder: URL, progress: Progress?) throws {
+        let files = entry.media
+        try Data(entry.presentation.utf8).write(to: folder.appending(path: "日记.txt"),
+                                                 options: [.withoutOverwriting, .completeFileProtection])
+        guard !files.isEmpty else {
+            progress?.completedUnitCount += 1
+            return
+        }
+        let part = progress?.transferPart(Int64(files.count) + 1)
+        part?.completedUnitCount += 1
+        let output = MediaVault(directory: folder)
+        for (index, asset) in files.enumerated() {
+            try autoreleasepool {
+                try Task.checkCancellation()
+                if progress?.isCancelled == true { throw CancellationError() }
+                // An original name never selects the output directory.
+                let suffix = (asset.fileName as NSString).pathExtension
+                let target = folder.appending(path: String(format: "%03d.", index + 1) + suffix)
+                try media.withInput(media.url(for: asset)) { size, read in
+                    guard size > 0 else { throw JournalFailure.unavailableMedia }
+                    try output.write(target, size: size, progress: part?.transferPart(Int64(clamping: size))) { count in
+                        if progress?.isCancelled == true { throw CancellationError() }
+                        return try read(count)
+                    }
+                }
+            }
+        }
+    }
+
     func export(_ kind: ExportKind, days: Set<Day>, progress: Progress? = nil) throws -> TransferFile {
+        func check() throws {
+            try Task.checkCancellation()
+            if progress?.isCancelled == true { throw CancellationError() }
+            try db.checkAccess()
+        }
+        try check()
         guard session == nil else { throw JournalFailure.busy }
         let selected = try db.days().reversed().filter(days.contains)
         guard let first = selected.first, let last = selected.last else { throw JournalFailure.invalid }
@@ -240,13 +302,17 @@ extension JournalStore {
             switch kind {
             case .pdf:
                 try DiaryPDF.write(count: selected.count, media: media, to: result.file,
-                                   progress: progress) { try transferEntry(selected[$0]) }
+                                   progress: progress) { index in
+                    try check()
+                    return try transferEntry(selected[index])
+                }
             case .text:
                 try Data().write(to: result.file, options: [.withoutOverwriting, .completeFileProtection])
                 let output = try FileHandle(forWritingTo: result.file)
                 defer { try? output.close() }
                 for day in selected {
                     try autoreleasepool {
+                        try check()
                         let entry = try transferEntry(day)
                         if day != first { try output.write(contentsOf: Data("\n\n\n".utf8)) }
                         try output.write(contentsOf: Data(entry.presentation.utf8))
@@ -256,35 +322,23 @@ extension JournalStore {
                 try output.close()
             case .originals:
                 for day in selected {
-                    let entry = try transferEntry(day)
-                    let files = entry.media
-                    let part = progress?.transferPart(Int64(files.count) + 1)
-                    var folder = result.file
-                    if selected.count > 1 {
-                        folder = folder.appending(path: day.description, directoryHint: .isDirectory)
-                        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-                    }
-                    try Data(entry.presentation.utf8).write(to: folder.appending(path: "日记.txt"),
-                                                             options: [.withoutOverwriting, .completeFileProtection])
-                    part?.completedUnitCount += 1
-                    for (index, asset) in files.enumerated() {
-                        // Untrusted original names can never select a different directory.
-                        let suffix = (asset.fileName as NSString).pathExtension
-                        let target = folder.appending(path: String(format: "%03d.", index + 1) + suffix)
-                        try media.withInput(media.url(for: asset)) { size, read in
-                            guard size > 0 else { throw JournalFailure.unavailableMedia }
-                            try MediaVault(directory: folder).write(target, size: size,
-                                progress: part?.transferPart(Int64(clamping: size)), read: read)
+                    try autoreleasepool {
+                        try check()
+                        var folder = result.file
+                        if selected.count > 1 {
+                            folder = folder.appending(path: day.description, directoryHint: .isDirectory)
+                            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                                   attributes: [.protectionKey: FileProtectionType.complete])
                         }
+                        try exportOriginals(transferEntry(day), to: folder, progress: progress)
                     }
                 }
             }
-            try Task.checkCancellation()
-            try db.checkAccess()
+            try check()
             progress?.completedUnitCount += 1
             return result
         } catch {
-            result.discard()
+            result.discardInBackground()
             throw error
         }
     }

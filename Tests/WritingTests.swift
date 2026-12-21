@@ -4,6 +4,7 @@ import XCTest
 
 private actor SampleFaceKeys: FaceKeyStore {
     private var keys: [UUID: SymmetricKey] = [:]
+    private var onRemove: (@MainActor @Sendable () async -> Void)?
     private(set) var requests = 0
     func add(_ key: SymmetricKey, for id: UUID) { keys[id] = key }
     func read(_ id: UUID) throws -> SymmetricKey {
@@ -11,7 +12,13 @@ private actor SampleFaceKeys: FaceKeyStore {
         guard let key = keys[id] else { throw LockIssue.faceChanged }
         return key
     }
-    func remove(_ id: UUID) { keys[id] = nil }
+    func duringRemoval(_ action: @escaping @MainActor @Sendable () async -> Void) { onRemove = action }
+    func remove(_ id: UUID) async {
+        let action = onRemove
+        onRemove = nil
+        await action?()
+        keys[id] = nil
+    }
     func changeEnrollment() { keys.removeAll() }
 }
 
@@ -164,6 +171,50 @@ final class WritingTests: XCTestCase {
         gate.lockNow()
         try await gate.unlock(password: "110011")
         XCTAssertEqual(try gate.access.read(), original)
+    }
+
+    @MainActor
+    func testDisableDuringFaceKeyCleanupNeverAsksForDeletedCredential() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = TestCredentials()
+        let keys = SampleFaceKeys()
+        let gate = PrivacyLock(storage: storage, faceKeys: keys, verifyFace: { true })
+        await gate.start()
+        let store = try JournalStore(folder: root, access: gate.access)
+        gate.store = store
+        let page = try await Sample.write(store, [Sample.note("仍在原处")], mode: .seal)
+        let result = try await gate.prepare(.firstSetup, password: "123456", kind: .sixDigits,
+                                            settings: .init(method: .face, minutes: 0))
+        let card = try XCTUnwrap(result)
+        try await gate.confirm(card.groups[card.challenge])
+        await keys.duringRemoval {
+            let saved = await storage.stored
+            XCTAssertNil(saved)
+            XCTAssertFalse(gate.enabled)
+            gate.leave(protectedData: false)
+            XCTAssertNotEqual(gate.status, .locked)
+            XCTAssertFalse(gate.access.locked)
+            // Model an unavailable store while file protection is in force.
+            gate.access.lock()
+            await store.closeIfLocked()
+        }
+        do {
+            try await gate.disable(password: "123456")
+            XCTFail("文件不可访问时不能展示日记")
+        } catch JournalFailure.storage {}
+        XCTAssertFalse(gate.enabled)
+        XCTAssertEqual(gate.status, .unavailable)
+        XCTAssertTrue(gate.covered)
+        await gate.start()
+        XCTAssertEqual(gate.status, .unavailable)
+        gate.access.activate(nil)
+        gate.protectedDataReturned(active: true)
+        await gate.start()
+        XCTAssertEqual(gate.status, .open)
+        XCTAssertFalse(gate.covered)
+        let restored = try await store.entry(page.day)
+        XCTAssertEqual(restored, page)
     }
 
     @MainActor

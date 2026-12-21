@@ -636,6 +636,58 @@ final class ComposerTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(clip.waveform.dropFirst(15).max()), 0.85)
     }
 
+    @MainActor func testPlaybackInterruptionRouteLossAndEngineReplacement() async throws {
+        try XCTSkipIf(AVAudioSession.sharedInstance().isOtherAudioPlaying, "避免打断其他音频。")
+        let vault = MediaVault(directory: Sample.root())
+        defer { try? FileManager.default.removeItem(at: vault.directory) }
+        let clip = try aacFixture(in: vault, silent: true)
+        let deck = DiaryPlayback()
+        defer { deck.stop() }
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+        func settle() async throws {
+            let deadline = ContinuousClock.now + .seconds(1)
+            while deck.canPause && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(deck.canPause)
+            XCTAssertNil(deck.currentEngine)
+            XCTAssertEqual(deck.fileID, clip.id)
+            XCTAssertNil(deck.failedFileID)
+        }
+        try await deck.toggle(clip, in: vault, fraction: 0.25)
+        let first = try XCTUnwrap(deck.currentEngine)
+        center.post(name: AVAudioSession.interruptionNotification, object: session,
+                    userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue])
+        try await settle()
+        let saved = deck.progress
+        XCTAssertGreaterThanOrEqual(saved, 0.25)
+        center.post(name: AVAudioSession.interruptionNotification, object: session,
+                    userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue,
+                               AVAudioSessionInterruptionOptionKey: AVAudioSession.InterruptionOptions.shouldResume.rawValue])
+        await Task.yield()
+        XCTAssertFalse(deck.playing)
+        try await deck.toggle(clip, in: vault, fraction: saved)
+        XCTAssertEqual(deck.progress, saved, accuracy: 0.001)
+        XCTAssertFalse(deck.currentEngine === first)
+        center.post(name: .AVAudioEngineConfigurationChange, object: first)
+        center.post(name: AVAudioSession.routeChangeNotification, object: session,
+                    userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue])
+        await Task.yield()
+        XCTAssertTrue(deck.playing)
+        deck.seek(to: 0.6)
+        center.post(name: AVAudioSession.routeChangeNotification, object: session,
+                    userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
+        try await settle()
+        XCTAssertGreaterThanOrEqual(deck.progress, 0.599)
+        try await deck.toggle(clip, in: vault, fraction: deck.progress)
+        center.post(name: .AVAudioEngineConfigurationChange, object: try XCTUnwrap(deck.currentEngine))
+        try await settle()
+        try await deck.toggle(clip, in: vault, fraction: deck.progress)
+        deck.currentEngine?.pause()
+        let observer = Task { await deck.followPlayback() }
+        defer { observer.cancel() }
+        try await settle()
+    }
+
     @MainActor func testSilentPlaybackPauseSeekAndRelease() async throws {
         let vault = MediaVault(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
         defer { try? FileManager.default.removeItem(at: vault.directory) }
@@ -1142,6 +1194,49 @@ final class ComposerTests: XCTestCase {
         }
         XCTAssertEqual(images.count, 4)
         XCTAssertTrue(images.allSatisfy { $0 === images[0] })
+
+        // Hold the detail slot across a suspension. A second crop must wait,
+        // and cancelling queued work must not release the first reservation.
+        actor Probe {
+            var active = 0
+            var peak = 0
+            var blocked = true
+            func release() -> Int { blocked = false; return active }
+            func enter() async throws {
+                active += 1
+                peak = max(peak, active)
+                defer { active -= 1 }
+                let deadline = ContinuousClock.now + .seconds(2)
+                while blocked, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            }
+        }
+        let probe = Probe()
+        try await DiaryImages.$beforeDecode.withValue({ file in
+            if file.id == same.id { try await probe.enter() }
+        }) {
+            let rect = CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+            let first = Task { try await DiaryImages.loadRegion(same, in: vault, normalizedRect: rect, maxPixels: 600) }
+            let deadline = ContinuousClock.now + .seconds(1)
+            while await probe.active == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            let tasks = [first] + (0..<4).map { _ in
+                Task { try await DiaryImages.loadRegion(same, in: vault, normalizedRect: rect, maxPixels: 600) }
+            }
+            await Task.yield()
+            tasks[2].cancel()
+            let thumb = try await DiaryImages.load(files[1], in: vault, pixels: 512)
+            let active = await probe.release()
+            XCTAssertEqual(thumb.width, 512)
+            XCTAssertEqual(active, 1, "普通缩略图不应排在高清细节队列后")
+            for (i, task) in tasks.enumerated() {
+                do {
+                    let tile = try await task.value
+                    XCTAssertNotEqual(i, 2)
+                    XCTAssertEqual(tile.width, 600)
+                } catch is CancellationError { XCTAssertEqual(i, 2) }
+            }
+        }
+        let peak = await probe.peak
+        XCTAssertEqual(peak, 1)
 
         // Load > 32 MiB worth of 1200x1200 bitmaps (~5.5 MiB each) -> budget caps totalBytes <= 32 MiB.
         for f in files {

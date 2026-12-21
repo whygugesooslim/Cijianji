@@ -68,8 +68,9 @@ struct PrivacyGate<Content: View>: View {
     }
 
     private func startIfReady() {
-        guard phase == .active, lock.status == .starting || lock.status == .unavailable,
-              UIApplication.shared.isProtectedDataAvailable else { return }
+        guard phase == .active, UIApplication.shared.isProtectedDataAvailable else { return }
+        TransferFile.retryDiscards()
+        guard lock.status == .starting || lock.status == .unavailable else { return }
         Task {
             await Task.detached { TransferFile.removeAbandoned() }.value
             await lock.start()

@@ -33,6 +33,9 @@ final class SkyRenderer {
     private var globes: [CALayer] = []
     private var count = 0
     private var beacons: [Int: Beacon] = [:]
+    private var prepared: [Int: SkyBeaconPaint] = [:]
+    private var destination: Range<Int>?
+    private(set) var preparation: Task<Void, Never>?
 
     init(art: SkyArt) {
         self.art = art
@@ -83,7 +86,52 @@ final class SkyRenderer {
         CATransaction.commit()
     }
 
+    deinit { preparation?.cancel() }
+
+    func stopPreparing() {
+        preparation?.cancel()
+        preparation = nil
+        destination = nil
+        prepared.removeAll()
+    }
+
+    // One bounded destination, never a queue of past drag samples. Metal
+    // draws its own cloud openings once attached to the view hierarchy.
+    func prepareDays(_ timeline: SkyTimeline, at scroll: CGFloat) {
+        let position = scroll - timeline.last
+        guard clouds == nil || layer.superlayer == nil, art.field.bounded(position) == position else { return }
+        let target = timeline.visible(at: scroll)
+        guard target != destination else { return }
+        stopPreparing()
+        destination = target
+        let missing = target.filter { beacons[$0] == nil }
+        guard !missing.isEmpty else { return }
+        preparation = Task { [weak self, art, prior = beacons.values.map(\.paint)] in
+            let result = await Self.paint(missing, in: timeline, art: art, sharing: prior)
+            guard !Task.isCancelled, let self, self.art === art else { return }
+            prepared = result.filter { beacons[$0.key] == nil }
+            preparation = nil
+        }
+    }
+
+    @concurrent private static func paint(_ indices: [Int], in timeline: SkyTimeline, art: SkyArt,
+                                          sharing prior: [SkyBeaconPaint]) async -> [Int: SkyBeaconPaint] {
+        var available = prior
+        var result = [Int: SkyBeaconPaint]()
+        for index in indices {
+            guard !Task.isCancelled else { break }
+            let proposed = timeline.suggested(index, theme: art.theme)
+            let site = art.field.landing(proposed, theme: art.theme, freedom: timeline.freedom(index))
+            let paint = SkyBeaconPaint(art: art, rank: timeline.rank(index), location: site,
+                                       sharing: available, ahead: true)
+            available.append(paint)
+            result[index] = paint
+        }
+        return result
+    }
+
     func clearDays() {
+        stopPreparing()
         for beacon in beacons.values { beacon.body.removeFromSuperlayer() }
         beacons.removeAll(keepingCapacity: true)
         sites.removeAll(keepingCapacity: true)
@@ -100,6 +148,7 @@ final class SkyRenderer {
             change.duration = 0.22
             layer.add(change, forKey: "landing")
         }
+        stopPreparing()
         art = replacement
         field.contents = art.field.image
     }
@@ -109,6 +158,10 @@ final class SkyRenderer {
         let visible = frame.timeline.visible(at: frame.scroll)
         for index in sites.keys where !visible.contains(index) { sites[index] = nil }
         for index in visible where sites[index] == nil {
+            if let paint = prepared[index], paint.rank == frame.timeline.rank(index) {
+                sites[index] = paint.location
+                continue
+            }
             let proposed = frame.timeline.suggested(index, theme: art.theme)
             sites[index] = art.field.landing(proposed, theme: art.theme, freedom: frame.timeline.freedom(index))
         }
@@ -150,8 +203,15 @@ final class SkyRenderer {
                     beacon = current
                 } else {
                     guard fade > 0, let location = sites[index] else { continue }
-                    beacon = Beacon(art: art, index: frame.timeline.rank(index), location: location,
-                                    entry: frame.timeline.entries[index])
+                    let rank = frame.timeline.rank(index)
+                    let paint: SkyBeaconPaint
+                    if let ready = prepared.removeValue(forKey: index), ready.rank == rank, ready.location == location {
+                        paint = ready
+                    } else {
+                        paint = SkyBeaconPaint(art: art, rank: rank, location: location,
+                                               sharing: beacons.values.map(\.paint), ahead: false)
+                    }
+                    beacon = Beacon(art: art, paint: paint, entry: frame.timeline.entries[index])
                     beacons[index] = beacon
                     layer.addSublayer(beacon.body)
                 }

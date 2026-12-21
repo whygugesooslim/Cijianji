@@ -1,8 +1,37 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+// SwiftUI can remove a panel between producing a file and mounting its picker.
+// During that interval exactly one pending request owns the temporary directory.
+@MainActor
+final class PendingExport {
+    private var item: TransferFile?
+    private let revision: Int
+
+    init(_ item: TransferFile, revision: Int) {
+        self.item = item
+        self.revision = revision
+    }
+
+    func take(for lock: PrivacyLock) -> TransferFile? {
+        guard lock.status == .open, lock.revision == revision, !lock.inBackground else {
+            discard()
+            return nil
+        }
+        defer { item = nil }
+        return item
+    }
+
+    func discard() {
+        item?.discardInBackground()
+        item = nil
+    }
+
+    deinit { item?.discardInBackground() }
+}
+
 private enum FileRequest {
-    case export(TransferFile)
+    case export(PendingExport)
     case restore(UTType)
 }
 
@@ -30,6 +59,7 @@ struct FilePickerTiming {
 }
 
 private struct FilePicker: UIViewControllerRepresentable {
+    @Environment(PrivacyLock.self) private var lock
     @Binding var request: FileRequest?
     @Binding var phase: TransferPhase
     let anticipatedType: UTType?
@@ -38,6 +68,10 @@ private struct FilePicker: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> Host { Host() }
 
     func updateUIViewController(_ host: Host, context: Context) {
+        if request == nil, host.item != nil {
+            host.active?.dismiss(animated: false)
+            host.reset()
+        }
         guard host.done == nil else { return }
         let environment = context.environment
         let style: UIUserInterfaceStyle = environment.colorScheme == .dark ? .dark : .light
@@ -48,7 +82,17 @@ private struct FilePicker: UIViewControllerRepresentable {
         }
         let picker: UIDocumentPickerViewController
         switch request {
-        case let .export(file):
+        case let .export(pending):
+            guard let file = pending.take(for: lock) else {
+                // The panel may be remounted after its request expired. Only
+                // clear that request, never a retry issued in the meantime.
+                Task { @MainActor in
+                    guard case let .export(latest) = self.request, latest === pending else { return }
+                    self.request = nil
+                    self.phase = .idle
+                }
+                return
+            }
             host.item = file
             // Only the disposable result may be moved, never a library file.
             picker = UIDocumentPickerViewController(forExporting: [file.file], asCopy: false)
@@ -156,7 +200,7 @@ private struct FilePicker: UIViewControllerRepresentable {
             active = nil
             done = nil
             // Cancelling an originals export can leave thousands of files.
-            if let item { Task.detached(priority: .utility) { item.discard() } }
+            item?.discardInBackground()
             item = nil
         }
 
@@ -201,7 +245,14 @@ private struct TransferIndicator: View {
     var body: some View {
         Group {
             if waiting { ProgressView().accessibilityLabel("正在打开文件") }
-            else { ProgressView(progress).progressViewStyle(TransferRing()).accessibilityLabel("处理进度") }
+            else {
+                // Do not enqueue a UI update for every day, file and chunk.
+                // Cancellation and handoff remain immediate, independent of the ring.
+                TimelineView(.periodic(from: .now, by: 1.0 / 15)) { _ in
+                    ProgressView(value: min(1, max(0, progress.fractionCompleted)))
+                        .progressViewStyle(TransferRing()).accessibilityLabel("处理进度")
+                }
+            }
         }
         .frame(width: 20, height: 20)
         .accessibilityIdentifier("transfer.progress")
@@ -216,14 +267,21 @@ private struct TransferProgress: ViewModifier {
     @Binding var message: String?
     let anticipatedType: UTType?
     var didOpen: ((URL) -> Void)? = nil
-    var cancellable = false
     var adopt: (() -> Void)? = nil
+    @Environment(PrivacyLock.self) private var lock
     @Environment(\.measuringDrawer) private var measuring
 
     func body(content: Content) -> some View {
         let active = busy || (request != nil && phase != .inFiles)
         content
-            .allowsHitTesting((!busy || cancellable) && request == nil)
+            .allowsHitTesting(request == nil)
+            .onChange(of: lock.revision) {
+                if case let .export(pending) = request {
+                    pending.discard()
+                    request = nil
+                    phase = .idle
+                }
+            }
             .interactiveDismissDisabled(busy)
             .task(id: active) {
                 guard active else {
@@ -356,7 +414,7 @@ struct BackupPanel: View {
         } message: { Text("已有备份仍需原密钥或原密码。新密钥核对后，用它创建新备份和开启应用锁。") }
         .modifier(TransferProgress(busy: busy, phase: $phase, request: $request, message: $message,
                                    anticipatedType: writing ? (book.days.isEmpty ? nil : .folder) : backupType,
-                                   didOpen: { transfer(from: $0) }, cancellable: true,
+                                   didOpen: { transfer(from: $0) },
                                    adopt: adoption.map { id in { adopt(id) } }))
         .onAppear { if !measuring { lock.settingUp = true } }
         .onChange(of: lock.revision) { cancel(); clear() }
@@ -487,9 +545,9 @@ struct BackupPanel: View {
                         if card != nil { try await lock.registerBackupKey(key.fingerprint, replacing: replacingKey) }
                         try Task.checkCancellation()
                         clear()
-                        request = .export(item)
+                        request = .export(PendingExport(item, revision: ticket))
                     } catch {
-                        item.discard()
+                        item.discardInBackground()
                         throw error
                     }
                 }
@@ -530,17 +588,59 @@ enum ExportRange: String, CaseIterable, Identifiable {
 
 struct ExportPanel: View {
     let book: Notebook
+    @Environment(PrivacyLock.self) private var lock
+    @Environment(\.measuringDrawer) private var measuring
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var kind = ExportKind.text
     @State private var range = ExportRange.all
     @State private var chosen = Set<Day>()
     @State private var start = Date()
     @State private var end = Date()
-    @Binding var busy: Bool
+    @State private var operation: Task<Void, Never>?
     @State private var progress = Progress(totalUnitCount: -1)
+    @GestureState private var pressingStop = false
+    @State private var heldFile: PendingExport?
     @State private var request: FileRequest?
     @State private var phase = TransferPhase.idle
     @State private var message: String?
+
+    private var busy: Bool { operation != nil || heldFile != nil }
+    private var feedback: Bool { busy && phase == .showingProgress }
+
+    private func cancel() {
+        operation?.cancel()
+        progress.cancel()
+        heldFile?.discard()
+        heldFile = nil
+    }
+
+    private func export() {
+        if busy {
+            if feedback { cancel() }
+            return
+        }
+        guard request == nil, lock.status == .open, !lock.inBackground else { return }
+        let selected = selection
+        let ticket = lock.revision
+        let tracking = Progress(totalUnitCount: -1)
+        progress = tracking
+        operation = Task { [kind] in
+            defer { operation = nil }
+            do {
+                let file = try await book.store.export(kind, days: selected, progress: tracking)
+                let pending = PendingExport(file, revision: ticket)
+                guard !Task.isCancelled, lock.revision == ticket, lock.status == .open, !lock.inBackground else { return }
+                // A tap can start on Stop and end after the last write.
+                // Don't present Files underneath the user's finger.
+                if pressingStop { heldFile = pending }
+                else { request = .export(pending) }
+            } catch is CancellationError {
+            } catch {
+                guard !Task.isCancelled, lock.revision == ticket else { return }
+                message = error.localizedDescription
+            }
+        }
+    }
 
     private var selection: Set<Day> {
         range.selection(in: book.days, chosen: chosen, from: start, to: end)
@@ -559,43 +659,7 @@ struct ExportPanel: View {
 
     var body: some View {
         Form {
-            if book.days.isEmpty {
-                Text("还没有日记").foregroundStyle(.secondary)
-            } else {
-                Section {
-                    Picker("格式", selection: $kind) {
-                        ForEach(ExportKind.allCases) { Text($0.rawValue).tag($0) }
-                    }.accessibilityIdentifier("export.kind")
-                    ranges
-                        .accessibilityIdentifier("export.range")
-                        .onChange(of: range) { _, _ in chosen.removeAll() }
-                } footer: {
-                    Text("导出文件可直接打开，不含备份加密。")
-                }
-                if range == .span {
-                    Section {
-                        DatePicker("从", selection: $start, in: ...end, displayedComponents: .date)
-                        DatePicker("至", selection: $end, in: start..., displayedComponents: .date)
-                    }
-                }
-                if range == .single || range == .multiple {
-                    Section {
-                        ForEach(book.days, id: \.self) { day in
-                            Button {
-                                if range == .single { chosen = [day] }
-                                else if !chosen.insert(day).inserted { chosen.remove(day) }
-                            } label: {
-                                HStack {
-                                    Text(day.description).foregroundStyle(.primary).font(.custom("Georgia", size: 17))
-                                    Spacer()
-                                    if chosen.contains(day) { Image(systemName: "checkmark") }
-                                }.contentShape(Rectangle())
-                            }
-                            .accessibilityAddTraits(chosen.contains(day) ? .isSelected : [])
-                        }
-                    }
-                }
-            }
+            options.allowsHitTesting(!busy).accessibilityHidden(busy)
         }
         .onAppear {
             start = book.days.last?.date() ?? .now
@@ -604,35 +668,93 @@ struct ExportPanel: View {
         .navigationTitle("导出日记")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button {
-                    guard !busy, request == nil else { return }
-                    let selected = selection
-                    progress = Progress(totalUnitCount: -1)
-                    busy = true
-                    Task {
-                        defer { busy = false }
-                        do { request = .export(try await book.store.export(kind, days: selected, progress: progress)) }
-                        catch { message = error.localizedDescription }
-                    }
-                } label: {
-                    ZStack {
-                        Image(systemName: "square.and.arrow.up").opacity(phase == .showingProgress ? 0 : 1)
-                        if phase == .showingProgress {
-                            TransferIndicator(waiting: request != nil, progress: progress)
-                                .tint(Color(uiColor: .systemBackground))
-                        }
-                    }
-                }
-                .buttonStyle(.glassProminent).buttonBorderShape(.circle)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("导出")
-                .accessibilityAddTraits(.isButton)
-                .disabled(selection.isEmpty)
-                .accessibilityIdentifier("export.go")
-            }
+            ToolbarItem(placement: .confirmationAction) { exportButton }
         }
         .modifier(TransferProgress(busy: busy, phase: $phase, request: $request, message: $message,
                                    anticipatedType: book.days.isEmpty ? nil : .folder))
+        .onChange(of: pressingStop) {
+            // A completed tap cancels. Sliding off the button releases the file.
+            guard !pressingStop, let heldFile else { return }
+            self.heldFile = nil
+            request = .export(heldFile)
+        }
+        .onChange(of: lock.revision) {
+            guard !measuring else { return }
+            cancel()
+            message = nil
+        }
+        .onDisappear {
+            // A presented Files sheet can also hide its source view.
+            if !measuring, request == nil { cancel() }
+        }
+    }
+
+    @ViewBuilder private var options: some View {
+        if book.days.isEmpty {
+            Text("还没有日记").foregroundStyle(.secondary)
+        } else {
+            Section {
+                Picker("格式", selection: $kind) {
+                    ForEach(ExportKind.allCases) { Text($0.rawValue).tag($0) }
+                }.accessibilityIdentifier("export.kind")
+                ranges
+                    .accessibilityIdentifier("export.range")
+                    .onChange(of: range) { _, _ in chosen.removeAll() }
+            } footer: {
+                Text("导出文件可直接打开，不含备份加密。")
+            }
+            if range == .span {
+                Section {
+                    DatePicker("从", selection: $start, in: ...end, displayedComponents: .date)
+                    DatePicker("至", selection: $end, in: start..., displayedComponents: .date)
+                }
+            }
+            if range == .single || range == .multiple {
+                Section {
+                    ForEach(book.days, id: \.self) { day in
+                        Button {
+                            if range == .single { chosen = [day] }
+                            else if !chosen.insert(day).inserted { chosen.remove(day) }
+                        } label: {
+                            HStack {
+                                Text(day.description).foregroundStyle(.primary).font(.custom("Georgia", size: 17))
+                                Spacer()
+                                if chosen.contains(day) { Image(systemName: "checkmark") }
+                            }.contentShape(Rectangle())
+                        }
+                        .accessibilityAddTraits(chosen.contains(day) ? .isSelected : [])
+                    }
+                }
+            }
+        }
+    }
+
+    private var canExport: Bool {
+        if busy { return !progress.isCancelled }
+        return range == .all ? !book.days.isEmpty : !selection.isEmpty
+    }
+
+    private var exportButton: some View {
+        Button(action: export) {
+            ZStack {
+                Image(systemName: "square.and.arrow.up").opacity(phase == .showingProgress ? 0 : 1)
+                if phase == .showingProgress {
+                    TransferIndicator(waiting: request != nil, progress: progress)
+                        .tint(Color(uiColor: .systemBackground))
+                    if feedback {
+                        Image(systemName: "stop.fill").font(.system(size: 8))
+                            .foregroundStyle(Color(uiColor: .systemBackground))
+                    }
+                }
+            }
+        }
+        .buttonStyle(.glassProminent).buttonBorderShape(.circle)
+        .simultaneousGesture(DragGesture(minimumDistance: 0)
+            .updating($pressingStop) { _, pressed, _ in pressed = feedback })
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(feedback ? "取消导出" : "导出")
+        .accessibilityAddTraits(.isButton)
+        .disabled(!canExport)
+        .accessibilityIdentifier("export.go")
     }
 }

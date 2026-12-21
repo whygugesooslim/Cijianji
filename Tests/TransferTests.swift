@@ -345,6 +345,77 @@ final class TransferTests: XCTestCase {
         XCTAssertEqual(try b.media.load(items[1]), Data([9]))
     }
 
+    func testCancelledExportAndInterruptedPickerHandoff() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lock = PrivacyLock(storage: TestCredentials(), verifyFace: { true })
+        await lock.start()
+        let store = try JournalStore(folder: root, access: lock.access)
+        lock.store = store
+        let asset = MediaFile(name: "一段声音.m4a")
+        let bytes = Data(repeating: 27, count: FileFrames.chunk * 3)
+        try store.media.save(bytes, as: asset)
+        var passage = Sample.note("未交付")
+        passage.blocks.append(DiaryBlock(kind: .audio, assets: [asset]))
+        let day = try await Sample.write(store, [passage]).day
+        let issued = try await lock.prepare(.firstSetup, password: "012345", kind: .sixDigits)
+        let card = try XCTUnwrap(issued)
+        try await lock.confirm(card.groups[card.challenge])
+
+        let progress = Progress(totalUnitCount: -1)
+        let watcher = progress.observe(\.fractionCompleted) { value, _ in
+            // The text accounts for 1/4. Cancel on the first media chunk.
+            if value.fractionCompleted > 0.25 { value.cancel() }
+        }
+        defer { watcher.invalidate() }
+        do {
+            let unexpected = try await store.export(.originals, days: [day], progress: progress)
+            unexpected.discard()
+            XCTFail("取消后仍交付了明文")
+        } catch is CancellationError {}
+        XCTAssertTrue(progress.isCancelled)
+        XCTAssertLessThan(progress.fractionCompleted, 0.5)
+        XCTAssertEqual(try store.media.load(asset), bytes)
+
+        let sent = try await store.export(.text, days: [day])
+        defer { sent.discard() }
+        let delivery = PendingExport(sent, revision: lock.revision)
+        XCTAssertEqual(delivery.take(for: lock)?.file, sent.file)
+        XCTAssertNil(delivery.take(for: lock))
+        let file = try await store.export(.originals, days: [day])
+        let pending = PendingExport(file, revision: lock.revision)
+        lock.lockNow()
+        XCTAssertNil(pending.take(for: lock))
+        let directory = file.file.deletingLastPathComponent()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while FileManager.default.fileExists(atPath: directory.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        // A protected folder may refuse deletion until unlock. A retry
+        // must never touch the separate directory already owned by Files.
+        let delayed = try TransferFile(name: "未交付.txt")
+        let parent = delayed.file.deletingLastPathComponent()
+        let fm = FileManager.default
+        try Data([1]).write(to: delayed.file)
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: parent.path)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+            delayed.discard()
+        }
+        delayed.discard()
+        XCTAssertTrue(fm.fileExists(atPath: parent.path))
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+        TransferFile.retryDiscards()
+        let retry = ContinuousClock.now + .seconds(3)
+        while fm.fileExists(atPath: parent.path), ContinuousClock.now < retry {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(fm.fileExists(atPath: parent.path))
+        XCTAssertTrue(fm.fileExists(atPath: sent.file.path))
+        XCTAssertTrue(fm.fileExists(atPath: store.media.url(for: asset).path))
+    }
+
     func testExportSelectionAndOriginalBytes() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }

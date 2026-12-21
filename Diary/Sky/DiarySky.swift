@@ -63,6 +63,8 @@ struct SkyScroll {
     private var velocity: CGFloat = 0
     private var direction: CGFloat = 1
     var fast: Bool { abs(velocity) > 0.1 }
+    // At the speed cap this projects less than the smallest gap between days.
+    var ahead: CGFloat { position + velocity * 0.055 }
 
     mutating func stop() { velocity = 0 }
 
@@ -214,6 +216,7 @@ private final class SkySurface: UIView {
     }
 
     private func stopLoading() {
+        renderer?.stopPreparing()
         loader?.cancel()
         loader = nil
         stopRefill()
@@ -481,6 +484,7 @@ private final class SkySurface: UIView {
         let process = ProcessInfo.processInfo
         constrained = content.limited || process.isLowPowerModeEnabled ||
             process.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+        if constrained { renderer?.stopPreparing() }
         if !active || renderer == nil || window == nil || (!motion && clearAt == nil && !zoom.moving) {
             link?.invalidate()
             link = nil
@@ -578,6 +582,7 @@ private final class SkySurface: UIView {
         }
         spots = ready ? (renderer?.draw(frame) ?? []) : []
         if ready, active, level == .home, !zoom.moving, arrival == nil {
+            if scroll.fast, !constrained { renderer?.prepareDays(timeline, at: scroll.ahead) }
             displayedScroll = frame.scroll
             let visible = timeline.visible(at: frame.scroll)
             if lastVisible != visible {
@@ -698,6 +703,7 @@ private final class SkySurface: UIView {
         var destination = scroll.position
         if level != .home, let index { destination = timeline.entries[index].distance }
         route = (index, destination, pivot)
+        if level == .month, motion, !constrained { renderer?.prepareDays(timeline, at: destination) }
     }
 
     private func settle(_ target: SkyLevel, speed: CGFloat = 0) {
@@ -727,6 +733,7 @@ private final class SkySurface: UIView {
     }
 
     private func land(from previousLevel: SkyLevel) {
+        if level != .home { renderer?.stopPreparing() }
         if level != previousLevel, let route {
             focus = route.index
             if level == .home {
