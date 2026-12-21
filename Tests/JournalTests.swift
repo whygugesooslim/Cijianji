@@ -347,6 +347,11 @@ final class JournalTests: XCTestCase {
         try db.put(entry, draft: true)
         XCTAssertEqual(db.reusedPassages, 2)
         XCTAssertEqual(try db.entry(day), entry)
+        // Editing only the style must invalidate that passage's cached JSON.
+        entry.passages[1].blocks[0].styles = [TextRun(start: 0, length: 2, tone: .celadon)]
+        try db.put(entry, draft: true)
+        XCTAssertEqual(db.reusedPassages, 2)
+        XCTAssertEqual(try db.entry(day), entry)
         let version = db.contentVersion
         XCTAssertThrowsError(try db.transaction {
             try db.put(JournalEntry(day: day))
@@ -361,7 +366,7 @@ final class JournalTests: XCTestCase {
         for offset in 1...3 {
             let day = Day(Sample.midday - Double(offset) * 86_400, zone: .gmt)
             var large = Sample.note("分批补建")
-            large.blocks[0].rtf = Data(repeating: 13, count: 900_000)
+            large.blocks[0].legacyRTF = Data(repeating: 13, count: 900_000)
             try db.put(JournalEntry(day: day, passages: [large]), draft: true)
         }
         XCTAssertTrue(try db.indexBatch())

@@ -525,7 +525,8 @@ extension JournalEntry {
                 throw JournalFailure.invalid
             }
             for block in p.blocks {
-                guard ids.insert(block.id).inserted, (block.kind == .text) == block.assets.isEmpty else {
+                guard ids.insert(block.id).inserted, (block.kind == .text) == block.assets.isEmpty,
+                      block.styles == nil || block.validStyles != nil else {
                     throw JournalFailure.invalid
                 }
                 for file in block.assets {

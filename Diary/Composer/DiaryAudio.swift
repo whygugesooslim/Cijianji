@@ -41,21 +41,37 @@ private final class AudioStreamContext {
     init(reader: MediaSliceReader) { self.reader = reader }
 }
 
+// AudioFile borrows its callback context. Keep it alive through both close
+// calls, including when opening the stream fails partway through.
+private final class AudioStreamHandles {
+    let context: AudioStreamContext
+    var file: AudioFileID?
+    var wrapped: ExtAudioFileRef?
+
+    init(_ reader: MediaSliceReader) { context = AudioStreamContext(reader: reader) }
+
+    deinit {
+        if let wrapped { ExtAudioFileDispose(wrapped) }
+        if let file { AudioFileClose(file) }
+        context.reader.close()
+    }
+}
+
+// After construction only the serial queue touches the file handles.
+// Cache controls go directly to the reader's mutex-protected state.
 private final class AudioStreamDecoder: @unchecked Sendable {
-    let queue = DispatchQueue(label: "Diary.AudioStream", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "Diary.AudioStream", qos: .userInitiated)
     let clientFormat: AVAudioFormat
     let totalFrames: Int64
     let duration: TimeInterval
     private let reader: MediaSliceReader
-    private var audioFileID: AudioFileID?
-    private var extFile: ExtAudioFileRef?
-    private var clientData: UnsafeMutableRawPointer?
-    private var closed = false
+    private var handles: AudioStreamHandles?
 
     init(file: MediaFile, in vault: MediaVault, maxCachedChunks: Int) throws {
         let slice = try vault.reader(for: file, maxCachedChunks: maxCachedChunks)
-        let context = AudioStreamContext(reader: slice)
-        let opaque = Unmanaged.passRetained(context).toOpaque()
+        let handles = AudioStreamHandles(slice)
+        let context = handles.context
+        let opaque = Unmanaged.passUnretained(context).toOpaque()
         var openedFile: AudioFileID?
         let readProc: AudioFile_ReadProc = { client, position, requestCount, buffer, actualCount in
             let ctx = Unmanaged<AudioStreamContext>.fromOpaque(client).takeUnretainedValue()
@@ -93,76 +109,46 @@ private final class AudioStreamDecoder: @unchecked Sendable {
             status = AudioFileOpenWithCallbacks(opaque, readProc, nil, sizeProc, nil, 0, &openedFile)
         }
         guard status == noErr, let openedFile else {
-            let err = context.failure
-            slice.close()
-            Unmanaged<AudioStreamContext>.fromOpaque(opaque).release()
-            throw err ?? CocoaError(.fileReadCorruptFile)
+            throw context.failure ?? CocoaError(.fileReadCorruptFile)
         }
+        handles.file = openedFile
 
         var wrapped: ExtAudioFileRef?
         let wrapStatus = ExtAudioFileWrapAudioFileID(openedFile, false, &wrapped)
         guard wrapStatus == noErr, let wrapped else {
-            let err = context.failure
-            AudioFileClose(openedFile)
-            slice.close()
-            Unmanaged<AudioStreamContext>.fromOpaque(opaque).release()
-            throw err ?? CocoaError(.fileReadCorruptFile)
+            throw context.failure ?? CocoaError(.fileReadCorruptFile)
         }
+        handles.wrapped = wrapped
 
         var sourceASBD = AudioStreamBasicDescription()
         var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         guard ExtAudioFileGetProperty(wrapped, kExtAudioFileProperty_FileDataFormat, &asbdSize, &sourceASBD) == noErr else {
-            let err = context.failure
-            ExtAudioFileDispose(wrapped)
-            AudioFileClose(openedFile)
-            slice.close()
-            Unmanaged<AudioStreamContext>.fromOpaque(opaque).release()
-            throw err ?? CocoaError(.fileReadCorruptFile)
+            throw context.failure ?? CocoaError(.fileReadCorruptFile)
         }
         var frameCount: Int64 = 0
         var countSize = UInt32(MemoryLayout<Int64>.size)
         guard ExtAudioFileGetProperty(wrapped, kExtAudioFileProperty_FileLengthFrames, &countSize, &frameCount) == noErr,
               frameCount > 0 else {
-            let err = context.failure
-            ExtAudioFileDispose(wrapped)
-            AudioFileClose(openedFile)
-            slice.close()
-            Unmanaged<AudioStreamContext>.fromOpaque(opaque).release()
-            throw err ?? CocoaError(.fileReadCorruptFile)
+            throw context.failure ?? CocoaError(.fileReadCorruptFile)
         }
 
         let rate = sourceASBD.mSampleRate > 0 ? sourceASBD.mSampleRate : 44_100
         let channels = max(1, sourceASBD.mChannelsPerFrame)
         guard let pcmFormat = AVAudioFormat(standardFormatWithSampleRate: rate, channels: channels) else {
-            ExtAudioFileDispose(wrapped)
-            AudioFileClose(openedFile)
-            slice.close()
-            Unmanaged<AudioStreamContext>.fromOpaque(opaque).release()
-            throw CocoaError(.fileReadCorruptFile)
+            throw context.failure ?? CocoaError(.fileReadCorruptFile)
         }
         var clientASBD = pcmFormat.streamDescription.pointee
         let setStatus = ExtAudioFileSetProperty(wrapped, kExtAudioFileProperty_ClientDataFormat,
                                                 UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &clientASBD)
         guard setStatus == noErr else {
-            let err = context.failure
-            ExtAudioFileDispose(wrapped)
-            AudioFileClose(openedFile)
-            slice.close()
-            Unmanaged<AudioStreamContext>.fromOpaque(opaque).release()
-            throw err ?? CocoaError(.fileReadCorruptFile)
+            throw context.failure ?? CocoaError(.fileReadCorruptFile)
         }
 
         self.reader = slice
-        self.audioFileID = openedFile
-        self.extFile = wrapped
-        self.clientData = opaque
+        self.handles = handles
         self.clientFormat = pcmFormat
         self.totalFrames = frameCount
         self.duration = Double(frameCount) / rate
-    }
-
-    deinit {
-        closeSync()
     }
 
     var cachedBytes: Int { reader.cachedBytes }
@@ -189,50 +175,40 @@ private final class AudioStreamDecoder: @unchecked Sendable {
         }
     }
 
-    func seek(toFrame frame: Int64) throws {
-        guard !closed, let extFile else { throw JournalFailure.busy }
+    private func seek(toFrame frame: Int64) throws {
+        guard let handles, let extFile = handles.wrapped else { throw JournalFailure.busy }
         let clamped = max(0, min(totalFrames, frame))
         let status = ExtAudioFileSeek(extFile, clamped)
-        if let err = currentFailure { throw err }
+        if let err = handles.context.failure { throw err }
         guard status == noErr else { throw JournalFailure.invalid }
     }
 
-    func readBuffer(frameCount: AVAudioFrameCount = 8192) throws -> AVAudioPCMBuffer? {
-        guard !closed, let extFile else { throw JournalFailure.busy }
+    private func readBuffer(frameCount: AVAudioFrameCount = 8192) throws -> AVAudioPCMBuffer? {
+        guard let handles, let extFile = handles.wrapped else { throw JournalFailure.busy }
         guard let buffer = AVAudioPCMBuffer(pcmFormat: clientFormat, frameCapacity: frameCount) else {
             throw CocoaError(.fileReadCorruptFile)
         }
         buffer.frameLength = frameCount
         var count = frameCount
         let status = ExtAudioFileRead(extFile, &count, buffer.mutableAudioBufferList)
-        if let err = currentFailure { throw err }
+        if let err = handles.context.failure { throw err }
         guard status == noErr else { throw JournalFailure.invalid }
         guard count > 0 else { return nil }
         buffer.frameLength = count
         return buffer
     }
 
-    private var currentFailure: Error? {
-        guard let clientData else { return nil }
-        return Unmanaged<AudioStreamContext>.fromOpaque(clientData).takeUnretainedValue().failure
+    func nextBuffer() async throws -> AVAudioPCMBuffer? {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do { continuation.resume(returning: try self.readBuffer()) }
+                catch { continuation.resume(throwing: error) }
+            }
+        }
     }
 
-    func closeSync() {
-        guard !closed else { return }
-        closed = true
-        if let extFile {
-            ExtAudioFileDispose(extFile)
-            self.extFile = nil
-        }
-        if let audioFileID {
-            AudioFileClose(audioFileID)
-            self.audioFileID = nil
-        }
-        reader.close()
-        if let clientData {
-            Unmanaged<AudioStreamContext>.fromOpaque(clientData).release()
-            self.clientData = nil
-        }
+    func close() {
+        queue.async { self.handles = nil }
     }
 }
 
@@ -292,7 +268,7 @@ private final class PlaybackResources {
         seekTask?.cancel()
         pumpTask?.cancel()
         stopOutput()
-        if let stream { stream.queue.async { stream.closeSync() } }
+        stream?.close()
     }
 }
 
@@ -416,7 +392,7 @@ final class DiaryPlayback {
                     }
                 }
                 guard gen == streamGeneration else {
-                    decoder.queue.async { decoder.closeSync() }
+                    decoder.close()
                     throw CancellationError()
                 }
                 stream = decoder
@@ -589,10 +565,8 @@ final class DiaryPlayback {
     }
 
     private func releaseStream() {
-        if let current = stream {
-            stream = nil
-            current.queue.async { current.closeSync() }
-        }
+        stream?.close()
+        stream = nil
         streamFileID = nil
         streamVaultDirectory = nil
         streamSession = nil
@@ -638,15 +612,7 @@ final class DiaryPlayback {
             while let self, !Task.isCancelled, generation == self.streamGeneration, self.playing,
                   !self.reachedEOF, self.inFlight < 3 {
                 do {
-                    let next: AVAudioPCMBuffer? = try await withCheckedThrowingContinuation { continuation in
-                        decoder.queue.async {
-                            do {
-                                continuation.resume(returning: try decoder.readBuffer())
-                            } catch {
-                                continuation.resume(throwing: error)
-                            }
-                        }
-                    }
+                    let next = try await decoder.nextBuffer()
                     guard !Task.isCancelled, generation == self.streamGeneration, self.playing else { return }
                     if let next {
                         self.schedule(next, generation: generation)

@@ -41,13 +41,20 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
     private var rich = false
     private var changing = false
     private var pendingFocus: CADisplayLink?
+    private weak var pendingCaret: UITextView?
     private(set) var selection = NSRange(location: 0, length: 0)
 
     init(_ owner: InkEditor) { self.owner = owner }
 
     func textStorage(_ storage: NSTextStorage, willProcessEditing actions: NSTextStorage.EditActions,
                      range: NSRange, changeInLength delta: Int) {
-        if range.length > 0 { JournalTypography.alignFigures(in: storage, range: range) }
+        guard range.length > 0 else { return }
+        // A paste, undo or the first letter of a styled empty paragraph can
+        // reintroduce formatting after the last styled span was removed.
+        if !changing, !rich, owner.editing, owner.block.kind == .text {
+            rich = JournalTypography.needsStyles(in: storage, range: range)
+        }
+        JournalTypography.alignFigures(in: storage, range: range)
     }
 
     func update(_ next: InkEditor, view: UITextView) {
@@ -63,11 +70,11 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
             view.isEditable = next.editing
             view.isSelectable = true
         }
-        let caption = next.block.kind == .photo
+        let caption = next.block.supportsCaption
         view.accessibilityIdentifier = (next.editing ? "editor." : "reader.") + (caption ? "caption" : "text")
         view.accessibilityLabel = next.editing ? (caption ? "图注" : "日记正文") : nil
         if refresh {
-            rich = !caption && next.block.rtf != nil
+            rich = !caption && next.block.hasFormatting
             view.returnKeyType = caption ? .done : .default
             view.attributedText = JournalTypography.render(next.block, bodySize: next.bodySize)
             let end = view.textStorage.length
@@ -77,7 +84,7 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
                 if caption {
                     view.typingAttributes = JournalTypography.captionAttributes(bodySize: next.bodySize)
                 } else {
-                    view.typingAttributes = end == 0 ? JournalTypography().attributes
+                    view.typingAttributes = end == 0 ? JournalTypography().writingAttributes
                         : view.textStorage.attributes(at: end - 1, effectiveRange: nil)
                 }
             }
@@ -136,7 +143,7 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange,
                   replacementText text: String) -> Bool {
-        if owner.block.kind == .photo, text == "\n", textView.markedTextRange == nil {
+        if owner.block.supportsCaption, text == "\n", textView.markedTextRange == nil {
             textView.resignFirstResponder()
             return false
         }
@@ -174,10 +181,7 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
         changing = true
         defer { changing = false }
         style.firstLineHeadIndent = 0
-        attrs[.paragraphStyle] = style
-        if range.length > 0 {
-            view.textStorage.addAttribute(.paragraphStyle, value: style, range: range)
-        }
+        JournalTypography.removeIndent(in: view.textStorage, range: range, typing: &attrs, paragraph: style)
         view.selectedRange = caret
         view.typingAttributes = attrs
         owner.cursor.style = JournalTypography(attrs)
@@ -197,26 +201,37 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
         let style = JournalTypography.format(action, in: view.textStorage,
                                               selection: selection, style: owner.cursor.style)
         view.selectedRange = selection
-        view.typingAttributes = style.attributes
+        view.typingAttributes = style.writingAttributes
         owner.cursor.style = style
         rich = true
         commit(view)
-        view.invalidateIntrinsicContentSize()
+        switch action {
+        case .tone, .strike, .underline: break
+        case .bold, .italic, .scale, .paragraph: view.invalidateIntrinsicContentSize()
+        }
     }
 
     private func commit(_ view: UITextView) {
         guard owner.editing else { return }
         var changed = owner.block
         changed.text = view.textStorage.string
-        changed.rtf = rich ? JournalTypography.encoded(view.textStorage) : nil
+        changed.styles = rich ? JournalTypography.styles(view.textStorage) : nil
+        rich = changed.styles != nil
+        changed.legacyRTF = nil
         guard changed != owner.block else { return }
         owner.block = changed
         owner.changed(changed)
     }
 
     func revealCaret() {
-        Task { @MainActor [weak view] in
-            guard let view, view.isFirstResponder, let end = view.selectedTextRange?.end else { return }
+        // Text and selection callbacks often arrive together. Read the final
+        // selection once on the same main-actor turn used for scrolling.
+        guard let view, pendingCaret !== view else { return }
+        pendingCaret = view
+        Task { @MainActor [weak self, weak view] in
+            guard let self, let view, self.pendingCaret === view else { return }
+            self.pendingCaret = nil
+            guard self.view === view, view.isFirstResponder, let end = view.selectedTextRange?.end else { return }
             var ancestor = view.superview
             while let current = ancestor {
                 if let scroll = current as? UIScrollView, scroll.isScrollEnabled {
@@ -354,6 +369,6 @@ struct InkEditor: UIViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width > 0 else { return nil }
         let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        return CGSize(width: width, height: max(block.kind == .photo ? 22 : 32, ceil(measured.height)))
+        return CGSize(width: width, height: max(block.supportsCaption ? 22 : 32, ceil(measured.height)))
     }
 }

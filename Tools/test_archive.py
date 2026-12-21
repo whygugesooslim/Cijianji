@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from unpack_diary import InvalidTag, extension as media_extension, literal, render, styled_text, unpack
+from unpack_diary import InvalidTag, block_text, extension as media_extension, literal, render, styled_text, unpack
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ("Domain/Journal", "Domain/Content", "Privacy/DiaryBackup", "Privacy/DiaryCipher",
@@ -26,12 +26,17 @@ import CryptoKit
         let clip=MediaFile(id:UUID(uuidString:"11111111-1111-4111-8111-111111111111")!,name:"语音.m4a",duration:1.0,waveform:[0.25,0.75])
         let t=Date(timeIntervalSince1970:1796130000.25)
         let photoBlock=DiaryBlock(kind:.photo,text:"图注🌥",assets:[photo])
-        let first=Passage(beganAt:t,offsetSeconds:28800,city:"样本城市",place:"书桌",blocks:[DiaryBlock(text:"大字与小字",rtf:Data(repeating:61,count:820000)),photoBlock,DiaryBlock(kind:.drawing,assets:[sketch])])
+        let first=Passage(beganAt:t,offsetSeconds:28800,city:"样本城市",place:"书桌",blocks:[DiaryBlock(text:"大字与小字",legacyRTF:Data(repeating:61,count:820000)),photoBlock,DiaryBlock(kind:.drawing,assets:[sketch])])
         var a=JournalEntry(day:Day("2026-12-01")!,passages:[first],removals:[UUID():t])
         a.seal(at:t.addingTimeInterval(200))
         a.late=[Passage(beganAt:t.addingTimeInterval(300),blocks:[DiaryBlock(kind:.audio,assets:[clip])])]
-        let rich=DiaryBlock(text:"窗外",rtf:Data(#"{\rtf1\ansi\pard\fs38\b\uc0\u31383 \u22806 }"#.utf8))
-        let b=JournalEntry(day:Day("2026-12-02")!,passages:[Passage(beganAt:t.addingTimeInterval(86400),dateOnly:true,blocks:[photoBlock,rich])])
+        let rich=DiaryBlock(text:"窗外",legacyRTF:Data(#"{\rtf1\ansi\pard\fs38\b\uc0\u31383 \u22806 }"#.utf8))
+        let styled=DiaryBlock(text:"晨光\n🌙雨 e\u{301} 晚风",styles:[
+            TextRun(start:0,length:3,paragraph:.title,size:20,bold:true),
+            TextRun(start:5,length:1,size:18,tone:.gold,underline:true),
+            TextRun(start:7,length:2,italic:true),
+            TextRun(start:10,length:2,strike:true,flush:true)])
+        let b=JournalEntry(day:Day("2026-12-02")!,passages:[Passage(beganAt:t.addingTimeInterval(86400),dateOnly:true,blocks:[photoBlock,rich,styled])])
         let rows=[a,b]
         try vault.save(Data(repeating:0xF3,count:2*1024*1024+17),as:photo)
         try vault.save(Data([137,80,78,71]),as:sketch)
@@ -82,7 +87,15 @@ class Interop(unittest.TestCase):
         self.assertEqual(base64.b64decode(p["blocks"][0]["rtf"]), b"=" * 820000)
         self.assertEqual(p["blocks"][1], b["passages"][0]["blocks"][0])
         md = (out / "2026-12-01.md").read_text(encoding="utf-8")
-        self.assertIn("### **窗外**", (out / "2026-12-02.md").read_text(encoding="utf-8"))
+        second = (out / "2026-12-02.md").read_text(encoding="utf-8")
+        self.assertIn("### **窗外**", second)
+        self.assertIn('## <span style="font-size:20pt">**晨光**</span>\n'
+                      '🌙<span style="color:#825620;font-size:18pt"><u>雨</u></span> *e\u0301* ~~晚风~~', second)
+        styled = b["passages"][0]["blocks"][2]
+        self.assertNotIn("rtf", styled)
+        self.assertEqual(styled["text"], "晨光\n🌙雨 e\u0301 晚风")
+        self.assertEqual(styled["styles"][1], dict(start=5, length=1, size=18, tone="gold", underline=True))
+        self.assertTrue(styled["styles"][-1]["flush"])
         for word in ["大字与小字", "图注🌥", "书桌", "样本城市", "封存后", "主动封存"]:
             self.assertIn(word, md)
         self.assertEqual(len(list((out / "media").iterdir())), 3)
@@ -111,7 +124,7 @@ class Interop(unittest.TestCase):
         self.assertEqual(before, set(self.root.iterdir()))
 
     def test_ios_rich_text_and_safe_fallback(self):
-        # Control words from JournalTypography.encoded on iOS 26.3. Colour,
+        # Control words from the old iOS 26.3 writer. Colour,
         # tab and font tables are abbreviated; the UTF-16 runs are unaltered.
         rtf = (br"{\rtf1\ansi{\fonttbl\f0\fnil .SFUI-Regular;}{\*\expandedcolortbl;}"
                br"\pard\sl717\sa224\pardirnatural\f0\fs46 \uc0\u26631 \u39064 " + b"\\\n"
@@ -121,13 +134,41 @@ class Interop(unittest.TestCase):
                br"\strike \strikec2 \uc0\u21024 \u38500 \strike0\striked0  \uc0\u55357 \u56832 }")
         text = "标题\n小标题\n正文与加粗 和 斜体 及 删除 😀"
         self.assertEqual(styled_text(text, rtf), "## 标题\n### 小标题\n正文与**加粗** 和 *斜体* 及 ~~删除~~ 😀")
-        self.assertEqual(styled_text("Large", br"{\rtf1\pard\qj\fs46 Large}"), "Large")
+        self.assertEqual(styled_text("Large", br"{\rtf1\pard\qj\fs46 Large}"),
+                         '<span style="font-size:23pt">Large</span>')
+        old = (br"{\rtf1\ansi{\colortbl;\red255\green255\blue255;\red237\green235\blue227;"
+               br"\red235\green196\blue140;}\pard\fi660\qj\fs36 \cf3 \ul \ulc3 \uc0\u28129 \u37329 "
+               br"\fs31 \cf2 \ulnone \uc0\u26376 \u30333 }")
+        self.assertEqual(styled_text("淡金月白", old),
+                         '<span style="color:#825620;font-size:18pt"><u>淡金</u></span>月白')
+        self.assertEqual(styled_text("月白淡金", old), "月白淡金")
         self.assertEqual(styled_text("大😀", br"{\rtf1\b\uc1\u22823?\u-10179?\u-8704?}"), "**大😀**")
-        self.assertEqual(styled_text("a&b", br"{\rtf1 a{\b &}b}"), r"a**\&**b")
+        self.assertEqual(styled_text("a&b", br"{\rtf1 a{\b &}b}"), r"a<strong>\&</strong>b")
         unsafe = "原文 [到这里](file) <tag>"
         for content in [rtf, rtf[:-1], br"{\rtf1{\field secret}}", br"{\rtf1\u5000000}",
                         br"{\rtf1\b\bin42}", br"{\rtf1\ansi" + b"{" * 80]:
             self.assertEqual(styled_text(unsafe, content), literal(unsafe))
+
+    def test_adjacent_styles_and_literal_punctuation(self):
+        block = dict(kind="text", text="今，明晴 [x](url)<u>", styles=[
+            dict(start=0, length=2, bold=True), dict(start=2, length=1, italic=True),
+            dict(start=3, length=1, bold=True, strike=True)])
+        self.assertEqual(block_text(block, True),
+                         r"<strong>今，</strong>*明*<del><strong>晴</strong></del> \[x\]\(url\)\<u\>")
+
+    def test_style_ranges_are_checked_before_export_and_during_verification(self):
+        item = dict(kind="text", id="11111111-1111-4111-8111-111111111111", text="🌙月", assets=[])
+        part = dict(id="22222222-2222-4222-8222-222222222222", beganAt=1, offsetSeconds=0, blocks=[item])
+        entry = dict(day="2026-12-01", passages=[part], late=[], removals=[])
+        first = dict(start=0, length=2, bold=True)
+        for styles in [[dict(start=0, length=1)], [dict(start=1, length=2)], [first, first],
+                       [dict(start=2, length=0)], [dict(start=-1, length=1)], [dict(start=0, length=4)],
+                       [dict(first, size=31)], [dict(first, size="12;color:red")],
+                       [dict(first, underline=1)], [dict(first, tone='gold"><script>')]]:
+            item["styles"] = styles
+            for markdown in (False, True):
+                with self.assertRaises(ValueError):
+                    render(entry, {}, markdown=markdown)
 
     def test_invalid_entry_metadata(self):
         entry = dict(day="2026-12-01", passages=[], late=[], removals=[])

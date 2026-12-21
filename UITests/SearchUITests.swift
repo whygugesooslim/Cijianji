@@ -27,6 +27,44 @@ final class SearchUITests: XCTestCase {
         return item
     }
 
+    func testMediaTabsCollapseWithTheSearchField() throws {
+        let captions = ["窗台上的薄荷", "雨后的长廊", "", "清晨的第一班船", "桥边的灯",
+                        "沿途的风景", "", "速写本的第一页", ""]
+        let days = captions.indices.map { String(format: "2024-07-%02d", 19 - $0) }
+        let kinds = Array(repeating: "photo", count: 6) + ["audio", "drawing", "drawing"]
+        for (key, values) in [("DiaryTestEntries", captions), ("DiaryTestMedia", kinds)] {
+            let entries = Dictionary(uniqueKeysWithValues: zip(days, values))
+            app.launchEnvironment[key] = String(decoding: try JSONEncoder().encode(entries), as: UTF8.self)
+        }
+        launch()
+        let field = see("field")
+        let all = app.buttons["全部"]
+        let gap = all.frame.midY - field.frame.midY
+        for (name, index) in [("照片", 0), ("录音", 6), ("手绘", 7)] {
+            let button = app.buttons[name]
+            button.tap()
+            let first = see(days[index])
+            XCTAssertTrue(first.label.contains(captions[index].isEmpty ? name : captions[index]), first.label)
+            if name != "录音" {
+                XCTAssertTrue(see(days[name == "照片" ? 2 : 8]).label.contains(name))
+            }
+            XCTAssertTrue(button.isSelected)
+            XCTAssertEqual(button.frame.midY - field.frame.midY, gap, accuracy: 1)
+            all.tap()
+            XCTAssertTrue(element(days[index]).waitForNonExistence(timeout: 3))
+            XCTAssertTrue(all.isSelected)
+            XCTAssertEqual(all.frame.midY - field.frame.midY, gap, accuracy: 1)
+        }
+        app.buttons["照片"].tap()
+        see(days[0])
+        let drawing = app.buttons["手绘"]
+        drawing.tap()
+        see(days[7])
+        drawing.press(forDuration: 0.1, thenDragTo: all, withVelocity: .slow, thenHoldForDuration: 0)
+        XCTAssertTrue(all.wait(for: \.isSelected, toEqual: true, timeout: 3))
+        XCTAssertEqual(all.frame.midY - field.frame.midY, gap, accuracy: 1)
+    }
+
     func testYearFilterKeepsWordsAndClearsBackToRevisit() throws {
         let dates = try app.seedPastYears(10)
         let device = XCUIDevice.shared
@@ -67,7 +105,8 @@ final class SearchUITests: XCTestCase {
     }
 
     func testCustomDatesCanBeEditedAndOpened() throws {
-        let entries = ["2024-04-01": "京都的第一场雨", "2024-04-26": "雨后的京都", "2025-01-01": "京都落雪"]
+        let entries = ["2024-04-01": "京都的第一场雨，用 iPhone拍照",
+                       "2024-04-26": "雨后的京都，用 iPhone拍照", "2025-01-01": "京都雨夹雪"]
         app.launchEnvironment["DiaryTestEntries"] = String(decoding: try JSONEncoder().encode(entries), as: UTF8.self)
         launch()
         see("dates").tap()
@@ -97,8 +136,9 @@ final class SearchUITests: XCTestCase {
         see("dates").tap()
         XCTAssertTrue(see("range.edit").label.contains("2025-01-01"))
         see("field").tap()
-        see("field").typeText("京都 雨")
+        see("field").typeText("京都 雨 iphone拍照")
         XCTAssertTrue(element("2025-01-01").waitForNonExistence(timeout: 3))
+        XCTAssertFalse(element("2024-04-01").exists)
         see("2024-04-26").tap()
         XCTAssertTrue(app.descendants(matching: .any)["reader.date"].waitForExistence(timeout: 5))
     }

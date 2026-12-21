@@ -7,11 +7,16 @@ private extension JournalStore {
     func seedTestEntries(_ data: Data) throws {
         guard writing == nil, try days().isEmpty else { return }
         let entries = try JSONDecoder().decode([String: String].self, from: data)
+        let kinds = ProcessInfo.processInfo.environment["DiaryTestMedia"] ?? "{}"
+        let media = try JSONDecoder().decode([String: DiaryBlock.Kind].self, from: Data(kinds.utf8))
         for (key, text) in entries.sorted(by: { $0.key < $1.key }) {
             guard let day = Day(key) else { throw JournalFailure.invalid }
             let date = day.date(in: .gmt)
             let ticket = try begin(day, at: date, zone: .gmt)
-            let part = Passage(beganAt: date, modifiedAt: date, blocks: [DiaryBlock(text: text)])
+            // Search must work before the originals are downloaded.
+            let kind = media[key] ?? .text
+            let assets = kind == .text ? [] : [MediaFile(name: kind == .audio ? "sample.m4a" : "sample.png")]
+            let part = Passage(beganAt: date, modifiedAt: date, blocks: [DiaryBlock(kind: kind, text: text, assets: assets)])
             _ = try save([part], in: ticket, revision: 1, mode: .seal, at: date, zone: .gmt)
         }
     }

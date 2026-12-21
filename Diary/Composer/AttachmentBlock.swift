@@ -48,7 +48,7 @@ struct AttachmentBlock: View {
 
     @ViewBuilder
     private func actions(for file: MediaFile) -> some View {
-        if block.kind == .photo {
+        if block.supportsCaption {
             Button(block.caption.isEmpty ? "添加图注" : "编辑图注",
                    systemImage: "text.aligncenter", action: editCaption)
                 .accessibilityIdentifier("media.caption")

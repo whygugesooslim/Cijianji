@@ -61,15 +61,20 @@ final class PerformanceTests: XCTestCase {
         let db = try JournalDatabase(folder: root, key: .init(size: .bits256))
         let day = Day(Sample.midday, zone: .gmt)
         let text = String(repeating: "午后下起小雨，天黑前又放晴了。", count: 130)
-        let rich = NSMutableAttributedString(string: text, attributes: JournalTypography().attributes)
-        for offset in stride(from: 0, to: rich.length - 10, by: 100) {
-            rich.addAttribute(.font, value: UIFont.boldSystemFont(ofSize: 19), range: NSRange(location: offset, length: 10))
+        let emphasis = stride(from: 0, to: text.utf16.count - 10, by: 100).map {
+            TextRun(start: $0, length: 10, size: 19, bold: true)
         }
+        let rich = JournalTypography.render(DiaryBlock(text: text, styles: emphasis))
         var note = Sample.note(text)
         let start = ContinuousClock.now
-        for _ in 0..<20 { note.blocks[0].rtf = try XCTUnwrap(JournalTypography.encoded(rich)) }
+        for _ in 0..<20 { note.blocks[0].styles = try XCTUnwrap(JournalTypography.styles(rich)) }
         let encoded = ContinuousClock.now
+        let bytes = try JSONEncoder().encode(note.blocks[0]).count
+        XCTAssertEqual(note.blocks[0].styles, emphasis)
+        XCTAssertLessThan(bytes, text.utf8.count + 2048)
+        print("[BENCH] 原文字节=\(text.utf8.count) 文字块JSON字节=\(bytes)")
         var entry = JournalEntry(day: day, passages: (0..<15).map { _ in Sample.note(text) } + [note])
+        let writing = ContinuousClock.now
         for _ in 0..<20 {
             entry.passages[15].blocks[0].text += "风"
             try db.put(entry, draft: true)
@@ -80,8 +85,65 @@ final class PerformanceTests: XCTestCase {
         try db.finishIndex(entry)
         let indexed = ContinuousClock.now
         print("[BENCH] 加密库 journal=\(try db.journalMode()) 富文本编码=\((encoded - start) / 20) " +
-              "16段草稿=\((saved - encoded) / 20) 完成索引=\(indexed - saved)")
+              "16段草稿=\((saved - writing) / 20) 完成索引=\(indexed - saved)")
         XCTAssertEqual(try db.matches("小雨").first?.id, day)
+    }
+
+    func testDigitFontsDoNotMultiplyAuthoredStyles() throws {
+        let text = String(repeating: "今天早上跑了5公里，沿路有许多梧桐树。啊", count: 1000)
+        let emphasis = [TextRun(start: 4, length: 8, tone: .gold, bold: true)]
+        let block = DiaryBlock(text: text, styles: emphasis)
+        let editor = InkEditor(block: block, passageID: UUID(), editing: true,
+                               requested: false, cursor: InkCursor()) { _ in }
+        let coordinator = editor.makeCoordinator()
+        let view = InkTextView()
+        coordinator.update(editor, view: view)
+        let storage = view.textStorage
+        let full = NSRange(location: 0, length: storage.length)
+        var fonts = 0, styles = 0
+        storage.enumerateAttribute(.font, in: full) { _, _, _ in fonts += 1 }
+        JournalTypography.enumerateStyles(in: storage, range: full) { _, _ in styles += 1 }
+        XCTAssertGreaterThanOrEqual(fonts, 2_000)
+        XCTAssertEqual(styles, 3)
+        var times = [Duration]()
+        for i in 0..<25 {
+            storage.replaceCharacters(in: NSRange(location: storage.length - 1, length: 1), with: i.isMultiple(of: 2) ? "风" : "雨")
+            let start = ContinuousClock.now
+            let result = JournalTypography.styles(storage)
+            times.append(ContinuousClock.now - start)
+            XCTAssertEqual(result, emphasis)
+        }
+        print("[BENCH] \(full.length)字 \(fonts)段字体 \(styles)段样式 提取中位数=\(times.sorted()[12])")
+    }
+
+    func testMixedSearchFiltersBeforeCopyingTenYearsOfText() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try JournalDatabase(folder: root, key: .init(size: .bits256))
+        let paragraph = String(repeating: "四点半又下过一次雨，晾的衬衫还得明天再收。记得的是街角那把伞。\n", count: 64)
+        let terms = ["B站", "2026年", "iPhone拍照", "MacBook合盖", "3月", "5公里", "Café馆"]
+        let oldest = Day(Sample.midday - 3649 * 86_400, zone: .gmt)
+        try db.transaction {
+            for i in 0..<3650 {
+                let date = Sample.midday - Double(i) * 86_400
+                let extra = i == 3649 ? " 在B站看了iPhone拍照，2026年3月跑了5公里。MacBook合盖。Cafe馆" : ""
+                var entry = JournalEntry(day: Day(date, zone: .gmt), passages: [Sample.note(paragraph + extra, at: date)])
+                entry.seal(at: date + 172_800, automatic: true)
+                try db.put(entry)
+            }
+        }
+        for word in terms {
+            let filter = JournalQuery(word).statement(media: .all, dates: nil, missing: "0")
+            XCTAssertEqual(try db.query(filter.sql, parameters: filter.values), 1, word)
+            var times = [Duration]()
+            for _ in 0..<3 {
+                let start = ContinuousClock.now
+                let hits = try db.matches(word)
+                times.append(ContinuousClock.now - start)
+                XCTAssertEqual(hits.map(\.id), [oldest])
+            }
+            print("[BENCH] 加锁混排 3650×\(paragraph.count) \(word) 中位数=\(times.sorted()[1])")
+        }
     }
 
     func testTenYearStartupAndSearch() async throws {
@@ -255,7 +317,6 @@ final class PerformanceTests: XCTestCase {
         XCTAssertEqual(try FileFrames.regularSize(file), before)
     }
 
-    #if targetEnvironment(simulator)
     private nonisolated static func footprint() -> UInt64 {
         var info = task_vm_info_data_t()
         let capacity = MemoryLayout.size(ofValue: info) / MemoryLayout<integer_t>.size
@@ -279,6 +340,36 @@ final class PerformanceTests: XCTestCase {
         }
     }
 
+    func testSkyColdLoadReuseAndAdvanceByTheme() async throws {
+        for theme in SkyTheme.allCases {
+            SkyCache.trim(background: true)
+            let initial = Self.footprint()
+            let monitor = Self.monitorFootprint(from: initial)
+            defer { monitor.cancel(); SkyCache.trim(background: true) }
+            let cpu = clock()
+            let start = ContinuousClock.now
+            let loaded = await SkyCache.load(theme)
+            let cold = ContinuousClock.now
+            let cached = await SkyCache.load(theme)
+            let warm = ContinuousClock.now
+            let next = await SkyCache.load(theme, at: 0.22, advance: true)
+            let end = ContinuousClock.now
+            let cpuMS = 1_000 * Double(clock() - cpu) / Double(CLOCKS_PER_SEC)
+            let art = try XCTUnwrap(loaded)
+            XCTAssertTrue(cached === art)
+            let advanced = try XCTUnwrap(next)
+            XCTAssertNotEqual(art.field.firstRow, advanced.field.firstRow)
+            XCTAssertEqual(art.field.image.width, advanced.field.image.width)
+            XCTAssertTrue(SkyCache.ready(theme) === art, "预绘不能替换当前画面")
+            let cost = art.sharedCost + art.themeCost
+            monitor.cancel()
+            let peak = await monitor.value
+            print("[BENCH] \(theme.rawValue) 首绘=\(cold - start) 命中=\(warm - cold) " +
+                  "前移=\(end - warm) CPU=\(cpuMS)ms 单景缓存估算=\(cost)B 进程起点=\(initial)B 峰值=\(peak)B")
+        }
+    }
+
+    #if targetEnvironment(simulator)
     private func measureChecks(_ sample: String, store: JournalStore, archive: URL, days: Int, files: Int) async throws {
         for local in [false, true] {
             let usage = try await store.storageUsage()

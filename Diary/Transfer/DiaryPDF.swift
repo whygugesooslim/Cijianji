@@ -52,6 +52,7 @@ enum DiaryPDF {
     private final class Book {
         private let page = CGRect(x: 0, y: 0, width: 419.53, height: 595.28)
         private let margin: CGFloat = 53
+        private let bodyPoints: CGFloat = 11.5
         private var width: CGFloat { page.width - 2 * margin }
         private let ink = CGColor(red: 0.15, green: 0.14, blue: 0.13, alpha: 1)
         private let gold = CGColor(red: 0.52, green: 0.39, blue: 0.22, alpha: 1)
@@ -145,21 +146,17 @@ enum DiaryPDF {
         // a darker value and its screen-specific line heights should not reach print.
         private func printable(_ block: DiaryBlock) -> NSAttributedString {
             let plain = NSMutableAttributedString(string: block.text, attributes: [
-                .font: CTFontCreateWithName("STSongti-SC-Regular" as CFString, 11.5, nil), .foregroundColor: ink
+                .font: CTFontCreateWithName("STSongti-SC-Regular" as CFString, bodyPoints, nil), .foregroundColor: ink
             ])
-            guard let rich = JournalTypography.richText(block) else { return plain }
-            rich.enumerateAttributes(in: NSRange(location: 0, length: rich.length)) { source, range, _ in
-                let original = source[.font] as? UIFont
-                let body = InkParagraph.storedBodySize
-                let size = min(22, max(9, (original?.pointSize ?? body) * (11.5 / body)))
-                let traits = original?.fontDescriptor.symbolicTraits
-                let bold = traits?.contains(.traitBold) == true || (source[.strokeWidth] as? NSNumber)?.doubleValue ?? 0 < 0
-                let italic = traits?.contains(.traitItalic) == true || (source[.obliqueness] as? NSNumber)?.doubleValue ?? 0 > 0
+            let body = InkParagraph.storedBodySize
+            func apply(_ range: NSRange, points: CGFloat, bold: Bool, italic: Bool, underline: Bool,
+                       strike: Bool, color: UIColor?, alignment: NSTextAlignment?) {
+                let size = min(22, max(9, points * (bodyPoints / body)))
                 let typeface = bold ? "STSongti-SC-Bold" : "STSongti-SC-Regular"
                 var matrix = CGAffineTransform(a: 1, b: 0, c: italic ? 0.18 : 0, d: 1, tx: 0, ty: 0)
                 let font = CTFontCreateWithName(typeface as CFString, size, &matrix)
                 var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink]
-                if let color = source[.foregroundColor] as? UIColor,
+                if let color,
                    let values = color.cgColor.converted(to: CGColorSpaceCreateDeviceRGB(), intent: .defaultIntent,
                                                         options: nil)?.components, values.count >= 3 {
                     let r = values[0], g = values[1], b = values[2]
@@ -168,15 +165,36 @@ enum DiaryPDF {
                                                            blue: max(0, b - 0.43), alpha: 1)
                     }
                 }
-                for key in [NSAttributedString.Key.underlineStyle, .strikethroughStyle] {
-                    if (source[key] as? NSNumber)?.intValue ?? 0 != 0 { attrs[key] = 1 }
-                }
-                if let style = source[.paragraphStyle] as? NSParagraphStyle, style.firstLineHeadIndent < 1 {
+                if underline { attrs[.underlineStyle] = 1 }
+                if strike { attrs[.strikethroughStyle] = 1 }
+                if let alignment {
                     let flush = NSMutableParagraphStyle()
-                    flush.alignment = style.alignment
+                    flush.alignment = alignment
                     attrs[.paragraphStyle] = flush
                 }
                 plain.setAttributes(attrs, range: range)
+            }
+            if let runs = block.validStyles {
+                for run in runs {
+                    let heading = (run.paragraph ?? .body) != .body
+                    apply(NSRange(location: run.start, length: run.length), points: run.authoredSize ?? body,
+                          bold: run.bold == true, italic: run.italic == true, underline: run.underline == true,
+                          strike: run.strike == true, color: run.tone?.storedColor,
+                          alignment: heading ? .natural : (run.flush == true ? .justified : nil))
+                }
+            } else if let rich = JournalTypography.legacyText(block) {
+                rich.enumerateAttributes(in: NSRange(location: 0, length: rich.length)) { source, range, _ in
+                    let original = source[.font] as? UIFont
+                    let traits = original?.fontDescriptor.symbolicTraits
+                    let style = source[.paragraphStyle] as? NSParagraphStyle
+                    apply(range, points: original?.pointSize ?? body,
+                          bold: traits?.contains(.traitBold) == true || (source[.strokeWidth] as? NSNumber)?.doubleValue ?? 0 < 0,
+                          italic: traits?.contains(.traitItalic) == true || (source[.obliqueness] as? NSNumber)?.doubleValue ?? 0 > 0,
+                          underline: (source[.underlineStyle] as? NSNumber)?.intValue ?? 0 != 0,
+                          strike: (source[.strikethroughStyle] as? NSNumber)?.intValue ?? 0 != 0,
+                          color: source[.foregroundColor] as? UIColor,
+                          alignment: style.flatMap { $0.firstLineHeadIndent < 1 ? $0.alignment : nil })
+                }
             }
             return plain
         }
@@ -191,12 +209,12 @@ enum DiaryPDF {
                 var next = 0, end = 0
                 source.getParagraphStart(nil, end: &next, contentsEnd: &end, for: NSRange(location: start, length: 0))
                 if start == end { y -= 12 }
-                let font = text.attribute(.font, at: start, effectiveRange: nil) as! CTFont
+                let font = text.attribute(.font, at: start, effectiveRange: nil) as? UIFont
                 let flush = text.attribute(.paragraphStyle, at: start, effectiveRange: nil) as? NSParagraphStyle
                 let heading = flush.map(InkParagraph.isHeading) ?? false
                 while cursor < end {
                     try Task.checkCancellation()
-                    let indent: CGFloat = cursor == start && flush == nil ? 2 * CTFontGetSize(font) : 0
+                    let indent: CGFloat = cursor == start && flush == nil ? 2 * (font?.pointSize ?? bodyPoints) : 0
                     let space = width - indent
                     let count = min(end - cursor, CTTypesetterSuggestLineBreak(typesetter, cursor, space))
                     guard count > 0 else { throw JournalFailure.invalid }

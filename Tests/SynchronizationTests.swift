@@ -29,6 +29,7 @@ private actor MemoryCloud: JournalCloud {
 
     private var registered: CloudCipher?
     private var beforeID: (@Sendable () async -> Void)?
+    private var afterSave: (@Sendable () async -> Void)?
     private(set) var probes = [Int]()
     init(pageSize: Int = 32, enrolled: Bool = true) {
         self.pageSize = pageSize
@@ -91,7 +92,8 @@ private actor MemoryCloud: JournalCloud {
         else { objects["media-" + file.id.uuidString] = payload }
     }
 
-    func save(_ batch: [String: CloudPayload]) -> CloudResults<Void> {
+    func onNextSave(_ body: @escaping @Sendable () async -> Void) { afterSave = body }
+    func save(_ batch: [String: CloudPayload]) async -> CloudResults<Void> {
         saves.append(batch.count)
         var results = CloudResults<Void>()
         for (id, value) in batch {
@@ -109,6 +111,9 @@ private actor MemoryCloud: JournalCloud {
             if id.hasPrefix("entry-") { entries.append(id) }
             results[id] = .success(())
         }
+        let action = afterSave
+        afterSave = nil
+        await action?()
         return results
     }
 
@@ -370,6 +375,46 @@ final class SynchronizationTests: XCTestCase {
         }
         let after = await cloud.puts
         XCTAssertEqual(after, count)
+    }
+
+    func testWritingDuringUploadResumesWithNewestRevision() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let local = try JournalStore(folder: root.appending(path: "a"))
+        let peer = try JournalStore(folder: root.appending(path: "b"))
+        let cloud = MemoryCloud()
+        let keys = MemorySecrets()
+        await keys.save(cloud.cipher)
+        for store in [local, peer] { try await store.chooseSync(enabled: true, account: "A") }
+        let sync = CloudSync(store: local, remote: cloud, keys: keys)
+        sync.active = true
+        var note = Sample.note("首稿")
+        let day = try await Sample.write(local, [note]).day
+        note.blocks[0].text = "回来又写了一句"
+        note.modifiedAt = Sample.midday + 2
+        let latest = note
+        // The server accepted the old revision, but its reply is still in flight.
+        await cloud.onNextSave {
+            await Task { @MainActor in
+                sync.interrupt()
+                do { try await Sample.write(local, [latest], at: Sample.midday + 2) }
+                catch { XCTFail(String(describing: error)) }
+                await sync.update(manual: false) {}
+            }.value
+        }
+        await sync.update(manual: false) {}
+        XCTAssertFalse(sync.running)
+        let writes = await cloud.puts
+        XCTAssertEqual(writes, 2)
+        try await peer.synchronize(with: cloud)
+        await sync.update(manual: false) {}
+        for store in [local, peer] {
+            let result = try await store.entry(day)
+            XCTAssertEqual(result?.passages, [latest])
+            XCTAssertEqual(result?.late, [])
+        }
+        let settled = await cloud.puts
+        XCTAssertEqual(settled, writes)
     }
 
     func testMergedPageRefreshesBeforeAnOutgoingFailureAndOnlyOnce() async throws {

@@ -39,7 +39,8 @@ struct JournalQuery {
     var empty: Bool { included.isEmpty && excluded.isEmpty }
 
     /// Bind only necessary conditions. SQL must not discard a possible Unicode or nearby match.
-    func statement(media: MediaFilter, dates: ClosedRange<Day>?, missing: String) -> (sql: String, values: [String]) {
+    func statement(media: MediaFilter, dates: ClosedRange<Day>?, missing: String)
+        -> (sql: String, values: [String], captions: Bool) {
         var values = [String]()
         if let dates { values = [dates.lowerBound.description, dates.upperBound.description] }
         func bounds(_ table: String) -> String {
@@ -51,8 +52,7 @@ struct JournalQuery {
         var predicates = ""
         // Bound SQL complexity even for a long paste. Swift verifies every term.
         for word in included.prefix(4) {
-            guard let test = word.predicate(values.count + 1) else { continue }
-            values.append(word.value)
+            guard let test = word.predicate(binding: &values) else { continue }
             if single {
                 predicates = " AND (\(test))"
             } else {
@@ -63,11 +63,18 @@ struct JournalQuery {
                 predicates += " AND EXISTS (SELECT 1 FROM search_text f WHERE f.day=m.day AND (\(test)) LIMIT 1)"
             }
         }
+        // A positive match already has a highlighted excerpt. Only plain
+        // browsing and exclusion-only filters need a typed caption preview.
+        let captions = included.isEmpty && (media == .photo || media == .drawing)
+        let fields = captions ? "m.ordinary,m.additional,c.body,c.late" : "m.ordinary,m.additional"
+        let source = captions
+            ? "search_media m LEFT JOIN search_caption c ON c.day=m.day AND c.kind=\(bit)"
+            : "search_media m"
         let indexed: String
         if empty && bit != 0 {
             indexed = """
-                SELECT m.day AS day,0,NULL,0,NULL,0 AS part,m.ordinary,m.additional
-                FROM search_media m WHERE 1\(bounds("m"))\(mask)
+                SELECT m.day AS day,0,NULL,0,NULL,0 AS part,\(fields)
+                FROM \(source) WHERE 1\(bounds("m"))\(mask)
                 """
         } else if single && bit == 0 {
             indexed = """
@@ -83,17 +90,17 @@ struct JournalQuery {
                 ? "t.day=m.day AND t.part=(SELECT min(part) FROM search_text WHERE day=m.day)"
                 : "t.day=m.day"
             indexed = """
-                SELECT m.day AS day,t.late,\(body),t.simple,NULL,t.part,m.ordinary,m.additional
-                FROM search_media m \(join) search_text t ON \(condition)
+                SELECT m.day AS day,t.late,\(body),t.simple,NULL,t.part,\(fields)
+                FROM \(source) \(join) search_text t ON \(condition)
                 WHERE 1\(bounds("m"))\(mask)\(predicates)
                 """
         }
         let sql = """
             \(indexed)
-            UNION ALL SELECT day,0,NULL,0,entry,0,0,0 FROM days WHERE \(missing)\(bounds("days"))
+            UNION ALL SELECT day,0,NULL,0,entry,0,0,0\(captions ? ",NULL,0" : "") FROM days WHERE \(missing)\(bounds("days"))
             ORDER BY day DESC\(empty ? "" : ",part")
             """
-        return (sql, values)
+        return (sql, values, captions)
     }
 
     struct Word {
@@ -106,22 +113,38 @@ struct JournalQuery {
             self.value = value
             let letters = value.unicodeScalars.filter { $0.properties.generalCategory != .nonspacingMark }
             han = !exact && letters.count >= 2 && letters.allSatisfy(\.properties.isIdeographic) ? Array(letters) : []
-            literalHan = value.unicodeScalars.allSatisfy { (0x3400...0x9FFF).contains($0.value) }
+            literalHan = value.unicodeScalars.allSatisfy(Self.commonHan)
             needle = literalHan && !han.isEmpty ? Array(value.utf8) : []
         }
 
-        func predicate(_ index: Int) -> String? {
-            let parameter = "?\(index)"
+        private static func commonHan(_ scalar: Unicode.Scalar) -> Bool {
+            (0x3400...0x9FFF).contains(scalar.value)
+        }
+
+        func predicate(binding values: inout [String]) -> String? {
+            let parameter = "?\(values.count + 1)"
             if literalHan {
+                values.append(value)
                 if han.isEmpty { return "simple=0 OR instr(body,\(parameter))" }
                 let first = "instr(body,substr(\(parameter),1,1))"
                 if han.first == han.last { return "simple=0 OR " + first }
                 return "simple=0 OR (\(first) AND instr(body,substr(\(parameter),-1,1)))"
             }
-            if value.utf8.allSatisfy({ $0 > 0 && $0 < 128 }) {
-                return "simple=0 OR instr(lower(body),lower(\(parameter)))"
+            // Mixed words are contiguous. On simple rows only ASCII letters
+            // need case folding, so one bound substring suffices even for B站.
+            let scalars = value.unicodeScalars
+            if scalars.allSatisfy({ (1...127).contains($0.value) || Self.commonHan($0) }) {
+                values.append(value)
+                if value.utf8.contains(where: { (65...90).contains($0) || (97...122).contains($0) }) {
+                    return "simple=0 OR instr(lower(body),lower(\(parameter)))"
+                }
+            } else {
+                // Let Foundation handle complex spelling (Café馆 vs Cafe馆).
+                // A literal stretch is unsafe for ideographic proximity queries.
+                guard han.isEmpty, let first = scalars.firstIndex(where: Self.commonHan) else { return nil }
+                values.append(String(scalars[first...].prefix(while: Self.commonHan)))
             }
-            return nil
+            return "simple=0 OR instr(body,\(parameter))"
         }
 
         func range(in text: String, simple: Bool) -> Range<String.Index>? {

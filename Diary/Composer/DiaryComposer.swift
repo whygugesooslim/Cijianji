@@ -239,7 +239,7 @@ struct DiaryComposer: View {
             let text = JournalTypography.render(block, bodySize: bodySize)
             let rect = text.boundingRect(with: CGSize(width: contentWidth, height: .greatestFiniteMagnitude),
                                          options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
-            return max(block.kind == .photo ? 22 : 32, ceil(rect.height))
+            return max(block.supportsCaption ? 22 : 32, ceil(rect.height))
         }
         var cursorY = max(14, width * (0.046 + breathingRoom * 0.035))
         var result: [MediaTarget] = []
@@ -266,7 +266,7 @@ struct DiaryComposer: View {
                         if cursorY > range.upperBound { return result }
                     }
                     cursorY += 10 - DiaryImages.gap
-                    if block.kind == .photo && !block.caption.isEmpty { cursorY += 6 + textHeight(block) }
+                    if !block.caption.isEmpty { cursorY += 6 + textHeight(block) }
                 }
             }
             cursorY += 41
@@ -298,7 +298,7 @@ struct DiaryComposer: View {
         let fraction = min(1, CGFloat(remaining) / 224)
         var size = base + (24 - base) * fraction * fraction
         for passage in passages {
-            for block in passage.blocks where block.rtf != nil {
+            for block in passage.blocks where block.hasFormatting {
                 size = min(size, JournalTypography.readingLimit(block))
             }
         }
@@ -394,7 +394,7 @@ struct DiaryComposer: View {
                         cursor.focus(passage: passage.id, block: target, fromStart: fromStart)
                     }
                 }
-                if block.kind == .photo && (!block.caption.isEmpty ||
+                if block.supportsCaption && (!block.caption.isEmpty ||
                     (editing && captioning && captionCursor.blockID == block.id)) {
                     input(block, in: passage, cursor: captionCursor, bodySize: bodySize)
                 }

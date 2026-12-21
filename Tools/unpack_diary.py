@@ -111,17 +111,118 @@ def literal(text):
     return re.sub(r"([\\\x60*_{}\[\]()<>#+.!|~&-])", r"\\\1", text)
 
 
+# Only the diary's named inks and validated point sizes may generate inline CSS.
+INKS = {"ivory": None, "gold": "#825620", "mist": "#365e80", "celadon": "#316653",
+        "apricot": "#984d3a", "silver": "#646269"}
+HEADINGS = {"body": "", "title": "## ", "subhead": "### "}
+
+
+def markers(style, adjacent):
+    prefix = HEADINGS[style.get("paragraph", "body")]
+    # Markdown emphasis can become literal punctuation at a run boundary.
+    # Use explicit tags only where the delimiters could merge or fail to bind.
+    marks = [(tag, symbol) for key, tag, symbol in (("strike", "del", "~~"), ("bold", "strong", "**"),
+                                                   ("italic", "em", "*")) if style.get(key)]
+    if adjacent or (style.get("strike") and len(marks) > 1):
+        opening = "".join(f"<{tag}>" for tag, _ in marks)
+        closing = "".join(f"</{tag}>" for tag, _ in reversed(marks))
+    else:
+        opening = "".join(symbol for _, symbol in marks)
+        closing = opening[::-1]
+    if style.get("underline"):
+        opening, closing = "<u>" + opening, closing + "</u>"
+    css = []
+    color = INKS[style.get("tone", "ivory")]
+    if color:
+        css.append("color:" + color)
+    if "size" in style:
+        css.append(f'font-size:{style["size"]:g}pt')
+    if css:
+        opening = '<span style="' + ";".join(css) + '">' + opening
+        closing += "</span>"
+    return prefix, opening, closing
+
+
+def markdown_runs(text, ranges):
+    output = []
+    previous_mark = False
+    for first, end, style in ranges:
+        start = first == 0 or text[first - 1] in "\n\r"
+        adjacent = (previous_mark or
+                    (first > 0 and not text[first - 1].isspace() and unicodedata.category(text[first])[0] in "PS") or
+                    (end < len(text) and not text[end].isspace() and unicodedata.category(text[end - 1])[0] in "PS"))
+        prefix, opening, closing = markers(style, adjacent)
+        previous_mark = closing.endswith(("*", "~")) and not text[end - 1].isspace()
+        for line in text[first:end].splitlines(keepends=True):
+            body = line.strip()
+            if not body:
+                output.append(line)
+            else:
+                begin = line.index(body)
+                output.extend((prefix if start else "", line[:begin], opening, literal(body),
+                               closing, line[begin + len(body):]))
+            start = line.endswith(("\n", "\r"))
+    return "".join(output)
+
+
+def style_ranges(text, styles):
+    """Advance once across Unicode scalars. Reject overlap, overflow and split surrogate pairs."""
+    require(isinstance(styles, list))
+    offset = index = 0
+
+    def position(target):
+        nonlocal offset, index
+        require(offset <= target <= 2 * len(text))
+        while offset < target and index < len(text):
+            offset += 2 if ord(text[index]) > 0xffff else 1
+            index += 1
+        require(offset == target)
+        return index
+
+    for style in styles:
+        require(isinstance(style, dict))
+        start, length = style["start"], style["length"]
+        require(type(start) is int and type(length) is int and length > 0)
+        require(style.get("paragraph", "body") in HEADINGS and style.get("tone", "ivory") in INKS)
+        require(all(type(style.get(key, False)) is bool for key in ("bold", "italic", "underline", "strike", "flush")))
+        if "size" in style:
+            require(type(style["size"]) in (int, float) and 12 <= style["size"] <= 30)
+        prior = index
+        first = position(start)
+        if first > prior:
+            yield prior, first, {}
+        yield first, position(start + length), style
+    if index < len(text):
+        yield index, len(text), {}
+
+
 RTF_TOKEN = re.compile(r"\\([a-zA-Z]+)(-?\d+)? ?|\\'([0-9a-fA-F]{2})|\\(\r\n|.)|([{}])|([^\\{}\r\n]+)", re.S)
 
 
+def legacy_inks(source):
+    # Map the original iOS dark palette to the same print-safe ink names.
+    table = re.search(r"\{\\colortbl([^{}]{0,8192})\}", source)
+    colors = {}
+    if table:
+        palette = {(235, 196, 140): "gold", (181, 214, 240): "mist", (168, 209, 194): "celadon",
+                   (230, 171, 153): "apricot", (171, 168, 171): "silver"}
+        for i, item in enumerate(table[1].split(";")):
+            rgb = re.fullmatch(r"\\red(\d{1,3})\\green(\d{1,3})\\blue(\d{1,3})", item.strip())
+            if rgb:
+                colors[i] = palette.get(tuple(map(int, rgb.groups())), "ivory")
+    return colors
+
+
 def styled_text(text, data):
-    """Read only the inline styles emitted by JournalTypography. Never render an RTF destination."""
+    """Compatibility for old Apple RTF. Never render a destination or substitute its text."""
     if not data.startswith(b"{\\rtf1") or len(data) > 4 * CHUNK:
         return literal(text)
     try:
         state, stack, runs = {"uc": 1}, [], []
         fallback = 0
-        for token in RTF_TOKEN.finditer(data.decode("ascii")):
+        source = data.decode("ascii")
+        inks = legacy_inks(source)
+        for token in RTF_TOKEN.finditer(source):
             word, number, byte, symbol, brace, chars = token.groups()
             if brace:
                 if brace == "{":
@@ -144,8 +245,10 @@ def styled_text(text, data):
                 if word == "pard":
                     state.update(pard=True, qj=False, fi=0)
                 elif word == "plain":
-                    state.update(b=False, i=False, strike=False, fs=0)
-                elif word in ("uc", "b", "i", "strike", "fs", "fi", "qj"):
+                    state.update(b=False, i=False, strike=False, ul=False, fs=0, cf=0)
+                elif word == "ulnone":
+                    state["ul"] = False
+                elif word in ("uc", "b", "i", "strike", "ul", "fs", "fi", "qj", "cf"):
                     state[word] = value
                 elif word == "u":
                     require(-32768 <= value <= 65535 and state["uc"] in (0, 1))
@@ -166,32 +269,45 @@ def styled_text(text, data):
                 continue
             # The app uses justified or indented paragraphs even for large body text.
             heading = state.get("pard") and not (state.get("fi") or state.get("qj"))
-            prefix = {46: "## ", 38: "### "}.get(state.get("fs"), "") if heading else ""
-            mark = ("~~" if state.get("strike") else "") + ("**" if state.get("b") else "") + ("*" if state.get("i") else "")
-            if not runs or runs[-1][:2] != (prefix, mark):
+            size = state.get("fs", 0) / 2
+            role = ("title" if size >= 21 else "subhead") if heading else "body"
+            style = dict(paragraph=role, bold=state.get("b"), italic=state.get("i"), strike=state.get("strike"),
+                         underline=state.get("ul"), tone=inks.get(state.get("cf"), "ivory"))
+            if 12 <= size <= 30 and size != {"body": 15.5, "title": 23, "subhead": 19}[role]:
+                style["size"] = size
+            if not runs or runs[-1][0] != style:
                 require(len(runs) < 65536)
-                runs.append((prefix, mark, []))
-            runs[-1][2].append(chars)
+                runs.append((style, []))
+            runs[-1][1].append(chars)
         require(not stack)
-        original, output = [], []
-        start = True
-        for prefix, mark, parts in runs:
+        position, checked = 0, []
+        for style, parts in runs:
             raw = "".join(parts).encode("utf-16-le", "surrogatepass").decode("utf-16-le")
-            original.append(raw)
-            for line in raw.splitlines(keepends=True):
-                body = line.strip()
-                if not body:
-                    output.append(line)
-                else:
-                    begin = line.index(body)
-                    output.extend((prefix if start else "", line[:begin], mark, literal(body),
-                                   mark[::-1], line[begin + len(body):]))
-                start = line.endswith("\n")
-        if "".join(original) == text:
-            return "".join(output)
+            require(text.startswith(raw, position))
+            checked.append((position, position + len(raw), style))
+            position += len(raw)
+        if position == len(text):
+            return markdown_runs(text, checked)
     except ValueError:
         pass
     return literal(text)
+
+
+def block_text(block, markdown):
+    text = block["text"]
+    emit = markdown and text.strip()
+    if "styles" in block:
+        require(block["kind"] == "text" and "rtf" not in block)
+        ranges = style_ranges(text, block["styles"])
+        if emit:
+            return markdown_runs(text, ranges)
+        for _ in ranges:
+            pass  # Validate the ranges even during a read-only check.
+    else:
+        rich = base64.b64decode(block["rtf"], validate=True) if "rtf" in block else b""
+        if emit:
+            return styled_text(text, rich) if rich and block["kind"] == "text" else literal(text)
+    return ""
 
 
 def render(entry, media, *, markdown=True):
@@ -239,7 +355,6 @@ def render(entry, media, *, markdown=True):
                 kind, text, items = block["kind"], block["text"], block["assets"]
                 require(isinstance(text, str) and isinstance(items, list))
                 require(kind in (*LABELS, "text") and (kind == "text") == (not items))
-                rich = base64.b64decode(block["rtf"], validate=True) if "rtf" in block else b""
                 for item in items:
                     uid = identifier(item, seen)
                     require(all(type(item[k]) is int and item[k] >= 0 for k in ("width", "height")))
@@ -255,13 +370,14 @@ def render(entry, media, *, markdown=True):
                         lines.append(f'{prefix}[{LABELS[kind]}]({item["path"]})')
                         if prefix and suffix not in ("jpg", "jpeg", "png", "gif", "webp"):
                             lines.append(f'[打开原件]({item["path"]})')
-                if markdown and text.strip():
-                    lines.append(styled_text(text, rich) if kind == "text" else literal(text))
+                formatted = block_text(block, markdown)
+                if formatted:
+                    lines.append(formatted)
                 nonempty |= bool(items or text.strip())
             require(nonempty)
             lines.append("　".join([part["localTime"]] + [literal(x) for x in
                                   (part.get("city"), part.get("place")) if x]))
-    # Keep the exact reference-date numbers and RTF. Omit sync bookkeeping.
+    # Keep the exact reference-date numbers, style ranges and legacy RTF.
     for key in ("fixedIDs", "removals", "restored"):
         entry.pop(key, None)
     return day, "\n\n".join(lines) + "\n"

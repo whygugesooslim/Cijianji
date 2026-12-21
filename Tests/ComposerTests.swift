@@ -15,15 +15,16 @@ final class ComposerTests: XCTestCase {
                 for color in [ink.color, ink.color.resolvedColor(with: traits)] {
                     body.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: body.length))
                     var block = DiaryBlock(text: body.string)
-                    traits.performAsCurrent { block.rtf = JournalTypography.encoded(body) }
-                    let saved = try NSAttributedString(data: XCTUnwrap(block.rtf),
-                        options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil)
-                    let actual = try XCTUnwrap(saved.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor)
+                    traits.performAsCurrent { block.styles = JournalTypography.styles(body) }
+                    XCTAssertEqual(block.styles?.first?.tone ?? .ivory, ink)
+                    XCTAssertEqual(block.styles == nil, ink == .ivory)
+                    let stored = try JSONDecoder().decode(DiaryBlock.self, from: JSONEncoder().encode(block))
+                    let reopened = JournalTypography.render(stored).attributes(at: 0, effectiveRange: nil)
+                    let actual = try XCTUnwrap(reopened[.foregroundColor] as? UIColor).resolvedColor(with: traits)
                     var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
                     XCTAssertTrue(actual.getRed(&r, green: &g, blue: &b, alpha: nil))
-                    let expected = try XCTUnwrap(ink.storedColor.cgColor.components)
+                    let expected = try XCTUnwrap(ink.color.resolvedColor(with: traits).cgColor.components)
                     for (a, e) in zip([r, g, b], expected) { XCTAssertEqual(a, e, accuracy: 0.006) }
-                    let reopened = JournalTypography.render(block).attributes(at: 0, effectiveRange: nil)
                     XCTAssertEqual(JournalTypography(reopened).tone, ink)
                 }
             }
@@ -48,12 +49,12 @@ final class ComposerTests: XCTestCase {
             XCTAssertEqual((attrs[.font] as? UIFont)?.fontName, name)
             XCTAssertEqual((attrs[.paragraphStyle] as? NSParagraphStyle)?.firstLineHeadIndent, 2 * InkParagraph.body.size)
             XCTAssertEqual(text.string, block.text)
-            if block.rtf == nil {
+            if !block.hasFormatting {
                 _ = JournalTypography.format(.bold, in: text, selection: NSRange(location: 3, length: 2),
                                              style: JournalTypography())
             }
             XCTAssertTrue(JournalTypography(text.attributes(at: 3, effectiveRange: nil)).bold)
-            block.rtf = try XCTUnwrap(JournalTypography.encoded(text))
+            block.styles = try XCTUnwrap(JournalTypography.styles(text))
         }
     }
 
@@ -100,12 +101,100 @@ final class ComposerTests: XCTestCase {
         let rtf = try sample.data(from: NSRange(location: 0, length: sample.length), documentAttributes: [
             .documentType: NSAttributedString.DocumentType.rtf, .textScaling: NSTextScalingType.standard.rawValue
         ])
-        let block = DiaryBlock(text: sample.string, rtf: rtf)
+        let block = DiaryBlock(text: sample.string, legacyRTF: rtf)
         let layout = DiaryComposer.pageLayout([Passage(blocks: [block])], editing: false)
         let read = JournalTypography.render(block, bodySize: layout.bodySize)
-        for rich in [try XCTUnwrap(JournalTypography.richText(block)), read] {
+        for rich in [try XCTUnwrap(JournalTypography.legacyText(block)), read] {
             XCTAssertEqual((rich.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)?.pointSize, 22)
             XCTAssertEqual((rich.attribute(.font, at: 3, effectiveRange: nil) as? UIFont)?.pointSize, 16.5)
+        }
+    }
+
+    @MainActor func testLegacyRTFConvertsOnlyOnEditAndCannotReplaceTheText() throws {
+        let flush = NSMutableParagraphStyle()
+        flush.alignment = .justified
+        let old = NSAttributedString(string: "晨光", attributes: [
+            .font: UIFont.boldSystemFont(ofSize: 15.5), .foregroundColor: InkTone.gold.storedColor,
+            .underlineStyle: 1, .paragraphStyle: flush
+        ])
+        let bytes = try old.data(from: NSRange(location: 0, length: old.length),
+                                 documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+        let raw = #"{"kind":"text","text":"晨光","assets":[],"id":"\#(UUID())","rtf":"\#(bytes.base64EncodedString())"}"#
+        let block = try JSONDecoder().decode(DiaryBlock.self, from: Data(raw.utf8))
+        let encoded = try JSONEncoder().encode(block)
+        XCTAssertEqual(try JSONDecoder().decode(DiaryBlock.self, from: encoded).legacyRTF, bytes)
+        let read = JournalTypography.render(block, bodySize: 22)
+        XCTAssertEqual(JournalTypography(read.attributes(at: 0, effectiveRange: nil)).size, 22)
+        var saved: DiaryBlock?
+        let editor = InkEditor(block: block, passageID: UUID(), editing: true, requested: false,
+                               cursor: InkCursor()) { saved = $0 }
+        let view = InkTextView()
+        let coordinator = editor.makeCoordinator()
+        coordinator.update(editor, view: view)
+        coordinator.textViewDidBeginEditing(view)
+        coordinator.textViewDidEndEditing(view)
+        XCTAssertNil(saved)
+        coordinator.textViewDidBeginEditing(view)
+        view.insertText("。")
+        coordinator.textViewDidChange(view)
+        let changed = try XCTUnwrap(saved)
+        XCTAssertNil(changed.legacyRTF)
+        XCTAssertEqual(changed.id, block.id)
+        XCTAssertEqual(changed.text, "晨光。")
+        let run = try XCTUnwrap(changed.styles?.first)
+        XCTAssertEqual(run.tone, .gold)
+        XCTAssertEqual(run.underline, true)
+        XCTAssertEqual(run.bold, true)
+        XCTAssertEqual(run.flush, true)
+        XCTAssertNil(run.size)
+        var mismatch = block
+        mismatch.text = "原文"
+        XCTAssertNil(JournalTypography.legacyText(mismatch))
+        XCTAssertEqual(JournalTypography.render(mismatch).string, "原文")
+    }
+
+    @MainActor func testSparseStylesPreserveUnicodeAndResizedHeadingRoles() throws {
+        let prefix = "🌙e\u{301}👩🏽‍🎨"
+        var heading = JournalTypography()
+        heading.apply(.paragraph(.title), reference: heading)
+        heading.size = 20
+        let rich = NSMutableAttributedString(string: "月\n", attributes: heading.attributes)
+        heading.apply(.paragraph(.subhead), reference: heading)
+        heading.size = 23.5
+        rich.append(NSAttributedString(string: "小\n", attributes: heading.attributes))
+        rich.append(NSAttributedString(string: prefix, attributes: JournalTypography().attributes))
+        var accent = JournalTypography()
+        accent.tone = .celadon
+        accent.italic = true
+        rich.append(NSAttributedString(string: "风雨", attributes: accent.attributes))
+        rich.addAttribute(.kern, value: 0.1, range: NSRange(location: rich.length - 1, length: 1))
+        let block = DiaryBlock(text: rich.string, styles: JournalTypography.styles(rich))
+        let data = try JSONEncoder().encode(block)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("\"rtf\""))
+        let copy = try JSONDecoder().decode(DiaryBlock.self, from: data)
+        XCTAssertEqual(copy.styles, [TextRun(start: 0, length: 2, paragraph: .title, size: 20),
+                                     TextRun(start: 2, length: 2, paragraph: .subhead, size: 23.5),
+                                     TextRun(start: 4 + prefix.utf16.count, length: 2, tone: .celadon, italic: true)])
+        let restored = JournalTypography.render(copy)
+        XCTAssertEqual(JournalTypography.styles(restored), copy.styles)
+        XCTAssertTrue(restored.string.utf8.elementsEqual(rich.string.utf8))
+        XCTAssertNil(JournalTypography.styles(JournalTypography.render(DiaryBlock(text: prefix))))
+        XCTAssertEqual(JournalTypography.readingLimit(copy), 19)
+    }
+
+    @MainActor func testInvalidStyleRangesCannotReachTextKitOrPassArchiveChecks() throws {
+        let first = TextRun(start: 0, length: 2, bold: true)
+        for runs in [[TextRun(start: 0, length: 1)], [TextRun(start: 1, length: 2)],
+                     [first, first], [TextRun(start: .max, length: 1)], [TextRun(start: 2, length: .max)],
+                     [TextRun(start: -1, length: 1)], [TextRun(start: 2, length: 0)],
+                     [TextRun(start: 0, length: 2, size: 99)]] {
+            let block = DiaryBlock(text: "🌙月", styles: runs)
+            XCTAssertNil(block.validStyles)
+            let read = JournalTypography.render(block)
+            XCTAssertEqual(read.string, block.text)
+            XCTAssertNil(JournalTypography.styles(read))
+            let page = Passage(beganAt: Sample.midday, blocks: [block])
+            XCTAssertThrowsError(try JournalEntry(day: Day(Sample.midday), passages: [page]).validate())
         }
     }
 
@@ -117,11 +206,9 @@ final class ComposerTests: XCTestCase {
         rich.append(NSAttributedString(string: "风", attributes: body.attributes))
         body.apply(.paragraph(.title), reference: body)
         rich.append(NSAttributedString(string: "\n夜", attributes: body.attributes))
-        let data = try XCTUnwrap(JournalTypography.encoded(rich))
-        let saved = try NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf],
-                                           documentAttributes: nil)
-        XCTAssertEqual((saved.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)?.pointSize, 15.5)
-        let block = DiaryBlock(text: rich.string, rtf: data)
+        let runs = try XCTUnwrap(JournalTypography.styles(rich))
+        XCTAssertNil(runs.first?.size)
+        let block = DiaryBlock(text: rich.string, styles: runs)
         XCTAssertEqual(DiaryComposer.pageLayout([Passage(blocks: [block])], editing: false).bodySize, 16.5)
         for size: CGFloat in [17.5, 16.5] {
             let read = JournalTypography.render(block, bodySize: size)
@@ -162,13 +249,77 @@ final class ComposerTests: XCTestCase {
         try check(view.textStorage, bold: false)
         _ = JournalTypography.format(.bold, in: view.textStorage, selection: digits, style: JournalTypography())
         try check(view.textStorage, bold: true)
-        let block = DiaryBlock(text: text, rtf: try XCTUnwrap(JournalTypography.encoded(view.textStorage)))
+        let block = DiaryBlock(text: text, styles: try XCTUnwrap(JournalTypography.styles(view.textStorage)))
         let reader = InkEditor(block: block, passageID: editor.passageID, editing: false,
                                requested: false, cursor: InkCursor()) { _ in }
         let reopened = UITextView()
         let delegate = reader.makeCoordinator()
         delegate.update(reader, view: reopened)
         try check(reopened.textStorage, bold: true)
+    }
+
+    @MainActor func testClearingStylesThenUndoAndPastingUntaggedText() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        let previous = scene.keyWindow
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; previous?.makeKey() }
+        let view = InkTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 200))
+        window.rootViewController?.view.addSubview(view)
+        let runs = [TextRun(start: 1, length: 2, tone: .celadon, italic: true)]
+        var saved = DiaryBlock(text: "风13雨", styles: runs)
+        let editor = InkEditor(block: saved, passageID: UUID(), editing: true,
+                               requested: false, cursor: InkCursor()) { saved = $0 }
+        let coordinator = editor.makeCoordinator()
+        view.delegate = coordinator
+        coordinator.update(editor, view: view)
+        XCTAssertTrue(view.becomeFirstResponder())
+        let undo = try XCTUnwrap(view.undoManager)
+        view.selectedRange = NSRange(location: 1, length: 2)
+        view.deleteBackward()
+        XCTAssertEqual(saved.text, "风雨")
+        XCTAssertNil(saved.styles)
+        XCTAssertFalse(JournalTypography.needsStyles(in: view.textStorage, range: NSRange(location: 0, length: 2)))
+        undo.undo()
+        XCTAssertEqual(saved.text, "风13雨")
+        XCTAssertEqual(saved.styles, runs)
+        undo.redo()
+        XCTAssertEqual(saved.text, "风雨")
+        XCTAssertNil(saved.styles)
+        let pasted = NSAttributedString(string: "🌙\n晨光", attributes: [
+            .font: UIFont.boldSystemFont(ofSize: 18), .foregroundColor: InkTone.mist.storedColor
+        ])
+        view.textStorage.insert(pasted, at: 1)
+        coordinator.textViewDidChange(view)
+        XCTAssertEqual(saved.text, "风🌙\n晨光雨")
+        XCTAssertEqual(saved.styles, [TextRun(start: 1, length: pasted.length, size: 18, tone: .mist, bold: true)])
+    }
+
+    @MainActor func testEmptyStyledParagraphSurvivesCompositionAndCanReturnToPlainText() throws {
+        var saved = DiaryBlock()
+        let cursor = InkCursor()
+        let editor = InkEditor(block: saved, passageID: UUID(), editing: true,
+                               requested: false, cursor: cursor) { saved = $0 }
+        let coordinator = editor.makeCoordinator()
+        let view = InkTextView()
+        coordinator.update(editor, view: view)
+        coordinator.textViewDidBeginEditing(view)
+        coordinator.apply(.tone(.celadon))
+        view.setMarkedText("jin", selectedRange: NSRange(location: 3, length: 0))
+        coordinator.textViewDidChange(view)
+        XCTAssertTrue(saved.text.isEmpty)
+        view.setMarkedText("今", selectedRange: NSRange(location: 1, length: 0))
+        view.unmarkText()
+        view.insertText("天23度")
+        coordinator.textViewDidChange(view)
+        XCTAssertEqual(saved.text, "今天23度")
+        XCTAssertEqual(saved.styles, [TextRun(start: 0, length: 5, tone: .celadon)])
+        coordinator.apply(.tone(.ivory))
+        XCTAssertNil(saved.styles)
+        view.insertText("风")
+        coordinator.textViewDidChange(view)
+        XCTAssertNil(saved.styles)
     }
 
     @MainActor func testParagraphShapeAndFormattingSurviveSaveAndMediaSplit() async throws {
@@ -187,7 +338,7 @@ final class ComposerTests: XCTestCase {
         }
         _ = JournalTypography.format(.paragraph(.title), in: rich, selection: NSRange(location: 1, length: 0),
                                     style: JournalTypography())
-        text.rtf = try XCTUnwrap(JournalTypography.encoded(rich))
+        text.styles = try XCTUnwrap(JournalTypography.styles(rich))
         let time = Date(timeIntervalSince1970: 1000)
         passage.replaceText(text, at: time)
         let point = InsertionPoint(passageID: passage.id, blockID: text.id, offset: selection.location)
@@ -496,6 +647,17 @@ final class ComposerTests: XCTestCase {
             let deck = DiaryPlayback()
             released = deck
             defer { deck.stop() }
+            let damaged = MediaFile(name: "损坏.m4a")
+            try vault.save(Data(repeating: 0xff, count: 128), as: damaged)
+            for _ in 0..<3 {
+                do {
+                    try await deck.toggle(damaged, in: vault, fraction: 0)
+                    XCTFail("不能播放损坏的录音")
+                } catch is CancellationError { XCTFail("损坏应明确报告") } catch { }
+                XCTAssertNil(deck.fileID)
+                XCTAssertEqual(deck.cachedBufferBytes, 0)
+                XCTAssertFalse(deck.canPause)
+            }
             try await deck.toggle(clip, in: vault, fraction: 0.10)
             XCTAssertEqual(deck.fileID, clip.id)
             XCTAssertTrue(deck.playing)
@@ -615,7 +777,7 @@ final class ComposerTests: XCTestCase {
         view.insertText("月明")
         coordinator.textViewDidChange(view)
         XCTAssertEqual(saved.text, "初雪\n窗外\n远山\n　　归来\n　　月明")
-        XCTAssertNotNil(saved.rtf)
+        XCTAssertNotNil(saved.styles)
         for size: CGFloat in [16.5, 24] {
             let body = JournalTypography.render(saved, bodySize: size)
             for (word, indent) in [("初雪", true), ("窗外", true), ("远山", false), ("归来", false), ("月明", false)] {
@@ -662,7 +824,7 @@ final class ComposerTests: XCTestCase {
         let span = NSRange(location: 0, length: 1)
         let style = JournalTypography(rich.attributes(at: 0, effectiveRange: nil))
         _ = JournalTypography.format(.bold, in: rich, selection: span, style: style)
-        let updated = DiaryBlock(text: block.text, rtf: JournalTypography.encoded(rich))
+        let updated = DiaryBlock(text: block.text, styles: JournalTypography.styles(rich))
         let read = JournalTypography.render(updated)
         for i in [0, 2] {
             let run = JournalTypography(read.attributes(at: i, effectiveRange: nil))

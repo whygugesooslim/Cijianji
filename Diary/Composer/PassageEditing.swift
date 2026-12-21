@@ -48,8 +48,8 @@ extension Passage {
 
     mutating func replaceText(_ text: DiaryBlock, at time: Date) {
         guard let index = blocks.firstIndex(where: { $0.id == text.id && $0.kind == text.kind }) else { return }
-        if text.kind == .photo {
-            // A late keyboard callback must never put back a moved or removed photo.
+        if text.supportsCaption {
+            // A late keyboard callback must never restore moved or removed assets.
             blocks[index].text = text.text
             return
         }
@@ -74,14 +74,15 @@ extension Passage {
         func text(_ start: Int, _ count: Int, id: UUID = UUID()) -> DiaryBlock {
             let fragment = content.attributedSubstring(from: NSRange(location: start, length: count))
             return DiaryBlock(id: id, text: fragment.string,
-                              rtf: original.rtf == nil ? nil : JournalTypography.encoded(fragment))
+                              styles: original.hasFormatting ? JournalTypography.styles(fragment) : nil)
         }
 
         var position = index
         // A caption temporarily separates a batch from the next one. Keep its
         // empty insertion point so clearing the caption can rejoin the photos.
         // Adjacent photo blocks without this gap represent an explicit split.
-        let afterCaption = item.kind == .photo && index > 0 && !blocks[index - 1].caption.isEmpty
+        let afterCaption = item.kind == .photo && index > 0 && blocks[index - 1].kind == .photo
+            && !blocks[index - 1].caption.isEmpty
         if split > 0 || afterCaption {
             blocks.insert(text(0, split, id: original.id), at: position)
             position += 1
@@ -168,10 +169,11 @@ extension Passage {
             }
             if i > 0 && i < blocks.count && blocks[i - 1].kind == .text && blocks[i].kind == .text {
                 let following = blocks.remove(at: i)
-                if blocks[i - 1].rtf != nil || following.rtf != nil {
+                if blocks[i - 1].hasFormatting || following.hasFormatting {
                     let merged = NSMutableAttributedString(attributedString: JournalTypography.render(blocks[i - 1]))
                     merged.append(JournalTypography.render(following))
-                    blocks[i - 1].rtf = JournalTypography.encoded(merged)
+                    blocks[i - 1].styles = JournalTypography.styles(merged)
+                    blocks[i - 1].legacyRTF = nil
                 }
                 blocks[i - 1].text += following.text
                 return blocks[i - 1].id

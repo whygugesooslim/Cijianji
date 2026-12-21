@@ -8,7 +8,7 @@ python3 unpack_diary.py 日记.diary --verify
 python3 unpack_diary.py 日记.diary --output 我的日记 --json
 ```
 
-在隐藏输入提示中填恢复密钥或原备份密码，勿写在命令行里。旧文件需要当时的密钥或密码。新文件实测可用此间集 1.7.0、1.8.3 的读取器打开，旧版密码框须输入全部 32 位大写字符，去掉空格和横线。第一条读取命令不写文件。第二条需要一个不存在的目标目录，会在同一磁盘暂存明文，成功后整体移入。请在可信的本机目录操作，留足解包空间。每篇为 YYYY-MM-DD.md，原件按标识保存在 media/。整个目录可一起移动。Markdown 用相对路径嵌入照片、手绘并链接录音，图注跟随图片。HEIC 等格式另附「打开原件」链接，显示不了时可直接打开同一个文件。可省略 --json。journal.json 版本 1 按 days 数组保留日记顺序、原始时间数值、时差、图注、RTF 和封存信息，另附 localTime、manualSeal 和附件相对路径 path，省略合并用的删除、恢复和身份集合。
+在隐藏输入提示中填恢复密钥或原备份密码，勿写在命令行里。旧文件需要当时的密钥或密码。旧版密码框须输入全部 32 位大写字符，去掉空格和横线。第一条读取命令不写文件。第二条需要一个不存在的目标目录，会在同一磁盘暂存明文，成功后整体移入。请在可信的本机目录操作，留足解包空间。每篇为 YYYY-MM-DD.md，原件按标识保存在 media/。整个目录可一起移动。Markdown 用相对路径嵌入照片、手绘并链接录音，图注跟随图片。HEIC 等格式另附「打开原件」链接。可省略 --json。journal.json 版本 1 按 days 数组保留日记顺序、原始时间数值、时差、图注、样式和封存信息，另附 localTime、manualSeal 和附件相对路径 path，省略合并用的删除、恢复和身份集合。
 
 ## 字节布局
 
@@ -33,6 +33,16 @@ python3 unpack_diary.py 日记.diary --output 我的日记 --json
 
 ## 日记结构
 
-离线导出只识别此间集写入的部分 RTF 标记。解析文字与原文逐字相同时，按天标题下保留标题、小标题、粗体、斜体和删除线。遇到不支持的格式、超过 4 MiB 的单块富文本或文字不符时，仍导出原文。下划线、颜色及字号等以可选 journal.json 中的原始 RTF 为准。只读验证跳过样式转换。
+从 1.12.1 起，新写的正文块只在 text 里保存原文。可选 styles 按起点升序记录不重叠的非默认样式。start 从零开始，length 为正，单位均为 UTF-16 码元，不能拆分代理对。下面的范围只标记「雨」，即使前面有表情也不偏移。
+
+```json
+{"text":"🌙雨","styles":[{"start":2,"length":1,"underline":true,"tone":"gold","size":18}]}
+```
+
+每个范围独立。paragraph 可取 body、subhead、title，默认正文。size 为 12 到 30 点，省略时分别按正文、19、23 点显示。正文书写为 16.5 点，阅读时可随篇幅放大。flush 为真时正文取消首行缩进。bold、italic、underline、strike 分别表示粗体、斜体、下划线、删除线，默认均为假。tone 可取 ivory、gold、mist、celadon、apricot、silver，默认 ivory。没有样式的区域按默认正文显示。
+
+同一文字块的 styles 与旧版 Base64 字段 rtf 互斥。实测 1.12.0 的读取器可打开 1.12.1 备份，读取正文、日期和封存状态，回存时会丢失新样式。多台设备请先一起升级。1.12.1 仍能读取原备份，旧块未改动时保留原始数据。
+
+离线工具仅在旧 RTF 解析结果与 text 逐字相同时采用识别出的样式。旧 RTF 超过 4 MiB 或无法核准时导出原文。Markdown 用标题和强调标记，另用行内 HTML 表示下划线、墨色、字号及容易与标点混淆的强调。显示取决于阅读器。使用 --json 可取得完整样式参数和原始旧块。
 
 day 为公历 YYYY-MM-DD。段落 beganAt、modifiedAt 和封存时间 sealedAt 为从 2001-01-01 00:00:00 UTC 起的秒数，可含小数。offsetSeconds 为落笔时当地相对 UTC 的秒差。dateOnly 为真时只显示日期。含 fixedIDs 表示主动封存。removals 和 restored 为交替的 UUID 和时间数组。段落依次保留 city、place 和有序 blocks。kind 取 text、photo、drawing 或 audio，text 也存放图注，rtf 为 Base64。附件含 id、name、width、height、duration 和 waveform。原件保持原始字节。工具不加载媒体内容，不执行嵌入对象或外部链接。

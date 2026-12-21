@@ -18,18 +18,71 @@ struct MediaFile: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+// Stable interchange names. Font choices and the two appearance palettes belong to the UI.
+enum InkTone: String, Codable, CaseIterable, Sendable {
+    case ivory, gold, mist, celadon, apricot, silver
+}
+
+enum InkParagraph: String, Codable, CaseIterable, Sendable {
+    case body, subhead, title
+}
+
+/// A sparse override on the original text, measured in UTF-16 code units.
+/// Each range is independent, so unstyled gaps need no record.
+struct TextRun: Codable, Equatable, Sendable {
+    var start: Int
+    var length: Int
+    var paragraph: InkParagraph?
+    var size: CGFloat?
+    var tone: InkTone?
+    var bold: Bool?
+    var italic: Bool?
+    var underline: Bool?
+    var strike: Bool?
+    var flush: Bool?
+}
+
 struct DiaryBlock: Identifiable, Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable { case text, photo, audio, drawing }
     var id = UUID()
     var kind: Kind = .text
     var text = ""
-    var rtf: Data? = nil
+    var styles: [TextRun]? = nil
+    // Preserve original bytes on untouched blocks, including sealed entries.
+    var legacyRTF: Data? = nil
     var assets: [MediaFile] = []
 
-    // A photo block owns one plain caption, whether it holds one image or a
-    // whole mosaic. Its text travels with the same block through sync and backup.
+    enum CodingKeys: String, CodingKey {
+        case id, kind, text, styles, legacyRTF = "rtf", assets
+    }
+
+    var hasFormatting: Bool { styles != nil || legacyRTF != nil }
+
+    // Check before creating any NSRange. An out-of-bounds range or half an
+    // emoji must never reach TextKit. Subtract before adding untrusted lengths.
+    var validStyles: [TextRun]? {
+        guard let styles, kind == .text, legacyRTF == nil else { return nil }
+        let source = text as NSString
+        func boundary(_ index: Int) -> Bool {
+            index == source.length || !(0xDC00...0xDFFF).contains(source.character(at: index))
+        }
+        var end = 0
+        for run in styles {
+            guard run.start >= end, run.start <= source.length, run.length > 0,
+                  run.length <= source.length - run.start, boundary(run.start) else { return nil }
+            end = run.start + run.length
+            guard boundary(end) else { return nil }
+            if let size = run.size, !(12...30).contains(size) { return nil }
+        }
+        return styles
+    }
+
+    // A drawing, a single photo and a whole mosaic each own one plain caption.
+    // Its text travels with the block through edits, sync and backup.
+    var supportsCaption: Bool { kind == .photo || kind == .drawing }
+
     var caption: String {
-        kind == .photo ? text.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        supportsCaption ? text.trimmingCharacters(in: .whitespacesAndNewlines) : ""
     }
 
     var canGroupPhotos: Bool { kind == .photo && caption.isEmpty }

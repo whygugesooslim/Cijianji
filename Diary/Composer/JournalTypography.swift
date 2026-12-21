@@ -48,10 +48,18 @@ enum JournalFace: String, CaseIterable {
     }
 }
 
-enum InkTone: String, CaseIterable, Identifiable {
-    case ivory = "月白", gold = "淡金", mist = "雾蓝", celadon = "青瓷", apricot = "杏红", silver = "银灰"
-
+extension InkTone: Identifiable {
     var id: Self { self }
+    var label: String {
+        switch self {
+        case .ivory: "月白"
+        case .gold: "淡金"
+        case .mist: "雾蓝"
+        case .celadon: "青瓷"
+        case .apricot: "杏红"
+        case .silver: "银灰"
+        }
+    }
 
     private static let palette: [Self: UIColor] = [
         .ivory: WritingInk.pair(0x302e2a, 0.93, 0.92, 0.89),
@@ -69,10 +77,16 @@ enum InkTone: String, CaseIterable, Identifiable {
     }
 }
 
-enum InkParagraph: String, CaseIterable {
-    case body = "正文", subhead = "小标题", title = "标题"
+extension InkParagraph {
+    var label: String {
+        switch self {
+        case .body: "正文"
+        case .subhead: "小标题"
+        case .title: "标题"
+        }
+    }
 
-    // Keep the original RTF reference size for backups, syncing and print.
+    // The old RTF body size is also the reference unit for print.
     static let storedBodySize: CGFloat = 15.5
 
     static func isHeading(_ style: NSParagraphStyle) -> Bool {
@@ -88,12 +102,21 @@ enum InkParagraph: String, CaseIterable {
     }
 }
 
+extension TextRun {
+    // Only the default body size follows the page's reading or print scale.
+    var authoredSize: CGFloat? {
+        if let size { return size }
+        guard let paragraph, paragraph != .body else { return nil }
+        return paragraph.size
+    }
+}
+
 enum InkAction {
     case bold, italic, underline, strike, scale(CGFloat), tone(InkTone), paragraph(InkParagraph)
 }
 
 @MainActor
-struct JournalTypography: Equatable {
+struct JournalTypography: Hashable {
     typealias Attributes = [NSAttributedString.Key: Any]
 
     var paragraph: InkParagraph = .body
@@ -107,7 +130,17 @@ struct JournalTypography: Equatable {
 
     init() {}
 
+    // Only the live attributed text carries this value. Font substitutions,
+    // resolved colours and TextKit decorations are not edits to the diary.
+    private static let styleKey = NSAttributedString.Key("DiaryStyle")
+    private static let headingKey = NSAttributedString.Key("DiaryHeading")
+
     init(_ attributes: Attributes) {
+        if let style = attributes[Self.styleKey] as? Self {
+            self = style
+            return
+        }
+        // Untagged pasted text and old RTF have only presentation attributes.
         let font = attributes[.font] as? UIFont
         if let font {
             size = min(30, max(12, font.pointSize))
@@ -116,7 +149,10 @@ struct JournalTypography: Equatable {
             italic = traits.contains(.traitItalic) || (attributes[.obliqueness] as? NSNumber)?.doubleValue ?? 0 > 0
         }
         if let style = attributes[.paragraphStyle] as? NSParagraphStyle {
-            if InkParagraph.isHeading(style) { paragraph = size >= 21 ? .title : .subhead }
+            if InkParagraph.isHeading(style) {
+                let role = (attributes[Self.headingKey] as? String).flatMap(InkParagraph.init(rawValue:))
+                paragraph = role ?? (size >= 21 ? .title : .subhead)
+            }
             else { indented = style.firstLineHeadIndent >= 1 }
         }
         underlined = (attributes[.underlineStyle] as? NSNumber)?.intValue ?? 0 != 0
@@ -144,12 +180,16 @@ struct JournalTypography: Equatable {
 
     private static let numberFace = "Palatino-Roman"
 
-    // The iOS Georgia face has no lining figures. Only replace the numeric runs.
-    // A letter typed immediately after a digit can inherit the digit's font.
+    // All body faces share lining figures. A letter typed immediately after
+    // a digit can inherit its font. Keep the authored style in either case.
     static func alignFigures(in storage: NSTextStorage, range: NSRange) {
         storage.enumerateAttributes(in: range, options: .longestEffectiveRangeNotRequired) { attrs, run, _ in
             guard let current = attrs[.font] as? UIFont else { return }
             let inherited = current.familyName == "Palatino"
+            if run.length == 1 {
+                let digit = (48...57).contains(storage.mutableString.character(at: run.location))
+                if digit == inherited { return }
+            }
             let part = storage.mutableString.substring(with: run)
             let changes = part.ranges(of: inherited ? /[^0-9]+/ : /[0-9]+/)
             guard !changes.isEmpty else { return }
@@ -219,8 +259,15 @@ struct JournalTypography: Equatable {
         var result = fontAttributes(JournalFace.current.font(size))
         result[.paragraphStyle] = style
         result[.foregroundColor] = tone.color
+        if paragraph != .body { result[Self.headingKey] = paragraph.rawValue }
         if underlined { result[.underlineStyle] = NSUnderlineStyle.single.rawValue }
         if struck { result[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+        return result
+    }
+
+    var writingAttributes: Attributes {
+        var result = attributes
+        result[Self.styleKey] = self
         return result
     }
 
@@ -241,9 +288,9 @@ struct JournalTypography: Equatable {
 
     // The diary owns screen and print scaling. Match the source and target
     // so UIKit reads the stored points even for RTF written on a Mac.
-    nonisolated static func richText(_ block: DiaryBlock) -> NSAttributedString? {
+    nonisolated static func legacyText(_ block: DiaryBlock) -> NSAttributedString? {
         let scale = NSTextScalingType.standard.rawValue
-        guard let data = block.rtf,
+        guard block.styles == nil, let data = block.legacyRTF,
               let rich = try? NSAttributedString(data: data,
                     options: [.documentType: NSAttributedString.DocumentType.rtf,
                               .sourceTextScaling: scale, .targetTextScaling: scale], documentAttributes: nil),
@@ -253,55 +300,113 @@ struct JournalTypography: Equatable {
 
     // Enlarging a short note must not make its heading or a hand-enlarged word look smaller.
     static func readingLimit(_ block: DiaryBlock) -> CGFloat {
-        guard let rich = richText(block) else { return 24 }
         var limit: CGFloat = 24
-        rich.enumerateAttribute(.font, in: NSRange(location: 0, length: rich.length)) { value, _, _ in
-            if let size = (value as? UIFont)?.pointSize, size > InkParagraph.storedBodySize {
-                limit = min(limit, max(InkParagraph.body.size, size - 1))
+        func include(_ size: CGFloat?) {
+            guard let size, size > InkParagraph.storedBodySize else { return }
+            limit = min(limit, max(InkParagraph.body.size, size - 1))
+        }
+        if let runs = block.validStyles {
+            for run in runs { include(run.authoredSize) }
+        } else if let rich = legacyText(block) {
+            rich.enumerateAttribute(.font, in: NSRange(location: 0, length: rich.length)) { value, _, _ in
+                include((value as? UIFont)?.pointSize)
             }
         }
         return limit
     }
 
     static func render(_ block: DiaryBlock, bodySize: CGFloat = InkParagraph.body.size) -> NSAttributedString {
-        if block.kind == .photo {
+        if block.supportsCaption {
             return NSAttributedString(string: block.text, attributes: captionAttributes(bodySize: bodySize))
         }
-        guard let rich = richText(block) else {
-            var body = Self()
-            body.size = bodySize
-            return NSAttributedString(string: block.text, attributes: body.attributes)
-        }
-        // Retain only the formatting supported by this diary, including after an import.
-        let result = NSMutableAttributedString(string: block.text)
-        rich.enumerateAttributes(in: NSRange(location: 0, length: rich.length)) { attrs, range, _ in
-            var run = Self(attrs)
-            if run.paragraph == .body, run.size == InkParagraph.storedBodySize { run.size = bodySize }
-            result.setAttributes(run.attributes, range: range)
+        var body = Self()
+        body.size = bodySize
+        guard block.hasFormatting else { return NSAttributedString(string: block.text, attributes: body.writingAttributes) }
+        let result = NSMutableAttributedString(string: block.text, attributes: body.writingAttributes)
+        if let runs = block.validStyles {
+            for run in runs {
+                var style = body
+                style.paragraph = run.paragraph ?? .body
+                style.indented = run.flush != true
+                style.size = run.authoredSize ?? bodySize
+                style.tone = run.tone ?? .ivory
+                style.bold = run.bold == true
+                style.italic = run.italic == true
+                style.underlined = run.underline == true
+                style.struck = run.strike == true
+                result.setAttributes(style.writingAttributes, range: NSRange(location: run.start, length: run.length))
+            }
+        } else if let rich = legacyText(block) {
+            rich.enumerateAttributes(in: NSRange(location: 0, length: rich.length)) { attrs, range, _ in
+                var run = Self(attrs)
+                if run.paragraph == .body, run.size == InkParagraph.storedBodySize { run.size = bodySize }
+                result.setAttributes(run.writingAttributes, range: range)
+            }
         }
         return result
     }
 
-    static func encoded(_ rich: NSAttributedString) -> Data? {
-        guard rich.length > 0 else { return nil }
-        let range = NSRange(location: 0, length: rich.length)
-        // Store the writer's emphasis, not this device's choice of reading font.
-        let output = NSMutableAttributedString(attributedString: rich)
-        rich.enumerateAttributes(in: range) { attrs, span, _ in
-            let style = Self(attrs)
-            let normal = style.paragraph == .body && style.size == InkParagraph.body.size
-            let base = UIFont.systemFont(ofSize: normal ? InkParagraph.storedBodySize : style.size)
-            output.addAttribute(.font, value: styled(base, traits: style.traits), range: span)
-            if let color = attrs[.foregroundColor] as? UIColor {
-                let source = rgb(color)
-                if samples.contains(where: { $0.1 == source }) {
-                    output.addAttribute(.foregroundColor, value: style.tone.storedColor, range: span)
+    // Ask for the longest range of just the authored value. Only unmarked
+    // portions (e.g. an external paste) require inspecting individual fonts.
+    static func enumerateStyles(in text: NSAttributedString, range: NSRange,
+                                _ visit: (Self, NSRange) -> Void) {
+        text.enumerateAttribute(styleKey, in: range) { value, span, _ in
+            if let style = value as? Self {
+                visit(style, span)
+            } else {
+                text.enumerateAttributes(in: span, options: .longestEffectiveRangeNotRequired) { attrs, run, _ in
+                    visit(Self(attrs), run)
                 }
             }
         }
-        output.removeAttribute(.strokeWidth, range: range)
-        output.removeAttribute(.obliqueness, range: range)
-        return try? output.data(from: range, documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+    }
+
+    static func needsStyles(in text: NSAttributedString, range: NSRange) -> Bool {
+        var needed = false
+        text.enumerateAttribute(styleKey, in: range, options: .longestEffectiveRangeNotRequired) { value, _, stop in
+            if value as? Self != Self() { needed = true; stop.pointee = true }
+        }
+        return needed
+    }
+
+    static func removeIndent(in text: NSTextStorage, range: NSRange, typing: inout Attributes,
+                             paragraph: NSParagraphStyle) {
+        var first = Self(typing)
+        first.indented = false
+        typing[styleKey] = first
+        typing[.paragraphStyle] = paragraph
+        guard range.length > 0 else { return }
+        text.beginEditing()
+        enumerateStyles(in: text, range: range) { style, span in
+            var updated = style
+            updated.indented = false
+            text.addAttribute(styleKey, value: updated, range: span)
+        }
+        text.addAttribute(.paragraphStyle, value: paragraph, range: range)
+        text.endEditing()
+    }
+
+    static func styles(_ rich: NSAttributedString) -> [TextRun]? {
+        guard rich.length > 0 else { return nil }
+        var runs = [TextRun]()
+        var prior: Self?
+        let range = NSRange(location: 0, length: rich.length)
+        enumerateStyles(in: rich, range: range) { style, span in
+            guard style != Self() else { prior = nil; return }
+            if style == prior {
+                runs[runs.count - 1].length += span.length
+                return
+            }
+            prior = style
+            runs.append(TextRun(start: span.location, length: span.length,
+                                paragraph: style.paragraph == .body ? nil : style.paragraph,
+                                size: style.size == style.paragraph.size ? nil : style.size,
+                                tone: style.tone == .ivory ? nil : style.tone,
+                                bold: style.bold ? true : nil, italic: style.italic ? true : nil,
+                                underline: style.underlined ? true : nil, strike: style.struck ? true : nil,
+                                flush: style.indented ? nil : true))
+        }
+        return runs.isEmpty ? nil : runs
     }
 
     // A collapsed selection edits the current paragraph. Empty paragraphs remember the typing style.
@@ -318,10 +423,10 @@ struct JournalTypography: Equatable {
         next.apply(action, reference: style)
         if target.length > 0 {
             rich.beginEditing()
-            rich.enumerateAttributes(in: target, options: .longestEffectiveRangeNotRequired) { attrs, range, _ in
-                var run = Self(attrs)
+            enumerateStyles(in: rich, range: target) { original, range in
+                var run = original
                 run.apply(action, reference: style)
-                rich.setAttributes(run.attributes, range: range)
+                rich.setAttributes(run.writingAttributes, range: range)
             }
             rich.endEditing()
         }
@@ -367,7 +472,7 @@ struct InkColorPicker: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel(tone.rawValue)
+                .accessibilityLabel(tone.label)
                 .accessibilityIdentifier("ink." + String(describing: tone))
                 .accessibilityAddTraits(tone == selected ? .isSelected : [])
             }
@@ -382,7 +487,7 @@ struct InkPalette: View {
     var body: some View {
         VStack(spacing: 3) {
             GlassSegments(name: "段落样式", options: InkParagraph.allCases, selected: style.paragraph,
-                          title: \.rawValue) { change(.paragraph($0)) }
+                          title: \.label) { change(.paragraph($0)) }
                 .fontDesign(.serif)
             HStack(spacing: 0) {
                 InkButton(name: "加粗", symbol: "bold", selected: style.bold) { change(.bold) }

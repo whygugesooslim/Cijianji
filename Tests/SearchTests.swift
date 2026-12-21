@@ -7,6 +7,41 @@ final class SearchTests: XCTestCase {
         String(hit.excerpt.enumerated().compactMap { hit.highlighted.contains($0.offset) ? $0.element : nil })
     }
 
+    func testMixedWordsMatchTheUnfilteredSearchIncludingComplexSpelling() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try JournalDatabase(folder: root)
+        let days = (0..<6).map { Day(Sample.midday - Double($0) * 86_400, zone: .gmt) }
+        let samples = ["b站 iPhone拍照 2026年3月 5公里 Cafe馆 洗了个脚",
+                       "B 站 iPhone去拍照 2026过年 Café馆", "B站 Cafe\u{301}馆 𠀀野外",
+                       "洗脚 100%_天 🚶‍♀️走了5公里", "Ｂ站 2026年", "B站 3月"]
+        for (i, text) in samples.enumerated() {
+            var passage = Sample.note(text)
+            passage.city = "京都"
+            passage.blocks.append(DiaryBlock(kind: .photo, text: "第3站", assets: [MediaFile(name: "a.jpg")]))
+            var entry = JournalEntry(day: days[i], passages: [passage])
+            if i == 2 { entry.seal(at: Sample.midday); entry.late = [Sample.note("加班2次")] }
+            try db.put(entry, draft: i == 5)
+        }
+        XCTAssertEqual(try db.matches("B站").map(\.id), [days[0], days[2], days[5]])
+        XCTAssertEqual(try db.matches("IPHONE拍照").map(marked), ["iPhone拍照"])
+        XCTAssertEqual(try db.matches("Café馆").map(\.id), Array(days.prefix(3)))
+        let inputs = ["B站", "“b站”", "3月 京都 -加班2次", "2026年 第3站", "5公里", "Café馆",
+                      "CAFE馆", "Cafe\u{301}馆", "𠀀野外", "100%_天", "洗\u{FE00}脚", "洗脚", "🚶‍♀️走",
+                      "B站 -加班2次", "-B站", "第3站 京都 b站 3月 2026年", "iPhone拍照 B站"]
+        func results() throws -> [[String]] {
+            try inputs.map { input in
+                try db.matches(input, media: .photo, dates: days[5]...days[0]).map {
+                    "\($0.id)|\($0.late)|\($0.excerpt)|\(marked($0))"
+                }
+            }
+        }
+        let filtered = try results()
+        // Force all indexed rows through the Unicode matcher, bypassing both fast paths.
+        try db.execute("UPDATE search_text SET simple=0")
+        XCTAssertEqual(try results(), filtered)
+    }
+
     func testIntersectionIsPerDayAndExclusionsVetoLateBeforeTheFirstBatch() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -95,6 +130,48 @@ final class SearchTests: XCTestCase {
         try check()
         XCTAssertFalse(try db.indexBatch())
         try check()
+    }
+
+    func testMediaPreviewsFollowTheRightCaptionAcrossUpgradeAndEdits() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let day = Day(Sample.midday)
+        let plain = DiaryBlock(kind: .photo, text: " \n ", assets: [MediaFile(name: "a.jpg")])
+        let sketch = DiaryBlock(kind: .drawing, text: "  码头速写 ", assets: [MediaFile(name: "a.png")])
+        let group = DiaryBlock(kind: .photo, text: "  风起\n归帆 ", assets: [MediaFile(name: "b.jpg"), MediaFile(name: "c.jpg")])
+        var entry = JournalEntry(day: day, passages: [Passage(blocks: [DiaryBlock(text: "靠岸"), plain, sketch])])
+        entry.seal(at: Sample.midday)
+        entry.late = [Passage(blocks: [group])]
+        let previous = try JournalDatabase(folder: root)
+        try previous.put(entry, dirty: false)
+        try previous.execute("DROP TRIGGER forget_caption; DROP TABLE search_caption")
+        previous.close()
+        let db = try JournalDatabase(folder: root)
+        func check(_ line: UInt = #line) throws {
+            let photos = try db.matches("", media: .photo, dates: day...day)
+            XCTAssertEqual(photos.map(\.excerpt), ["风起 归帆"], line: line)
+            XCTAssertEqual(photos.map(\.late), [true], line: line)
+            let drawings = try db.matches("-离岸", media: .drawing)
+            XCTAssertEqual(drawings.map(\.excerpt), ["码头速写"], line: line)
+            XCTAssertEqual(drawings.map(\.late), [false], line: line)
+            XCTAssertTrue(try db.matches("-归帆", media: .drawing).isEmpty, line: line)
+            XCTAssertEqual(try db.matches("靠岸", media: .photo).map(marked), ["靠岸"], line: line)
+        }
+        try check()
+        XCTAssertFalse(try db.indexBatch())
+        try check()
+        XCTAssertEqual(try db.entry(day), entry)
+        XCTAssertTrue(try db.days(changedOnly: true).isEmpty)
+        XCTAssertEqual(try db.query("SELECT 1 FROM search_caption"), 2)
+        entry.late = []
+        entry.passages[0].blocks[2].text = "桥"
+        try db.put(entry, draft: true)
+        XCTAssertEqual(try db.query("SELECT 1 FROM search_caption"), 0)
+        XCTAssertEqual(try db.matches("", media: .drawing).map(\.excerpt), ["桥"])
+        try db.finishIndex(entry)
+        XCTAssertEqual(try db.matches("", media: .photo).map(\.excerpt), ["照片"])
+        XCTAssertEqual(try db.matches("", media: .drawing).map(\.excerpt), ["桥"])
+        XCTAssertTrue(try db.matches("速写").isEmpty)
     }
 
     func testDatesCutOffOtherDaysBeforeReadingUnindexedEntries() throws {

@@ -29,8 +29,13 @@ final class PDFTests: XCTestCase {
         let lineData = try line.data(from: NSRange(location: 0, length: line.length),
                                      documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
         let next = Passage(beganAt: start.addingTimeInterval(86_400),
-                           blocks: [DiaryBlock(text: heading.string, rtf: data), DiaryBlock(text: "清晨坐车回家。"),
-                                    DiaryBlock(text: line.string, rtf: lineData)])
+                           blocks: [DiaryBlock(text: heading.string, legacyRTF: data), DiaryBlock(text: "清晨坐车回家。"),
+                                    DiaryBlock(text: line.string, legacyRTF: lineData),
+                                    DiaryBlock(text: "月光", styles: [TextRun(start: 0, length: 2, paragraph: .title,
+                                                                               tone: .gold, bold: true, underline: true)]),
+                                    DiaryBlock(text: "江边", styles: [TextRun(start: 0, length: 2, flush: true)]),
+                                    DiaryBlock(text: "远山", styles: [TextRun(start: 0, length: 2, size: 23)]),
+                                    DiaryBlock(text: "晚风", legacyRTF: Data([0xff]))])
         let entries = [JournalEntry(day: Day(start), passages: [part]),
                        JournalEntry(day: Day(start.addingTimeInterval(86_400)), passages: [next])]
         try DiaryPDF.write(count: entries.count, media: MediaVault(directory: root), to: file) { entries[$0] }
@@ -53,6 +58,14 @@ final class PDFTests: XCTestCase {
         XCTAssertGreaterThan(title.bounds(for: last).height, body.bounds(for: last).height * 1.2)
         let aligned = try XCTUnwrap(pdf.findString("窗前", withOptions: []).first)
         XCTAssertEqual(body.bounds(for: last).minX - aligned.bounds(for: last).minX, 23, accuracy: 2)
+        let newTitle = try XCTUnwrap(pdf.findString("月光", withOptions: []).first)
+        XCTAssertEqual(newTitle.bounds(for: last).height, title.bounds(for: last).height, accuracy: 1)
+        let newFlush = try XCTUnwrap(pdf.findString("江边", withOptions: []).first)
+        XCTAssertEqual(newFlush.bounds(for: last).minX, aligned.bounds(for: last).minX, accuracy: 1)
+        let large = try XCTUnwrap(pdf.findString("远山", withOptions: []).first)
+        XCTAssertEqual(large.bounds(for: last).minX - aligned.bounds(for: last).minX, 2 * 23 * 11.5 / 15.5, accuracy: 2)
+        let fallback = try XCTUnwrap(pdf.findString("晚风", withOptions: []).first)
+        XCTAssertEqual(fallback.bounds(for: last).minX, body.bounds(for: last).minX, accuracy: 1)
     }
 
     func testMediaPagesAndLateNotesRemainDistinct() throws {
@@ -70,7 +83,7 @@ final class PDFTests: XCTestCase {
             DiaryBlock(kind: .photo, text: "日暮的渡口", assets: photos), DiaryBlock(kind: .audio, assets: [sound])
         ])
         let late = Passage(beganAt: start.addingTimeInterval(10),
-                           blocks: [DiaryBlock(text: "路上画的"), DiaryBlock(kind: .drawing, assets: [sketch])])
+                           blocks: [DiaryBlock(text: "路上画的"), DiaryBlock(kind: .drawing, text: "岸边的树", assets: [sketch])])
         let item = JournalEntry(day: Day(start), passages: [original], sealedAt: start, late: [late])
         let progress = Progress(totalUnitCount: 2)
         try DiaryPDF.write(count: 1, media: vault, to: url, progress: progress) { _ in item }
@@ -88,6 +101,7 @@ final class PDFTests: XCTestCase {
         XCTAssertFalse(first.contains("路上画的"))
         XCTAssertTrue(last.contains("封存后"))
         XCTAssertTrue(last.contains("路上画的"))
+        XCTAssertTrue(last.contains("岸边的树"))
         let book = try XCTUnwrap(CGPDFDocument(url as CFURL))
         for page in 1...2 {
             let sheet = try XCTUnwrap(book.page(at: page))

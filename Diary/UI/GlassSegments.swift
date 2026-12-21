@@ -15,13 +15,16 @@ struct GlassSegments<Value: Hashable>: View {
     @GestureState private var sliding: CGFloat?
 
     private var dark: Bool { scheme == .dark }
+    private var glide: Animation? {
+        reduced || sliding != nil ? nil : .timingCurve(0.32, 0, 0.22, 1, duration: 0.32)
+    }
 
     var body: some View {
+        let index = options.firstIndex(of: selected) ?? 0
+        let position = sliding ?? CGFloat(index)
+        let highlighted = options[Int(position.rounded())]
         GeometryReader { box in
             let width = box.size.width / CGFloat(options.count)
-            let index = options.firstIndex(of: selected) ?? 0
-            let position = sliding ?? CGFloat(index)
-            let highlighted = options[Int(position.rounded())]
             HStack(spacing: 0) {
                 ForEach(options, id: \.self) { option in
                     Button { select(option) } label: {
@@ -30,7 +33,6 @@ struct GlassSegments<Value: Hashable>: View {
                             .lineLimit(1).minimumScaleFactor(0.78)
                             .foregroundStyle(highlighted == option ? WritingInk.gold : WritingInk.moon
                                 .opacity(contrast == .increased ? 1 : 0.72))
-                            .animation(reduced ? nil : .easeInOut(duration: 0.16), value: highlighted)
                             .frame(width: width, height: box.size.height)
                             .contentShape(Rectangle())
                     }
@@ -43,19 +45,21 @@ struct GlassSegments<Value: Hashable>: View {
                     .frame(width: width, height: 30)
                     .modifier(WritingGlass(shape: Capsule()))
                     .offset(x: position * width)
-                    .animation(reduced || sliding != nil ? nil :
-                        .timingCurve(0.25, 0.05, 0.22, 1, duration: 0.24), value: position)
                     .allowsHitTesting(false)
             }
             // A horizontal drag must cancel the button where the finger went down.
             .highPriorityGesture(slide(width: width))
         }
+        .animation(glide, value: position)
         .padding(.horizontal, 3)
         .frame(height: 44)
         .background {
             Capsule().fill(WritingInk.mist.opacity(dark ? 0.13 : 0.105))
                 .frame(height: 36)
         }
+        // The drawer can change height in the very same tap. Move the track,
+        // labels and glass as one before applying the local horizontal offset.
+        .geometryGroup()
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(name)

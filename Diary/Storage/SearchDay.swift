@@ -1,5 +1,30 @@
 import Foundation
 
+extension MediaFilter {
+    // Match the first annotated image of the requested kind, even if an
+    // earlier image was uncaptioned. The reader must open the same section.
+    func firstCaption(in entry: JournalEntry) -> (text: String, late: Bool)? {
+        let kind: DiaryBlock.Kind
+        switch self {
+        case .photo: kind = .photo
+        case .drawing: kind = .drawing
+        case .all, .audio: return nil
+        }
+        for late in [false, true] {
+            for passage in late ? entry.late : entry.passages {
+                for block in passage.blocks where block.kind == kind && !block.assets.isEmpty {
+                    let caption = block.caption
+                    if !caption.isEmpty {
+                        let text = caption.prefix(66).split(whereSeparator: \.isNewline).joined(separator: " ")
+                        return (text, late)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+}
+
 /// State for just the day under the SQLite cursor. Copy short snippets, never
 /// keep slices pointing at a full passage while looking for the other words.
 struct SearchDay {
@@ -12,12 +37,15 @@ struct SearchDay {
     private var fallback: (String, Bool)
     private var hasPreview = false
 
-    init(key: String, query: JournalQuery, media: MediaFilter, ordinary: Int, additional: Int) {
+    init(key: String, query: JournalQuery, media: MediaFilter, ordinary: Int, additional: Int,
+         caption: (String, Bool)? = nil) {
         self.key = key
         self.query = query
         self.media = media
         fragments = Array(repeating: nil, count: query.included.count)
-        if query.included.isEmpty {
+        if let caption {
+            fallback = caption
+        } else if query.included.isEmpty {
             let mask = ordinary != 0 ? ordinary : additional
             let kind = media == .all ? MediaFilter.allCases.first { $0.rawValue & mask != 0 } : media
             let late = media == .all ? ordinary == 0 && additional != 0 : ordinary & media.rawValue == 0

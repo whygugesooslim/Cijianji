@@ -866,9 +866,11 @@ private struct SearchPanel: View {
                     }
                 }
                 .padding(.horizontal, 22)
-                // Only the drawer travels. Never crossfade thousands of old
-                // rows through a new result or the empty-state message.
-                .transaction { $0.animation = nil }
+                // Let visible rows recede with an empty drawer. A replacement
+                // list or the anniversary row must never overlap old text.
+                .transaction { transaction in
+                    if showing || first != nil || lock.covered { transaction.animation = nil }
+                }
             }
             .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
             .clipped()

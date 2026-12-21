@@ -68,6 +68,23 @@ final class JournalDatabase {
               PRIMARY KEY(day DESC,part)
             );
             """)
+        if try query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_caption'") == 0 {
+            // Only photo and drawing days need the existing background indexer.
+            // Keep the original entries, their media references and sync state intact.
+            let images = MediaFilter.photo.rawValue | MediaFilter.drawing.rawValue
+            try transaction {
+                try execute("""
+                    CREATE TABLE search_caption(
+                      day TEXT NOT NULL, kind INTEGER NOT NULL, body TEXT NOT NULL, late INTEGER NOT NULL,
+                      PRIMARY KEY(day,kind)
+                    ) WITHOUT ROWID;
+                    CREATE TRIGGER forget_caption AFTER DELETE ON search_media BEGIN
+                      DELETE FROM search_caption WHERE day=OLD.day;
+                    END;
+                    DELETE FROM search_media WHERE (ordinary | additional) & \(images);
+                    """)
+            }
+        }
         // Older versions write INSERT OR REPLACE with exactly five values.
         // Keep that format, and invalidate derived data even when an older app writes.
         for (name, event, key) in [("insert", "INSERT", "NEW"), ("edit", "UPDATE OF entry,visible", "OLD"),
@@ -458,6 +475,12 @@ extension JournalDatabase {
         }
         let ordinary = MediaFilter.kinds(entry.passages)
         let additional = MediaFilter.kinds(entry.late)
+        for kind in [MediaFilter.photo, .drawing] where (ordinary | additional) & kind.rawValue != 0 {
+            if let caption = kind.firstCaption(in: entry) {
+                try query("INSERT INTO search_caption VALUES(?,\(kind.rawValue),?,\(caption.late ? 1 : 0))",
+                          key: key, text: caption.text)
+            }
+        }
         try query("INSERT INTO search_media VALUES(?,\(ordinary),\(additional))", key: key)
         // Older clients treat day_info as the search completion marker. Drafts
         // must keep it absent so they can rebuild the index after an interruption.
@@ -563,7 +586,8 @@ extension JournalDatabase {
                     guard key == entry.day.description else { throw JournalFailure.invalid }
                     let ordinary = MediaFilter.kinds(entry.passages), additional = MediaFilter.kinds(entry.late)
                     guard media == .all || (ordinary | additional) & media.rawValue != 0 else { return }
-                    active = SearchDay(key: key, query: search, media: media, ordinary: ordinary, additional: additional)
+                    active = SearchDay(key: key, query: search, media: media, ordinary: ordinary, additional: additional,
+                                       caption: statement.captions ? media.firstCaption(in: entry) : nil)
                     if !search.empty || media == .all {
                         parts: for (part, passage) in (entry.passages + entry.late).enumerated() {
                             try Task.checkCancellation()
@@ -581,8 +605,14 @@ extension JournalDatabase {
                 let size = Int(sqlite3_column_bytes(row, 2))
                 if let body, simple, single, !search.included[0].possibleMatch(body, size) { return }
                 if active == nil {
+                    var caption: (String, Bool)?
+                    if statement.captions, let text = sqlite3_column_text(row, 8) {
+                        let bytes = UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(row, 8)))
+                        caption = (String(decoding: bytes, as: UTF8.self), sqlite3_column_int(row, 9) != 0)
+                    }
                     active = SearchDay(key: key, query: search, media: media,
-                                       ordinary: Int(sqlite3_column_int(row, 6)), additional: Int(sqlite3_column_int(row, 7)))
+                                       ordinary: Int(sqlite3_column_int(row, 6)), additional: Int(sqlite3_column_int(row, 7)),
+                                       caption: caption)
                 }
                 if let body {
                     let bytes = UnsafeBufferPointer(start: body, count: size)

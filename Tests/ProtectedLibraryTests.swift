@@ -138,6 +138,8 @@ final class ProtectedLibraryTests: XCTestCase {
         XCTAssertNil(gate.unlockNotice)
         let hits = try await store.matches("洗脚")
         XCTAssertEqual(hits.map(\.id), [page.day])
+        let captions = try await store.matches("", media: .photo)
+        XCTAssertEqual(captions.map(\.excerpt), ["半池波光"])
 
         let changed = try await gate.prepare(.password("013579"), password: "换个测试密码23", kind: .phrase)
         XCTAssertNil(changed)

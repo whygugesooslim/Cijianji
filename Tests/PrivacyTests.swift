@@ -28,7 +28,8 @@ final class PrivacyTests: XCTestCase {
         let image = MediaFile(name: "../../模拟.jpg")
         let audio = MediaFile(name: "录音.m4a", duration: 10)
         let title = "只保留在加密文件里的文字"
-        let text = DiaryBlock(text: title, rtf: Data(repeating: 1, count: 820_000))
+        let text = DiaryBlock(text: title, legacyRTF: Data(repeating: 1, count: 820_000))
+        let formatted = DiaryBlock(text: "🌙雨", styles: [TextRun(start: 2, length: 1, size: 18, tone: .gold, underline: true)])
         let photos = DiaryBlock(kind: .photo, assets: [image])
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let first = JournalEntry(day: Day(start), passages: [Passage(beganAt: start, blocks: [text, photos])])
@@ -36,7 +37,7 @@ final class PrivacyTests: XCTestCase {
         let second = JournalEntry(day: Day(tomorrow),
                                   passages: [Passage(beganAt: tomorrow, blocks: [photos])], sealedAt: tomorrow,
                                   late: [Passage(beganAt: tomorrow.addingTimeInterval(5),
-                                                 blocks: [DiaryBlock(kind: .audio, assets: [audio])])])
+                                                 blocks: [formatted, DiaryBlock(kind: .audio, assets: [audio])])])
         let original = Data(repeating: 7, count: (2 << 20) + 17)
         try source.save(original, as: image)
         try source.save(Data([1, 2, 3]), as: audio)
