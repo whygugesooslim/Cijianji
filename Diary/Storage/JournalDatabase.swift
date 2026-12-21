@@ -156,11 +156,16 @@ final class JournalDatabase {
 
     @discardableResult
     func query(_ sql: String, key: String? = nil, data: Data? = nil, cipher: SymmetricKey? = nil, text: String? = nil,
-                       row: (OpaquePointer) throws -> Void = { _ in }) throws -> Int {
+               parameters: [String] = [], row: (OpaquePointer) throws -> Void = { _ in }) throws -> Int {
         try checkAccess()
         var handle: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &handle, nil) == SQLITE_OK, let handle else { throw failure }
         defer { sqlite3_finalize(handle) }
+        for (index, value) in parameters.enumerated() {
+            guard sqlite3_bind_text(handle, Int32(index + 1), value, Int32(value.utf8.count), transient) == SQLITE_OK else {
+                throw failure
+            }
+        }
         if let key, sqlite3_bind_text(handle, 1, key, Int32(key.utf8.count), transient) != SQLITE_OK { throw failure }
         if let text, sqlite3_bind_text(handle, 2, text, Int32(text.utf8.count), transient) != SQLITE_OK { throw failure }
         if let cipher {
@@ -510,208 +515,89 @@ extension JournalDatabase {
         return files
     }
 
-    func matches(_ word: String, media: MediaFilter = .all, limit: Int? = nil, preview: (([Match]) -> Void)? = nil) throws -> [Match] {
-        guard !word.isEmpty || media != .all else { return [] }
-        // A rare or absent term may not produce a single row for SQLite's
-        // caller. Cancel even that scan when the search field changes.
-        try checkAccess()
+    func matches(_ input: String, media: MediaFilter = .all, dates: ClosedRange<Day>? = nil,
+                 limit: Int? = nil, preview: (([Match]) -> Void)? = nil) throws -> [Match] {
         try Task.checkCancellation()
+        let search = JournalQuery(input)
+        guard !search.empty || media != .all || dates != nil, limit.map({ $0 > 0 }) ?? true else { return [] }
+        let statement = search.statement(media: media, dates: dates, missing: missingSearch)
+        let single = search.included.count == 1 && search.excluded.isEmpty
+        // Cancel scans that have not yet found even one matching row.
+        try checkAccess()
         sqlite3_progress_handler(db, 1000, { _ in Task.isCancelled ? 1 : 0 }, nil)
         defer { sqlite3_progress_handler(db, 0, nil, nil) }
-        let letters = word.unicodeScalars.filter { $0.properties.generalCategory != .nonspacingMark }
-        let han = letters.allSatisfy(\.properties.isIdeographic) ? Array(letters) : []
-        let literalHan = !han.isEmpty && word.unicodeScalars.allSatisfy { (0x3400...0x9FFF).contains($0.value) }
-        let predicate: String
-        if word.isEmpty {
-            predicate = ""
-        } else if literalHan {
-            // A near match must still contain both ends of the query.
-            predicate = han.count == 1 || han.first == han.last
-                ? "simple=0 OR instr(body,substr(?1,1,1))"
-                : "simple=0 OR (instr(body,substr(?1,1,1)) AND instr(body,substr(?1,-1,1)))"
-        } else if word.utf8.allSatisfy({ $0 > 0 && $0 < 128 }) {
-            predicate = "simple=0 OR instr(lower(body),lower(?))"
-        } else {
-            predicate = ""
-        }
         var exact = [Match](), nearby = [Match]()
-        var pending: Match?
-        var lastExact: String?
-        func consider(_ text: String, key: String, late: Bool, simple: Bool) throws {
-            if let hit = pending, hit.id.description != key {
-                nearby.append(hit)
-                pending = nil
-            }
-            let literal = literalHan && simple
-            let range = text.range(of: word, options: literal ? .literal : [.caseInsensitive, .diacriticInsensitive])
-            let start = range?.lowerBound ?? (pending == nil ? nearbyStart(han, in: text, literal: literal) : nil)
-            guard let start else { return }
-            guard let day = Day(key) else { throw JournalFailure.invalid }
-            let snippet = String(text[..<start].suffix(8) + text[start...].prefix(58))
-                .replacingOccurrences(of: "\n", with: " ")
-            let leading = text[..<start].suffix(8).count
-            var marks = IndexSet()
-            if let range {
-                let length = text[range].prefix(58).count
-                marks.insert(integersIn: leading..<(leading + length))
-            } else {
-                // Revisit only the small excerpt, never the paragraph. Keep the
-                // skipped characters at their normal weight.
-                var next = 0
-                for (index, char) in snippet.enumerated() where index >= leading {
-                    guard next < han.count else { break }
-                    if let scalar = char.unicodeScalars.first, Character(scalar) == Character(han[next]) {
-                        marks.insert(index)
-                        next += 1
-                    }
-                }
-            }
-            let result = Match(id: day, excerpt: snippet, late: late, highlighted: marks)
-            // A later passage on this day may still contain the exact phrase.
-            if range != nil {
-                exact.append(result)
-                pending = nil
-                lastExact = key
-            } else {
-                pending = result
-            }
-        }
-        // Read draft or legacy rows directly. The indexed half stays ordered by
-        // its primary key, so common exact matches can end the query after a screen.
-        let bit = media.rawValue
-        let indexed: String
-        if word.isEmpty {
-            indexed = """
-                SELECT day, (ordinary & \(bit))=0 AS late, NULL,0,NULL,0 AS part
-                FROM search_media WHERE (ordinary | additional) & \(bit)
-                """
-        } else if bit != 0 {
-            // CROSS JOIN keeps the small media masks on the outer loop. Read
-            // long paragraphs by day only when the chosen kind is present.
-            let text = predicate.isEmpty ? "" : " AND (\(predicate))"
-            indexed = """
-                SELECT m.day AS day,late,body,simple,NULL,part
-                FROM search_media m CROSS JOIN search_text t ON t.day=m.day
-                WHERE ((ordinary | additional) & \(bit))\(text)
-                """
-        } else {
-            let text = predicate.isEmpty ? "" : "(\(predicate)) AND "
-            indexed = """
-                SELECT day,late,body,simple,NULL,part FROM search_text
-                WHERE \(text)EXISTS (SELECT 1 FROM search_media WHERE search_media.day=search_text.day)
-                """
-        }
-        let sql = """
-            \(indexed)
-            UNION ALL SELECT day,0,NULL,0,entry,0 FROM days WHERE \(missingSearch)
-            ORDER BY day DESC,part
-            """
-        func addMedia(_ key: String, late: Bool) throws {
-            guard let day = Day(key) else { throw JournalFailure.invalid }
-            exact.append(Match(id: day, excerpt: media.title, late: late))
-            lastExact = key
-        }
-        let needle = literalHan && han.count >= 2 ? Array(word.utf8) : []
+        var active: SearchDay?
+        var completed: String?
         enum Stop: Error { case full }
+
+        func finish() throws {
+            guard let day = active else { return }
+            active = nil
+            completed = day.key
+            guard let match = try day.result() else { return }
+            if day.exact {
+                exact.append(match)
+                if exact.count == limit {
+                    guard let preview else { throw Stop.full }
+                    preview(exact)
+                }
+            } else if preview != nil || nearby.count < (limit ?? Int.max) {
+                nearby.append(match)
+            }
+        }
+
         do {
-            try query(sql, key: predicate.isEmpty ? nil : word) { row in
+            try query(statement.sql, parameters: statement.values) { row in
                 try Task.checkCancellation()
                 try checkAccess()
                 guard let raw = sqlite3_column_text(row, 0) else { throw JournalFailure.invalid }
                 let key = String(cString: raw)
-                guard key != lastExact else { return }
+                guard key != completed else { return }
+                if active?.key != key { try finish() }
+
                 if let blob = sqlite3_column_blob(row, 4) {
+                    // Drafts and old indexes have no reliable masks or search fields.
                     let bytes = Data(bytes: blob, count: Int(sqlite3_column_bytes(row, 4)))
                     let entry = try decoder.decode(JournalEntry.self, from: bytes)
                     guard key == entry.day.description else { throw JournalFailure.invalid }
-                    if bit != 0 {
-                        let ordinary = MediaFilter.kinds(entry.passages) & bit != 0
-                        guard ordinary || MediaFilter.kinds(entry.late) & bit != 0 else { return }
-                        if word.isEmpty { try addMedia(key, late: !ordinary) }
-                    }
-                    for (part, passage) in (entry.passages + entry.late).enumerated() {
-                        if key == lastExact { break }
-                        for field in passage.searchFields where !field.isEmpty {
-                            try consider(field, key: key, late: part >= entry.passages.count, simple: false)
-                            if key == lastExact { break }
+                    let ordinary = MediaFilter.kinds(entry.passages), additional = MediaFilter.kinds(entry.late)
+                    guard media == .all || (ordinary | additional) & media.rawValue != 0 else { return }
+                    active = SearchDay(key: key, query: search, media: media, ordinary: ordinary, additional: additional)
+                    if !search.empty || media == .all {
+                        parts: for (part, passage) in (entry.passages + entry.late).enumerated() {
+                            try Task.checkCancellation()
+                            for (i, field) in passage.searchFields.enumerated() where !field.isEmpty {
+                                try active?.consider(field, part: part * 3 + i, late: part >= entry.passages.count, simple: false)
+                                if active?.finished == true { break parts }
+                            }
                         }
                     }
-                } else if word.isEmpty {
-                    try addMedia(key, late: sqlite3_column_int(row, 1) != 0)
-                } else {
-                    guard let body = sqlite3_column_text(row, 2) else { throw JournalFailure.invalid }
-                    let size = Int(sqlite3_column_bytes(row, 2))
-                    let simple = sqlite3_column_int(row, 3) != 0
-                    if simple, !needle.isEmpty, !possibleMatch(body, size, needle) { return }
-                    let text = String(decoding: UnsafeBufferPointer(start: body, count: size), as: UTF8.self)
-                    try consider(text, key: key, late: sqlite3_column_int(row, 1) != 0, simple: simple)
+                    try finish()
+                    return
                 }
-                // Emit once, on the row that actually completes this prefix.
-                if lastExact == key, exact.count == limit {
-                    guard let preview else { throw Stop.full }
-                    preview(exact)
+                let simple = sqlite3_column_int(row, 3) != 0
+                let body = sqlite3_column_text(row, 2)
+                let size = Int(sqlite3_column_bytes(row, 2))
+                if let body, simple, single, !search.included[0].possibleMatch(body, size) { return }
+                if active == nil {
+                    active = SearchDay(key: key, query: search, media: media,
+                                       ordinary: Int(sqlite3_column_int(row, 6)), additional: Int(sqlite3_column_int(row, 7)))
                 }
+                if let body {
+                    let bytes = UnsafeBufferPointer(start: body, count: size)
+                    try active?.consider(String(decoding: bytes, as: UTF8.self), part: Int(sqlite3_column_int(row, 5)),
+                                         late: sqlite3_column_int(row, 1) != 0, simple: simple, bytes: single ? nil : bytes)
+                }
+                // With an exclusion the last field can still veto the day.
+                if active?.finished == true { try finish() }
             }
+            try Task.checkCancellation()
+            try finish()
         } catch Stop.full { return exact }
-        if let pending { nearby.append(pending) }
         let result = exact + nearby
         if let limit, preview == nil { return Array(result.prefix(limit)) }
         return result
-    }
-
-    // A simple Han match must contain the first two characters, with at
-    // most three ideographs between them. Filter misses in SQLite's UTF-8
-    // buffer before copying a passage to Swift. Rare supplementary characters
-    // go through the full Unicode matcher, which also produces the excerpt.
-    private func possibleMatch(_ body: UnsafePointer<UInt8>, _ count: Int, _ word: [UInt8]) -> Bool {
-        guard count >= word.count else { return false }
-        return word.withUnsafeBytes { raw in
-            let first = raw.baseAddress!
-            let second = first + 3
-            let end = body + count
-            var cursor = body
-            while end - cursor >= word.count, let match = memmem(cursor, end - cursor, first, 3) {
-                cursor = UnsafePointer(match.assumingMemoryBound(to: UInt8.self)) + 3
-                var next = cursor
-                var gap = 0
-                while end - next >= 3 {
-                    if memcmp(next, second, 3) == 0 { return true }
-                    guard gap < 3, next[0] >= 0xe0 else { break }
-                    if next[0] >= 0xf0 { return true }
-                    let scalar = Int(next[0] & 15) << 12 | Int(next[1] & 63) << 6 | Int(next[2] & 63)
-                    guard Unicode.Scalar(scalar)?.properties.isIdeographic == true else { break }
-                    next += 3
-                    gap += 1
-                }
-            }
-            return false
-        }
-    }
-
-    private func nearbyStart(_ word: [Unicode.Scalar], in text: String, literal: Bool) -> String.Index? {
-        guard word.count >= 2 else { return nil }
-        // Compare compatibility ideographs by canonical equivalence, keeping
-        // original string indices for the excerpt even with variation selectors.
-        func same(_ c: Unicode.Scalar, _ i: Int) -> Bool {
-            c == word[i] || (!literal && Character(c) == Character(word[i]))
-        }
-        let chars = text.unicodeScalars
-        var cursor = chars.startIndex
-        while let start = chars[cursor...].firstIndex(where: { same($0, 0) }) {
-            cursor = chars.index(after: start)
-            var next = 1, skipped = 0
-            for c in chars[cursor...] {
-                if !literal, c.properties.generalCategory == .nonspacingMark { continue }
-                if same(c, next) {
-                    next += 1
-                    if next == word.count { return start }
-                } else {
-                    guard skipped < 3, c.properties.isIdeographic else { break }
-                    skipped += 1
-                }
-            }
-        }
-        return nil
     }
 }
 

@@ -27,6 +27,7 @@ final class SkyControls: UIView {
         return !art.isHidden && art.opacity > 0
     }
     private let menu = SkyShelf()
+    private let revisit = UIButton(type: .custom)
     private var actions: [Int: SkyAction] = [:]
     private var lastLevel: SkyLevel?
     private var lastPeriod: Int?
@@ -34,6 +35,14 @@ final class SkyControls: UIView {
     private static let pearl = UIColor(red: 1, green: 0.964, blue: 0.887, alpha: 1)
     var onSelect: ((Int) -> Void)?
     var onMenu: ((Int) -> Void)?
+    var onRevisit: (() -> Void)? {
+        didSet {
+            guard (oldValue == nil) != (onRevisit == nil) else { return }
+            revisit.isHidden = onRevisit == nil
+            if !revisit.isHidden { styleRevisit() }
+            lastLevel = nil
+        }
+    }
     var onSettings: (() -> Void)?
     var onThemePress: ((Bool) -> Void)?
     var onExit: (() -> Void)?
@@ -74,6 +83,19 @@ final class SkyControls: UIView {
         menu.isUserInteractionEnabled = false
         menu.transform = CGAffineTransform(translationX: 0, y: 7).scaledBy(x: 0.96, y: 0.96)
         addSubview(menu)
+        // Keep a separate target above the shelf. Its absence never changes
+        // the three keys' positions or intercepts a touch on the sky.
+        revisit.isHidden = true
+        revisit.alpha = 0
+        revisit.transform = menu.transform
+        revisit.accessibilityIdentifier = "sky.revisit"
+        revisit.accessibilityLabel = "那年今日"
+        revisit.accessibilityHint = "阅读最近一年的今天"
+        revisit.layer.shadowOffset = .zero
+        revisit.layer.shadowOpacity = 0.92
+        revisit.layer.shadowRadius = 3
+        revisit.addAction(UIAction { [weak self] _ in self?.onRevisit?() }, for: .touchUpInside)
+        addSubview(revisit)
         let icons = [("主题", "sky.theme"), ("搜索", "sky.search"), ("随机回看", "sky.random")]
         for (index, icon) in icons.enumerated() {
             let button = menu.buttons[index]
@@ -124,6 +146,8 @@ final class SkyControls: UIView {
         dayGlass?.frame = back.frame
         menu.bounds = CGRect(x: 0, y: 0, width: min(246, max(210, bounds.width * 0.64)), height: 56)
         menu.center = CGPoint(x: bounds.midX, y: bounds.height - max(58, safeAreaInsets.bottom + 36))
+        revisit.bounds = CGRect(x: 0, y: 0, width: 142, height: 48)
+        revisit.center = CGPoint(x: bounds.midX, y: menu.center.y - 58)
         hint.frame = CGRect(x: 0, y: bounds.height * 0.71, width: bounds.width, height: 68)
         spread.accessibilityFrameInContainerSpace = CGRect(x: 18, y: menu.center.y - 22, width: 44, height: 44)
         pinch.accessibilityFrameInContainerSpace = CGRect(x: bounds.width - 62, y: menu.center.y - 22, width: 44, height: 44)
@@ -134,11 +158,21 @@ final class SkyControls: UIView {
         return hit === self || hit === menu ? nil : hit
     }
 
+    private func styleRevisit() {
+        let gold = UIColor(red: 0.43, green: 0.33, blue: 0.22, alpha: 1)
+        revisit.setAttributedTitle(NSAttributedString(string: "那年今日", attributes: [
+            .font: JournalFace.kai.font(18), .kern: 3,
+            .foregroundColor: daylight ? gold : Self.pearl
+        ]), for: .normal)
+        revisit.layer.shadowColor = (daylight ? UIColor.white : .black).cgColor
+    }
+
     func setTheme(_ theme: SkyTheme) {
         if daylight != theme.isDaylight {
             illustration?.layer.removeFromSuperlayer()
             illustration = nil
             daylight = theme.isDaylight
+            if !revisit.isHidden { styleRevisit() }
         }
         menu.setDaylight(daylight)
         let ink = SkyCalendarInk.color(theme.lettering)
@@ -189,10 +223,13 @@ final class SkyControls: UIView {
         if !show { onThemePress?(false) }
         lastLevel = nil
         menu.isUserInteractionEnabled = show
+        revisit.isUserInteractionEnabled = show
         UIView.animate(withDuration: motion ? 0.28 : 0, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
             self.menu.alpha = show ? 1 : 0
             self.menu.transform = show || !motion ? .identity :
                 CGAffineTransform(translationX: 0, y: 7).scaledBy(x: 0.96, y: 0.96)
+            self.revisit.alpha = self.menu.alpha
+            self.revisit.transform = self.menu.transform
         }
     }
 
@@ -262,7 +299,10 @@ final class SkyControls: UIView {
 
     private func updateActions(_ f: SkyFrame, spots: [SkySpot]) {
         var elements: [Any] = f.level == .home ? [spread, pinch] : [title, back]
-        if showMenu { elements.append(contentsOf: menu.buttons) }
+        if showMenu {
+            if !revisit.isHidden { elements.append(revisit) }
+            elements.append(contentsOf: menu.buttons)
+        }
         actions.removeAll(keepingCapacity: true)
         for point in spots {
             let index = point.index

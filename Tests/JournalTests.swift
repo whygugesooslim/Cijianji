@@ -24,6 +24,63 @@ enum Sample {
 
 @MainActor
 final class JournalTests: XCTestCase {
+    func testRevisitUsesLocalCalendarEvenBeforeTheWritingCutoff() throws {
+        let midnight = Sample.time("2028-02-29T00:01:00+08:00")
+        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        let window = WritingWindow(now: midnight, zone: zone)
+        let history = ["2032-02-29", "2028-02-29", "2027-03-01", "2027-02-28", "2024-02-29",
+                       "2024-02-28", "2020-02-29"].compactMap(Day.init)
+        XCTAssertEqual(window.preferred.description, "2028-02-28")
+        XCTAssertEqual(window.today.pastYears(in: history).map(\.description), ["2024-02-29", "2020-02-29"])
+        XCTAssertEqual(Day(midnight, zone: .gmt).pastYears(in: history).map(\.description), ["2027-02-28", "2024-02-28"])
+    }
+
+    func testRevisitLimitsReadingAndPreloadingAndRestoresOrdinaryOrder() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let today = Day(.now)
+        let years = (1...12).compactMap { Day(String(today.year - $0) + today.description.suffix(6)) }
+        let recent = years[0], old = years[2]
+        let dates = [old, recent].flatMap { day in
+            [day.date(in: .gmt), day.date(in: .gmt).addingTimeInterval(86_400)]
+        }
+        for time in dates {
+            try await Sample.write(store, [Sample.note("往事", at: time)], at: time, mode: .seal)
+        }
+        let book = Notebook(store: store, locate: false)
+        try await book.load()
+        XCTAssertEqual(book.pastYears, [recent, old])
+        let original = try XCTUnwrap(book.focus)
+        let bookmark = SkyBookmark(day: original, offset: 0.12, time: 9)
+        let visit = Notebook.Revisit(source: .home, today: today, bookmark: bookmark)
+        do {
+            try await book.read(original, revisit: visit)
+            XCTFail("无关日期不应进入那年今日")
+        } catch is CancellationError {}
+        XCTAssertNil(book.revisit)
+        book.requestRead(recent, revisit: visit)
+        book.cancelRead()
+        await Task.yield()
+        XCTAssertNil(book.revisit)
+        try await book.read(recent, revisit: visit)
+        for _ in 0..<100 where book.entryCache[old] == nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(Set(book.entryCache.keys), [recent, old])
+        XCTAssertNil(book.neighbor(of: recent, older: false))
+        try await book.step(older: true)
+        XCTAssertEqual(book.page?.day, old)
+        XCTAssertNil(book.neighbor(of: old, older: true))
+        XCTAssertEqual(book.focus, original)
+        XCTAssertEqual(book.skyOrigin?.offset, bookmark.offset)
+        book.requestClose()
+        book.close()
+        XCTAssertNil(book.revisit)
+        try await book.read(recent)
+        XCTAssertEqual(book.neighbor(of: recent, older: true), book.days[2])
+        let stored = try await store.days()
+        XCTAssertEqual(stored, book.days)
+    }
+
     func testCivilDateAndMorningBoundary() throws {
         let shanghai = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
         let midnight = Sample.time("2026-12-14T00:00:00+08:00")
@@ -129,9 +186,9 @@ final class JournalTests: XCTestCase {
         let folded = try await store.matches("CAFE")
         XCTAssertEqual(folded.map { Array($0.excerpt.utf8) }, [Array(original.utf8)])
         for (query, days) in [("湖", [window.today, window.yesterday]), ("庚\n西", [window.today]),
-                              ("100%_", [window.today]), ("神奇", [window.today]),
+                              ("“庚\n西”", [window.today]), ("100%_", [window.today]), ("神奇", [window.today]),
                               ("神话", [window.today]), ("神秘", [window.today]), ("洗脚", [window.today]),
-                              ("雨\nCafe", []), (" \n ", [])] {
+                              ("雨\nCafe", [window.today]), ("“雨\nCafe”", []), (" \n ", [])] {
             let results = try await store.matches(query)
             XCTAssertEqual(results.map(\.id), days, query)
         }

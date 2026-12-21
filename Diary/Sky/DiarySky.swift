@@ -30,6 +30,8 @@ struct DiarySky: View {
     let onRead: (SkyBookmark) -> Void
     let onPanel: (HomePanel) -> Void
     let onRandom: () -> Void
+    let onRevisit: ((SkyBookmark?) -> Void)?
+    let restoreMenu: Bool
     var protectedReview: ((PrivacyLock.Review) -> Void)? = nil
     var overview: Binding<Bool> = .constant(false)
 
@@ -185,6 +187,7 @@ private final class SkySurface: UIView {
             scroll.position = restored
             clock = mark.time
         }
+        if content.restoreMenu { controls.setMenu(true, motion: false) }
         let center = NotificationCenter.default
         for event in [Notification.Name.NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification] {
             center.addObserver(self, selector: #selector(powerChanged), name: event, object: nil)
@@ -372,6 +375,16 @@ private final class SkySurface: UIView {
         let focusChanged = content.focus != next.focus
         if next.limited { releaseMenu() }
         content = next
+        if next.onRevisit == nil {
+            controls.onRevisit = nil
+        } else if controls.onRevisit == nil {
+            controls.onRevisit = { [weak self] in
+                guard let self, active, controls.menuVisible else { return }
+                guideStart = clock - 7
+                controls.setMenu(false, motion: motion)
+                content.onRevisit?(currentBookmark)
+            }
+        }
         self.motion = motion
         let quiet = !motion || (!content.fingerGlow && content.theme.collectsDust)
         if !enabled || themeChanged || datesChanged || (quiet && releasedPress?.holdsEmptySpace != true) {
@@ -631,6 +644,11 @@ private final class SkySurface: UIView {
         menuPortraits = nil
     }
 
+    private var currentBookmark: SkyBookmark? {
+        guard let i = timeline.centered(at: displayedScroll) else { return nil }
+        return SkyBookmark(day: content.days[i], offset: displayedScroll - timeline.entries[i].distance, time: clock)
+    }
+
     private func menu(_ index: Int) {
         let prepared = menuPortraits
         if index == 0 {
@@ -643,7 +661,7 @@ private final class SkySurface: UIView {
         controls.setMenu(false, motion: motion)
         switch index {
         case 0: content.onPanel(.themes(prepared ?? ScenePortraits()))
-        case 1: content.onPanel(.search)
+        case 1: content.onPanel(.search(currentBookmark))
         default: content.onRandom()
         }
     }

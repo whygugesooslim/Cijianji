@@ -1,5 +1,27 @@
 import XCTest
 
+extension XCUIApplication {
+    @MainActor
+    func seedPastYears(_ count: Int) throws -> [String] {
+        let calendar = Calendar(identifier: .gregorian)
+        let now = Date()
+        let year = calendar.component(.year, from: now)
+        let month = calendar.component(.month, from: now)
+        let day = calendar.component(.day, from: now)
+        let years = (1...64).compactMap { offset -> String? in
+            let date = DateComponents(year: year - offset, month: month, day: day)
+            guard date.isValidDate(in: calendar) else { return nil }
+            return String(format: "%04d-%02d-%02d", year - offset, month, day)
+        }
+        let dates = Array(years.prefix(count))
+        var entries = Dictionary(uniqueKeysWithValues: dates.map { ($0, "车快进站时，隔着起雾的玻璃，一眼就认出了妈妈那把黄伞。") })
+        // Ordinary entries on either side must never appear in the anniversary reader.
+        entries[String(format: "%04d-%02d-%02d", year - 1, month, day == 1 ? 2 : 1)] = "出门去看雨。"
+        launchEnvironment["DiaryTestEntries"] = String(decoding: try JSONEncoder().encode(entries), as: UTF8.self)
+        return dates
+    }
+}
+
 extension XCUIElement {
     // Lifting over the same control after a horizontal drag isn't a tap.
     @MainActor func dragWithinContent() {
@@ -45,6 +67,121 @@ final class DiaryUITests: XCTestCase {
         return String(see("entry.date").label.suffix(10))
     }
 
+    private func snapshot(_ name: String) {
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    func testRevisitOnceFromHomeAlwaysFromSearch() throws {
+        let days = try app.seedPastYears(3)
+        launch(arguments: ["-theme", "whiteNebula"])
+        func menu() {
+            see("sky.surface").coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.41)).tap()
+        }
+        menu()
+        let original = see("sky.search").frame
+        see("sky.revisit")
+        snapshot("Revisit-Home")
+        menu()
+        menu()
+        see("sky.revisit").tap()
+        XCTAssertTrue(see("reader.date").label.hasSuffix(days[0]))
+        let center = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        center.press(forDuration: 0.08, thenDragTo: center.withOffset(CGVector(dx: -145, dy: 0)))
+        XCTAssertTrue(see("reader.date").label.hasSuffix(days[1]))
+        see("reader.year." + days[2].prefix(4)).tap()
+        XCTAssertTrue(see("reader.date").label.hasSuffix(days[2]))
+        snapshot("Revisit-Reader")
+        see("reader.close").tap()
+        XCTAssertEqual(see("sky.search").frame.midY, original.midY, accuracy: 1)
+        XCTAssertFalse(element("sky.revisit").exists)
+        see("sky.search").tap()
+        see("search.revisit")
+        snapshot("Revisit-Search")
+        app.buttons["照片"].tap()
+        XCTAssertFalse(element("search.revisit").exists)
+        app.buttons["全部"].tap()
+        see("search.year." + days[1].prefix(4)).tap()
+        XCTAssertTrue(see("reader.date").label.hasSuffix(days[1]))
+        see("reader.close").tap()
+        see("search.revisit").tap()
+        XCTAssertTrue(see("reader.date").label.hasSuffix(days[0]))
+        app.terminate()
+        app.launch()
+        menu()
+        see("sky.search")
+        XCTAssertFalse(element("sky.revisit").exists)
+        see("sky.search").tap()
+        see("search.revisit")
+    }
+
+    func testRevisitSingleYearFromSearchConsumesOnlyTheHomeHint() throws {
+        let days = try app.seedPastYears(1)
+        launch()
+        let blank = CGVector(dx: 0.93, dy: 0.41)
+        see("sky.surface").coordinate(withNormalizedOffset: blank).tap()
+        see("sky.revisit")
+        snapshot("Revisit-Night")
+        see("sky.search").tap()
+        see("search.revisit")
+        let field = see("search.field")
+        field.typeText("1")
+        XCTAssertFalse(element("search.revisit").exists)
+        field.typeText(XCUIKeyboardKey.delete.rawValue)
+        see("search.revisit").tap()
+        XCTAssertTrue(see("reader.date").label.hasSuffix(days[0]))
+        XCTAssertFalse(element("reader.year." + days[0].prefix(4)).exists)
+        app.swipeLeft()
+        XCTAssertTrue(see("reader.date").label.hasSuffix(days[0]))
+        see("reader.close").tap()
+        see("search.revisit")
+        see("search.close").tap()
+        see("sky.surface").coordinate(withNormalizedOffset: blank).tap()
+        see("sky.search")
+        XCTAssertFalse(element("sky.revisit").exists)
+    }
+
+    func testRevisitLongHistoryKeepsTheChosenYearInView() throws {
+        let days = try app.seedPastYears(10)
+        let device = XCUIDevice.shared
+        let initial = device.appearance
+        defer { device.appearance = initial }
+        device.appearance = .light
+        launch(arguments: ["-DiaryShortcut", "diary.search", "-followSystemTheme", "NO"])
+        see("search.revisit")
+        snapshot("Revisit-SearchLight")
+        let oldest = String(try XCTUnwrap(days.last).prefix(4))
+        let year = element("search.year." + oldest)
+        let row = see("search.year." + days[0].prefix(4)).frame
+        let start = app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: app.frame.width - 48, dy: row.midY))
+        // XCTest reports a cell as hittable even if only the start of its
+        // hit area reaches the viewport. Scroll until the whole year fits.
+        for _ in 0..<4 where year.frame.maxX > app.frame.maxX - 15 {
+            start.press(forDuration: 0.09, thenDragTo: start.withOffset(CGVector(dx: -180, dy: 0)))
+        }
+        XCTAssertTrue(year.isHittable)
+        let edge = year.frame
+        XCTAssertLessThanOrEqual(edge.maxX, app.frame.maxX - 15)
+        snapshot("Revisit-Scrolled")
+        year.tap()
+        XCTAssertTrue(see("reader.date").label.hasSuffix(days[9]))
+        let active = see("reader.year." + oldest)
+        XCTAssertTrue(active.isHittable)
+        XCTAssertTrue(active.isSelected)
+        snapshot("Revisit-Oldest")
+        see("reader.close").tap()
+        XCTAssertTrue(see("search.year." + oldest).isHittable)
+        XCTAssertEqual(year.frame.midX, edge.midX, accuracy: 1)
+        snapshot("Revisit-Return")
+        device.appearance = .dark
+        XCTAssertTrue(see("search.year." + oldest).isHittable)
+        XCTAssertEqual(year.frame.midX, edge.midX, accuracy: 1)
+        snapshot("Revisit-SearchDark")
+    }
+
     func testQuickActionsHandleAnEmptyVisitAndRetainTheDraft() {
         launch(arguments: ["-DiaryShortcut", "diary.write"])
         see("editor.text")
@@ -61,6 +198,7 @@ final class DiaryUITests: XCTestCase {
         }
         reopen("diary.search")
         see("search.field")
+        XCTAssertFalse(element("search.revisit").exists)
         see("search.close").tap()
         XCTAssertFalse(element("search.field").exists)
         reopen("diary.random")

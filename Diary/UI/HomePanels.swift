@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum HomePanel { case themes(ScenePortraits), settings, search }
+enum HomePanel { case themes(ScenePortraits), settings, search(SkyBookmark?, returningTo: Day? = nil) }
 
 private enum Destination: Hashable {
     case settings, fonts, lock, backup, repair, export, storage(LibraryUsage)
@@ -52,7 +52,7 @@ struct HomePanels: View {
                         ThemePanel(fingerGlow: $fingerGlow, book: book, portraits: nil, busy: $busy,
                                    size: box.size, dismiss: dismiss)
                             .transition(entry)
-                    case .search:
+                    case .search(let bookmark, let year):
                         Color.black.opacity(0.32)
                             .ignoresSafeArea()
                             .contentShape(Rectangle())
@@ -60,17 +60,13 @@ struct HomePanels: View {
                             .accessibilityHidden(true)
                             .transition(.opacity)
                         SearchPanel(store: book.store, revision: book.libraryRevision, size: box.size,
-                                    dismiss: dismiss, cancelOpen: cancelOpen) { result in
-                            cancelOpen()
-                            openingResult = Task {
-                                do {
-                                    try await book.read(result.id, late: result.late)
-                                    guard !Task.isCancelled else { return }
-                                    dismiss()
-                                } catch is CancellationError { }
-                                catch { if !Task.isCancelled { book.notice = error.localizedDescription } }
-                            }
-                        }
+                                    days: book.days, pastYears: book.pastYears, returningTo: year,
+                                    dismiss: dismiss, cancelOpen: cancelOpen,
+                                    open: { openResult($0.id, late: $0.late) },
+                                    revisit: { day in
+                                        openResult(day, revisit: .init(source: .search, today: book.window.today,
+                                                                       bookmark: bookmark))
+                                    })
                         .transition(entry)
                     }
                 }
@@ -94,6 +90,18 @@ struct HomePanels: View {
         }
         .onChange(of: themes.current) { _, current in
             if pendingDismiss != current { pendingDismiss = nil }
+        }
+    }
+
+    private func openResult(_ day: Day, late: Bool = false, revisit: Notebook.Revisit? = nil) {
+        cancelOpen()
+        openingResult = Task {
+            do {
+                try await book.read(day, late: late, revisit: revisit)
+                guard !Task.isCancelled else { return }
+                dismiss()
+            } catch is CancellationError { }
+            catch { if !Task.isCancelled { book.notice = error.localizedDescription } }
         }
     }
 
@@ -702,22 +710,30 @@ private struct SearchPanel: View {
     private struct Request: Equatable {
         let term: String
         let filter: MediaFilter
+        let dates: ClosedRange<Day>?
         let revision: Int
-        var showsResults: Bool { !term.isEmpty || filter != .all }
+        var showsResults: Bool { !term.isEmpty || filter != .all || dates != nil }
     }
 
     let store: JournalStore
     let revision: Int
     let size: CGSize
+    let days: [Day]
+    let pastYears: [Day]
+    let returningTo: Day?
     let dismiss: () -> Void
     let cancelOpen: () -> Void
     let open: (Match) -> Void
+    let revisit: (Day) -> Void
     @Environment(\.scenePhase) private var phase
     @Environment(PrivacyLock.self) private var lock
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 72
     @ScaledMetric(relativeTo: .body) private var inputHeight: CGFloat = 44
     @State private var query = ""
     @State private var filter = MediaFilter.all
+    @State private var dates: ClosedRange<Day>?
+    @State private var picker: SearchDatePicker.Options?
     @State private var composing = false
     @State private var firstQuery = true
     @State private var shortReveal = false
@@ -725,49 +741,110 @@ private struct SearchPanel: View {
     @State private var matches: [Match] = []
     @State private var error: String?
 
-    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var selection: Request {
+        Request(term: query.trimmingCharacters(in: .whitespacesAndNewlines), filter: filter, dates: dates, revision: revision)
+    }
     private var request: Request? {
-        phase == .active && !lock.covered && !composing ? Request(term: term, filter: filter, revision: revision) : nil
+        phase == .active && !lock.covered && !composing ? selection : nil
     }
     private var current: Bool { resolved?.showsResults == true && resolved == request }
-    private var showing: Bool { !term.isEmpty || filter != .all }
     private var notice: String? {
         guard current else { return nil }
         return error ?? (matches.isEmpty ? "没有找到" : nil)
     }
 
+    private func toggleDates() {
+        cancelOpen()
+        picker = picker == nil ? .init(days: days, selection: dates) : nil
+    }
+
+    private var calendar: some View {
+        Button(action: toggleDates) {
+            Image(systemName: "calendar").font(.system(size: 19, weight: .regular))
+                .foregroundStyle(dates != nil || picker != nil ? WritingInk.gold : WritingInk.moon)
+        }
+        .buttonStyle(JournalButtonStyle(resting: dates == nil && picker == nil ? 0.68 : 1, disc: false))
+        .accessibilityLabel(picker == nil ? "按日期筛选" : "收起日期选择")
+        .accessibilityValue(dates.map(SearchDatePicker.title) ?? "全部日期")
+        .accessibilityIdentifier("search.dates")
+    }
+
     var body: some View {
         let bar = max(44, inputHeight)
+        let showing = selection.showsResults
+        let dateHeight: CGFloat = picker == nil ? (dates == nil ? 0 : 44) : SearchDatePicker.height
         // Retain the last resolved height across edits, including an empty
         // search. Shrinking to the field and opening again hides the first hit.
         let rows = !showing || resolved == nil ? 0 : max(1, matches.count)
-        let natural = handleHeight + bar + 60 + rowHeight * CGFloat(rows)
+        let first = !showing && picker == nil && !composing && !lock.covered ? pastYears.first : nil
+        let extra = first != nil ? max(48, bar) : rowHeight * CGFloat(rows)
+        let controlGap: CGFloat = 6
+        let natural = handleHeight + bar + 60 + dateHeight + extra
         BottomDrawer(size: size, preferredHeight: natural, compactLimit: 490, handleTarget: 24, shortReveal: shortReveal,
                      dismiss: dismiss, escape: dismiss) {
-            HStack(spacing: 12) {
-                SearchInput(text: $query, composing: $composing)
+            VStack(spacing: 0) {
+                // The drawer owns one continuous surface. An opaque backing on
+                // either row cuts the neighbouring glass shadow in a straight line.
+                VStack(spacing: controlGap) {
+                    HStack(spacing: 6) {
+                        SearchInput(text: $query, composing: $composing)
+                            .frame(height: bar)
+                            .accessibilityHint("空格分隔多个词，减号排除，双引号查原词")
+                        if !days.isEmpty || dates != nil || picker != nil { calendar }
+                        Button(action: dismiss) { JournalGlyph.close }
+                            .buttonStyle(JournalButtonStyle(resting: 0.75))
+                            .accessibilityLabel("关闭检索")
+                            .accessibilityIdentifier("search.close")
+                    }
                     .frame(height: bar)
-                Button(action: dismiss) { JournalGlyph.close }
-                    .buttonStyle(JournalButtonStyle(resting: 0.75))
-                    .accessibilityLabel("关闭检索")
-                    .accessibilityIdentifier("search.close")
-            }
-            .frame(height: bar)
-            .padding(.horizontal, 18)
-            .padding(.top, 8)
-            .background(panelSurface)
-            .zIndex(1)
-            GlassSegments(name: "按媒体筛选", options: MediaFilter.allCases,
-                          selected: filter, title: \.title) { filter = $0 }
+                    GlassSegments(name: "按媒体筛选", options: MediaFilter.allCases,
+                                  selected: filter, title: \.title) { filter = $0 }
+                }
                 .padding(.horizontal, 18)
-                .padding(.bottom, 8)
-                .background(panelSurface)
-            .zIndex(1)
+                .padding(.top, 8)
+                .padding(.bottom, 8 - controlGap)
+                .zIndex(1)
+                // Reveal each row as it fits. Never crossfade the date summary
+                // and the pickers through each other on the same baseline.
+                ScenePosition(position: dateHeight) { visible in
+                    VStack(spacing: 0) {
+                        if let picker {
+                            SearchDatePicker(picker, selection: dates, visible: visible) { range in
+                                dates = range
+                                self.picker = nil
+                            }
+                            .transition(.identity)
+                        } else if let dates {
+                            SearchDateSummary(dates: dates, edit: toggleDates) { self.dates = nil }
+                                .transition(.identity)
+                        }
+                    }
+                }
+                .padding(.horizontal, 22)
+                .frame(maxWidth: .infinity)
+                .frame(height: dateHeight, alignment: .top)
+                .clipped()
+                // Newly inserted labels travel with this moving viewport,
+                // even when a first result also resizes the entire drawer.
+                .geometryGroup()
+            }
             // Keep a permanent, clipped viewport below the fixed header, even
             // at zero height. A new row can never animate through the field.
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    if let notice {
+                    if let first {
+                        HStack(spacing: 12) {
+                            Button { revisit(first) } label: {
+                                Text("那年今日")
+                                    .font(Font(JournalFace.kai.font(18))).tracking(2)
+                                    .fixedSize().frame(minHeight: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("search.revisit")
+                            RevisitYears(days: pastYears, returningTo: returningTo, select: revisit)
+                        }
+                        .frame(height: extra)
+                    } else if let notice {
                         Text(notice).font(.footnote).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, minHeight: rowHeight)
                     } else if showing {
@@ -797,10 +874,14 @@ private struct SearchPanel: View {
             .clipped()
             .scrollBounceBehavior(.basedOnSize)
             .scrollDismissesKeyboard(.interactively)
-            .allowsHitTesting(current)
-            .accessibilityHidden(!current)
+            .allowsHitTesting(current || first != nil)
+            .accessibilityHidden(!current && first == nil)
         }
+        // Long lists already fill the drawer, so its outer height alone
+        // cannot animate the results moving underneath the date controls.
+        .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: dateHeight)
         .onChange(of: request) { cancelOpen() }
+        .onChange(of: lock.covered) { if lock.covered { picker = nil } }
         .task(id: request) {
             guard let target = request else { return }
             guard target.showsResults else {
@@ -816,10 +897,11 @@ private struct SearchPanel: View {
                 // An IME or paste can commit a whole word in one edit. Only
                 // the first such edit bypasses coalescing. A continued burst
                 // still cancels stale work and waits for the user to pause.
-                let immediate = (firstQuery && !target.term.dropFirst().isEmpty) || target.filter != (resolved?.filter ?? .all)
+                let immediate = (firstQuery && !target.term.dropFirst().isEmpty)
+                    || target.filter != (resolved?.filter ?? .all) || target.dates != resolved?.dates
                 firstQuery = false
                 if !immediate { try await Task.sleep(for: .milliseconds(45)) }
-                for try await found in store.searchResults(target.term, media: target.filter) {
+                for try await found in store.searchResults(target.term, media: target.filter, dates: target.dates) {
                     guard !Task.isCancelled, target == request else { return }
                     error = nil
                     shortReveal = resolved == nil && found.count <= 1

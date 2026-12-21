@@ -43,6 +43,12 @@ struct Day: Hashable, Comparable, Codable, CustomStringConvertible, Sendable {
 
     var description: String { String(format: "%04d-%02d-%02d", year, month, number) }
 
+    // The sky index already contains only visible days, newest first. Match
+    // the civil date exactly, including February 29, irrespective of stamps.
+    func pastYears(in days: [Day]) -> [Day] {
+        days.filter { $0.year < year && $0.month == month && $0.number == number }
+    }
+
     func date(in zone: TimeZone = .current) -> Date {
         let dc = DateComponents(year: year, month: month, day: number, hour: 12)
         return Self.calendar(zone).date(from: dc) ?? Self.calendar(.gmt).date(from: dc)!

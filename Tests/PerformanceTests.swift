@@ -176,7 +176,9 @@ final class PerformanceTests: XCTestCase {
             }
             let p95 = latencies.sorted()[Int(ceil(Double(latencies.count) * 0.95)) - 1]
             print("[BENCH] 3650天(\(mode)) \(latencies.count)次含防抖首批 p95=\(p95)")
-            let cancelled = Task { try await store.matches("没有这个词") }
+            let span = book.days[364]...book.days[0]
+            try await measureCombinedSearch(store, folder: root, mode: mode, span: span)
+            let cancelled = Task { try await store.matches("没有这个词 雨 -雪", dates: span) }
             cancelled.cancel()
             do { _ = try await cancelled.value; XCTFail("取消的查询不应交付结果") }
             catch is CancellationError {}
@@ -209,6 +211,48 @@ final class PerformanceTests: XCTestCase {
             }
             #endif
         }
+    }
+
+    private func measureCombinedSearch(_ store: JournalStore, folder: URL, mode: String, span: ClosedRange<Day>) async throws {
+        let file = folder.appending(path: "Journal.sqlite")
+        let before = try FileFrames.regularSize(file)
+        #if targetEnvironment(simulator)
+        let initial = Self.footprint()
+        let sampling = Self.monitorFootprint(from: initial)
+        defer { sampling.cancel() }
+        #endif
+        let cases: [(String, ClosedRange<Day>?, Int)] = [
+            ("杭州 雨", nil, 365), ("杭州 雨", span, 37), ("一次 杭州 -cafe19", nil, 364),
+            ("次的 雨", nil, 0), ("次的 雨", span, 0), ("一次 -雪", nil, 3650), ("", span, 365), ("-雨", nil, 0)
+        ]
+        var firsts = [Duration]()
+        for trial in 0..<3 {
+            for (input, dates, expected) in cases {
+                let began = ContinuousClock.now
+                if !input.isEmpty { try await Task.sleep(for: .milliseconds(45)) }
+                let started = ContinuousClock.now
+                var prefix: [Day]?
+                for try await batch in store.searchResults(input, dates: dates) {
+                    if let prefix {
+                        XCTAssertEqual(Array(batch.prefix(prefix.count)).map(\.id), prefix)
+                    } else {
+                        firsts.append(ContinuousClock.now - began)
+                        if trial == 0 {
+                            print("[BENCH] 3650天(\(mode)) \(input) \(dates == nil ? "全期" : "365天") 查询首批=\(ContinuousClock.now - started)")
+                        }
+                    }
+                    prefix = batch.map(\.id)
+                }
+                XCTAssertEqual(prefix?.count, expected, input)
+            }
+        }
+        let p95 = firsts.sorted()[Int(ceil(Double(firsts.count) * 0.95)) - 1]
+        print("[BENCH] 3650天(\(mode)) \(firsts.count)次组合含防抖首批 p95=\(p95)")
+        #if targetEnvironment(simulator)
+        sampling.cancel()
+        print("[BENCH] 3650天(\(mode)) 组合检索采样峰值增量=\(await sampling.value - initial)B")
+        #endif
+        XCTAssertEqual(try FileFrames.regularSize(file), before)
     }
 
     #if targetEnvironment(simulator)

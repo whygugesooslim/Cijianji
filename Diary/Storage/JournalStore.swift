@@ -316,20 +316,19 @@ actor JournalStore {
         }
     }
 
-    func matches(_ term: String, media: MediaFilter = .all, limit: Int? = nil) throws -> [Match] {
-        let word = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !word.isEmpty || media != .all, limit.map({ $0 > 0 }) ?? true else { return [] }
-        try Task.checkCancellation()
-        return try db.matches(word, media: media, limit: limit)
+    func matches(_ term: String, media: MediaFilter = .all, dates: ClosedRange<Day>? = nil,
+                 limit: Int? = nil) throws -> [Match] {
+        try db.matches(term, media: media, dates: dates, limit: limit)
     }
 
     // A prefix of exact hits is final even before all days have been scanned.
     // Keep one SQL cursor for the rest and cancel it when the user keeps typing.
-    nonisolated func searchResults(_ term: String, media: MediaFilter = .all, first: Int = 24) -> AsyncThrowingStream<[Match], Error> {
+    nonisolated func searchResults(_ term: String, media: MediaFilter = .all, dates: ClosedRange<Day>? = nil,
+                                   first: Int = 24) -> AsyncThrowingStream<[Match], Error> {
         AsyncThrowingStream { stream in
             let search = Task {
                 do {
-                    try await foreground { try $0.publish(term, media: media, first: max(1, first), into: stream) }
+                    try await foreground { try $0.publish(term, media: media, dates: dates, first: max(1, first), into: stream) }
                     stream.finish()
                 } catch { stream.finish(throwing: error) }
             }
@@ -337,12 +336,10 @@ actor JournalStore {
         }
     }
 
-    private func publish(_ term: String, media: MediaFilter, first: Int, into stream: AsyncThrowingStream<[Match], Error>.Continuation) throws {
-        let word = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !word.isEmpty || media != .all else { stream.yield([]); return }
-        try Task.checkCancellation()
+    private func publish(_ term: String, media: MediaFilter, dates: ClosedRange<Day>?, first: Int,
+                         into stream: AsyncThrowingStream<[Match], Error>.Continuation) throws {
         var shown = 0
-        let all = try db.matches(word, media: media, limit: first) { rows in
+        let all = try db.matches(term, media: media, dates: dates, limit: first) { rows in
             shown = rows.count
             stream.yield(rows)
         }

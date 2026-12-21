@@ -319,6 +319,7 @@ final class IntegrationTests: XCTestCase {
     }
 
     func testLockedWritingAndSingleReview() throws {
+        _ = try app.seedPastYears(1)
         try open()
         func write(_ text: String) {
             let input = see("editor.text")
@@ -376,6 +377,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertFalse(any["lock.proof"].exists)
         XCTAssertEqual(any.matching(NSPredicate(format: "identifier BEGINSWITH 'sky.day.'")).count, 0)
         sky.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.48)).tap()
+        XCTAssertFalse(any["sky.revisit"].exists)
         see("sky.search").tap()
         let proof = see("lock.proof")
         proof.tap()
@@ -383,8 +385,10 @@ final class IntegrationTests: XCTestCase {
         see("lock.proceed").tap()
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 10))
+        see("search.revisit")
         search.tap()
         search.typeText("24002")
+        XCTAssertFalse(any["search.revisit"].exists)
         let hit = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'search.20'")).firstMatch
         XCTAssertTrue(hit.waitForExistence(timeout: 6))
         hit.tap()

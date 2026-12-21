@@ -289,6 +289,19 @@ final class SkyTests: XCTestCase {
             XCTAssertEqual(presses, [true, false, true, false])
             let center = first.convert(CGPoint(x: first.bounds.midX, y: first.bounds.midY), to: sky)
             XCTAssertNil(sky.hitTest(CGPoint(x: (center.x + sky.bounds.midX) / 2, y: center.y), with: nil))
+            var opened = false
+            sky.onRevisit = { opened = true }
+            sky.update(frame, spots: [])
+            let hint = try XCTUnwrap(sky.accessibilityElements?.compactMap { $0 as? UIButton }.first)
+            XCTAssertEqual(hint.accessibilityIdentifier, "sky.revisit")
+            XCTAssertGreaterThanOrEqual(hint.bounds.height, 44)
+            XCTAssertLessThanOrEqual(hint.frame.maxY, first.convert(first.bounds, to: sky).minY)
+            XCTAssertTrue(sky.hitTest(center, with: nil) === first)
+            XCTAssertTrue(sky.hitTest(hint.center, with: nil) === hint)
+            hint.sendActions(for: .touchUpInside)
+            XCTAssertTrue(opened)
+            sky.onRevisit = nil
+            XCTAssertNil(sky.hitTest(hint.center, with: nil))
             sky.setMenu(false, motion: false)
             XCTAssertNil(sky.hitTest(center, with: nil))
         }

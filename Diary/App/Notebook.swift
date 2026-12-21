@@ -3,10 +3,21 @@ import UIKit
 
 @MainActor @Observable
 final class Notebook {
+    struct Revisit {
+        enum Source { case home, search }
+        let source: Source
+        let today: Day
+        let bookmark: SkyBookmark?
+    }
+
     let store: JournalStore
     let places = Places()
     let sync: CloudSync
-    private(set) var days = [Day]()
+    private(set) var days = [Day]() {
+        didSet { updatePastYears() }
+    }
+    private(set) var pastYears = [Day]()
+    private(set) var revisit: Revisit?
     private(set) var cloudHours: [Day: Int]?
     private(set) var focus: Day?
     private(set) var page: JournalEntry?
@@ -21,7 +32,9 @@ final class Notebook {
     private(set) var libraryRevision = 0
     @ObservationIgnored private var opening: Task<Void, Never>?
     @ObservationIgnored private var predictionsPaused = false
-    private(set) var window = WritingWindow()
+    private(set) var window = WritingWindow() {
+        didSet { if oldValue.today != window.today { updatePastYears() } }
+    }
     private(set) var otherAvailable = false
     private(set) var sealCount = 0
     var showingLate = false
@@ -53,6 +66,23 @@ final class Notebook {
     var visible: [Passage] { showingLate ? page?.late.map(\.groupingPhotos) ?? [] : passages }
     var editable: Bool { page?.editable(in: window) == true }
     var hasContent: Bool { passages.contains { !$0.isEmpty } }
+
+    private func updatePastYears() {
+        pastYears = store.writing == nil ? window.today.pastYears(in: days) : []
+    }
+
+    // A reader left open over midnight keeps its original month and day.
+    var readingDays: [Day] {
+        guard let revisit else { return days }
+        return revisit.today == window.today ? pastYears : revisit.today.pastYears(in: days)
+    }
+
+    func neighbor(of day: Day, older: Bool) -> Day? {
+        let order = readingDays
+        guard let i = order.firstIndex(of: day) else { return nil }
+        let next = i + (older ? 1 : -1)
+        return order.indices.contains(next) ? order[next] : nil
+    }
 
     func updateViewport(size: CGSize, scale: CGFloat) {
         let previous = (viewport, displayScale)
@@ -118,9 +148,10 @@ final class Notebook {
         if let entry, !entry.isEmpty {
             showingLate = entry.passages.isEmpty || (showingLate && page?.day == entry.day && !entry.late.isEmpty)
             page = entry
-            focus = entry.day
+            if revisit == nil { focus = entry.day }
             passages = entry.passages.map(\.groupingPhotos)
         } else {
+            revisit = nil
             firstScreen = nil
             page = nil
             passages = []
@@ -131,12 +162,13 @@ final class Notebook {
     // Reading is reversible. Keep the previous page interactive while a
     // missing target is prepared, without borrowing the editor's busy flag.
     func requestRead(_ day: Day, late: Bool = false, containing passage: UUID? = nil, origin: SkyBookmark? = nil,
+                     revisit: Revisit? = nil,
                      completion: @escaping @MainActor () -> Void = {}) {
         cancelRead()
         opening = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
             do {
-                try await read(day, late: late, containing: passage)
+                try await read(day, late: late, containing: passage, revisit: revisit)
                 if let origin { skyOrigin = origin }
             } catch is CancellationError { }
             catch { if !Task.isCancelled { notice = error.localizedDescription } }
@@ -153,8 +185,13 @@ final class Notebook {
         readRevision &+= 1
     }
 
-    func read(_ day: Day, late: Bool = false, containing passage: UUID? = nil) async throws {
+    func read(_ day: Day, late: Bool = false, containing passage: UUID? = nil, revisit: Revisit? = nil) async throws {
         guard !writing else { throw JournalFailure.busy }
+        if let revisit {
+            let continuing = self.revisit?.today == revisit.today
+            guard store.writing == nil, (continuing ? readingDays : pastYears).contains(day),
+                  continuing || revisit.today == window.today else { throw CancellationError() }
+        }
         readRevision &+= 1
         let request = readRevision
         homeTask?.cancel()
@@ -178,8 +215,16 @@ final class Notebook {
             try Task.checkCancellation()
             guard !writing, request == readRevision, !store.media.session.locked else { throw CancellationError() }
             guard generation == libraryRevision else { continue }
+            if let revisit, self.revisit?.today != revisit.today, revisit.today != Day(.now) {
+                throw CancellationError()
+            }
             firstScreen = prepared
             entryCache[day] = entry
+            self.revisit = revisit
+            if let bookmark = revisit?.bookmark {
+                skyOrigin = bookmark
+                focus = bookmark.day
+            }
             display(entry)
             showingLate = useLate
             scheduleNeighborPreload(around: day)
@@ -191,10 +236,7 @@ final class Notebook {
         #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("-DiaryNoGesturePrediction") { return }
         #endif
-        guard !predictionsPaused, !writing, let day = page?.day, let i = days.firstIndex(of: day) else { return }
-        let next = i + (older ? 1 : -1)
-        guard days.indices.contains(next) else { return }
-        let target = days[next]
+        guard !predictionsPaused, !writing, let day = page?.day, let target = neighbor(of: day, older: older) else { return }
         if prioritizedTarget?.day == target { return }
         prioritizedTarget?.task.cancel()
         prioritizedTarget = (target, Task { [weak self] in
@@ -278,11 +320,12 @@ final class Notebook {
     private func scheduleNeighborPreload(around day: Day) {
         neighborTask?.cancel()
         endPrioritizing()
-        guard !predictionsPaused, !store.media.session.locked, let i = days.firstIndex(of: day) else {
+        let order = readingDays
+        guard !predictionsPaused, !store.media.session.locked, let i = order.firstIndex(of: day) else {
             entryCache.removeAll()
             return
         }
-        let neighbors = [i + 1, i - 1].filter { days.indices.contains($0) }.map { days[$0] }
+        let neighbors = [i + 1, i - 1].filter { order.indices.contains($0) }.map { order[$0] }
         entryCache = entryCache.filter { $0.key == day || neighbors.contains($0.key) }
         neighborTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
@@ -327,9 +370,8 @@ final class Notebook {
     }
 
     func step(older: Bool) async throws {
-        guard let day = page?.day, let i = days.firstIndex(of: day) else { return }
-        let next = i + (older ? 1 : -1)
-        if days.indices.contains(next) { try await read(days[next]) }
+        guard let day = page?.day, let next = neighbor(of: day, older: older) else { return }
+        try await read(next, revisit: revisit)
     }
 
     func start(_ day: Day? = nil) async throws {
@@ -355,6 +397,7 @@ final class Notebook {
     }
 
     private func enterEditor(_ ticket: EditSession) {
+        revisit = nil
         entryCache.removeAll()
         session = ticket
         page = ticket.entry

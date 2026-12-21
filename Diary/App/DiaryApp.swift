@@ -1,6 +1,23 @@
 import CloudKit
 import SwiftUI
 
+#if DEBUG && targetEnvironment(simulator)
+private extension JournalStore {
+    // Historical dates cannot be backdated in the editor. Only seed a fresh UI test library.
+    func seedTestEntries(_ data: Data) throws {
+        guard writing == nil, try days().isEmpty else { return }
+        let entries = try JSONDecoder().decode([String: String].self, from: data)
+        for (key, text) in entries.sorted(by: { $0.key < $1.key }) {
+            guard let day = Day(key) else { throw JournalFailure.invalid }
+            let date = day.date(in: .gmt)
+            let ticket = try begin(day, at: date, zone: .gmt)
+            let part = Passage(beganAt: date, modifiedAt: date, blocks: [DiaryBlock(text: text)])
+            _ = try save([part], in: ticket, revision: 1, mode: .seal, at: date, zone: .gmt)
+        }
+    }
+}
+#endif
+
 extension UIColor {
     static let diaryAccent = WritingInk.pair(0x825620, 0.94, 0.83, 0.67)
 }
@@ -372,6 +389,12 @@ struct LibraryRoot: View {
                     if let writingKey { return try WritingInbox.begin(beside: root, publicKey: writingKey) }
                     return try JournalStore(folder: root, access: access)
                 }.value
+                #if DEBUG && targetEnvironment(simulator)
+                if !publicDesk, UUID(uuidString: directory) != nil,
+                   let sample = ProcessInfo.processInfo.environment["DiaryTestEntries"] {
+                    try await store.seedTestEntries(Data(sample.utf8))
+                }
+                #endif
                 let notebook = Notebook(store: store, locate: locate)
                 if publicDesk {
                     guard !Task.isCancelled, lock.status == .locked else { return }
@@ -445,6 +468,7 @@ private struct Home: View {
     private var theme: SkyTheme { themes.current ?? .nebula }
     @AppStorage("fingerGlow") private var fingerGlow = true
     @AppStorage("learned") private var learned = false
+    @AppStorage("revisitOpenedOn") private var revisitOpenedOn = ""
     @State private var panel: HomePanel?
     @State private var readyTheme: SkyTheme?
     @State private var hint = false
@@ -468,7 +492,10 @@ private struct Home: View {
         let review: (() -> Void)? = publicDesk ? {
             lock.requestReview(.entry(day, passage: book.passages.first { !$0.isEmpty }?.id))
         } : nil
-        return JournalPage(book: book, day: day, review: review)
+        // Keep the outgoing paper's layout after close clears the live notebook.
+        // In the editor, continue observing changes locally as the user types.
+        return JournalPage(book: book, day: day, reading: book.writing ? nil : book.visible,
+                           years: book.revisit == nil ? [] : book.readingDays, review: review)
             .environment(publicDesk ? nil : lock)
     }
 
@@ -573,7 +600,7 @@ private struct Home: View {
             switch action {
             case .write: compose()
             case .search:
-                if publicDesk { lock.requestReview(.search) } else { panel = .search }
+                if publicDesk { lock.requestReview(.search) } else { panel = .search(nil) }
             case .random: randomEntry()
             }
         }
@@ -585,11 +612,17 @@ private struct Home: View {
         .onChange(of: phase) { _, state in
             if state != .active { book.preserveDraft() }
             if state == .background {
+                if book.page == nil { book.cancelRead() }
                 book.places.forget()
                 book.firstScreen?.clear()
                 SkyCache.trim(background: true)
                 DiaryImages.trim(keeping: [], aggressive: true)
             }
+        }
+        .onChange(of: book.revisit?.today) { _, date in
+            // Record only the local day of a successful visit, never the
+            // years available in the library or the entry the reader chose.
+            if let date { revisitOpenedOn = date.description }
         }
         .task(id: !publicDesk && !covered && phase == .active && readyTheme == theme && lock.review != nil) {
             guard !publicDesk, !covered, phase == .active, readyTheme == theme,
@@ -599,7 +632,7 @@ private struct Home: View {
             switch target {
             case .overview: overview = true
             case .settings: panel = .settings
-            case .search: panel = .search
+            case .search: panel = .search(nil)
             case .random, .latest, .entry:
                 if let item = target.destination(in: book.days) {
                     book.requestRead(item.day, containing: item.passage)
@@ -634,6 +667,14 @@ private struct Home: View {
         }
     }
 
+    private var revisitAction: ((SkyBookmark?) -> Void)? {
+        guard !publicDesk, !covered, let day = book.pastYears.first,
+              revisitOpenedOn != book.window.today.description else { return nil }
+        return { bookmark in
+            book.requestRead(day, revisit: .init(source: .home, today: book.window.today, bookmark: bookmark))
+        }
+    }
+
     private var sky: some View {
         let review: ((PrivacyLock.Review) -> Void)? = publicDesk ? { lock.requestReview($0) } : nil
         return DiarySky(days: publicDesk ? [] : book.days, focus: publicDesk ? nil : book.focus, theme: theme,
@@ -643,7 +684,12 @@ private struct Home: View {
                     guard ready == theme, !covered, phase == .active,
                           ready != .cloudDream || book.cloudHours != nil else { return }
                     readyTheme = ready
-                    if book.returning { book.close() }
+                    if book.returning {
+                        if let visit = book.revisit, visit.source == .search {
+                            panel = .search(visit.bookmark, returningTo: book.page?.day)
+                        }
+                        book.close()
+                    }
                     painted(ready)
                  },
                  onCompose: compose,
@@ -658,6 +704,8 @@ private struct Home: View {
                     else { panel = $0 }
                  },
                  onRandom: randomEntry,
+                 onRevisit: revisitAction,
+                 restoreMenu: book.returning && book.revisit?.source == .home,
                  protectedReview: review,
                  overview: $overview)
         .disabled(panel != nil || book.busy || book.returning || book.notice != nil || covered || inviting)

@@ -1,8 +1,75 @@
 import SwiftUI
 
+/// A few years align to the right of the search label or to the centre of
+/// the paper. Longer histories keep their full touch targets and scroll.
+struct RevisitYears: View {
+    let days: [Day]
+    var selected: Day?
+    var returningTo: Day?
+    let select: (Day) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    @ScaledMetric(relativeTo: .callout) private var yearWidth: CGFloat = 58
+
+    var body: some View {
+        GeometryReader { bounds in
+            // A resting edge should never cut through a digit. For longer lists
+            // fit a whole number of years and settle on a full cell after a drag.
+            let minimum = min(74, max(54, yearWidth)) + (selected == nil ? 0 : 8)
+            let count = max(1, Int(bounds.size.width / minimum))
+            let width = days.count >= count ? bounds.size.width / CGFloat(count) : minimum + 4
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 0) {
+                        ForEach(days, id: \.self) { day in
+                            yearButton(day, width: min(width, bounds.size.width))
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .scrollIndicators(.hidden)
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
+                .defaultScrollAnchor(selected == nil ? .trailing : .center, for: .alignment)
+                .onChange(of: selected ?? returningTo, initial: true) { old, day in
+                    guard days.count > count, let day, let index = days.firstIndex(of: day) else { return }
+                    let first = min(max(0, index - count / 2), days.count - count)
+                    withAnimation(reduced || old == day ? nil : .easeInOut(duration: 0.24)) {
+                        proxy.scrollTo(days[first], anchor: .leading)
+                    }
+                }
+            }
+            .id(count)
+        }
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .frame(height: 44)
+    }
+
+    private func yearButton(_ day: Day, width: CGFloat) -> some View {
+        let active = selected == day
+        return Button { select(day) } label: {
+            Text(verbatim: String(day.year))
+                .font(.custom("Georgia", size: 16, relativeTo: .callout))
+                .tracking(0.8).lineLimit(1).minimumScaleFactor(0.8)
+                .frame(width: width, height: 44)
+                .foregroundStyle(active ? WritingInk.moon : WritingInk.gold)
+                .overlay(alignment: .bottom) {
+                    if active { Circle().fill(WritingInk.gold).frame(width: 3, height: 3).padding(.bottom, 4) }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(day.description)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityIdentifier((selected == nil ? "search.year." : "reader.year.") + String(day.year))
+    }
+}
+
 struct JournalPage: View {
     let book: Notebook
     let day: Day
+    let reading: [Passage]?
+    let years: [Day]
     var review: (() -> Void)? = nil
     @State private var importing = false
     @State private var selected: Passage?
@@ -41,6 +108,21 @@ struct JournalPage: View {
             .transition(pageTransition(width: bounds.size.width))
             .animation(writing || reduceMotion ? nil : .easeInOut(duration: 0.24), value: day)
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if years.count > 1 {
+                RevisitYears(days: years, selected: day) { target in
+                    guard !book.busy, !book.returning, !importing, let revisit = book.revisit else { return }
+                    if release != nil {
+                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.16)) { release = nil }
+                    }
+                    if target == day { book.cancelRead(); return }
+                    direction = target < day ? -1 : 1
+                    book.requestRead(target, revisit: revisit)
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 4)
+            }
+        }
         .onChange(of: day) { release = nil }
         .onPreferenceChange(AudioSeekBounds.self) { seekBounds = $0 }
         .onPreferenceChange(ComposerBusyKey.self) { importing = $0 }
@@ -64,7 +146,7 @@ struct JournalPage: View {
 
     private var composition: some View {
         let ticket = book.session?.id
-        let visible = book.visible
+        let visible = reading ?? book.visible
         return DiaryComposer(passages: Binding(
             get: { ticket != nil && ticket == book.session?.id ? book.visible : visible },
             set: { if let ticket, ticket == book.session?.id { book.replace($0) } }),
@@ -109,7 +191,7 @@ struct JournalPage: View {
             }
             Spacer(minLength: 0)
             if !writing, book.page?.late.isEmpty == false {
-                Button { book.requestRead(day, late: !book.showingLate) } label: {
+                Button { book.requestRead(day, late: !book.showingLate, revisit: book.revisit) } label: {
                     (book.showingLate ? JournalGlyph.book : JournalGlyph.history).scaleEffect(0.88)
                 }
                 .buttonStyle(JournalButtonStyle())
@@ -147,7 +229,7 @@ struct JournalPage: View {
                     JournalGlyph.close
                 }
                 .buttonStyle(JournalButtonStyle(resting: 0.62, disc: false))
-                .accessibilityLabel("回到首页")
+                .accessibilityLabel(book.revisit?.source == .search ? "返回检索" : "回到首页")
                 .accessibilityIdentifier("reader.close")
                 .allowsHitTesting(!book.returning)
             }
@@ -196,7 +278,7 @@ struct JournalPage: View {
         guard !reduceMotion else { return 0 }
         let dx = delta.width
         let travel = max(0, abs(dx) - max(12, abs(delta.height) * 2))
-        let edge = day == (dx < 0 ? book.days.last : book.days.first)
+        let edge = day == (dx < 0 ? book.readingDays.last : book.readingDays.first)
         return (dx < 0 ? -1 : 1) * (edge ? 9 : 26) * tanh(travel / 145)
     }
 
@@ -231,12 +313,9 @@ struct JournalPage: View {
                 let dx = value.translation.width
                 guard abs(dx) > max(65, abs(value.translation.height) * 2), canTurn(value) else { return }
                 if let review { review(); return }
-                guard day != (dx < 0 ? book.days.last : book.days.first) else { return }
-                guard let index = book.days.firstIndex(of: day) else { return }
-                let destination = index + (dx < 0 ? 1 : -1)
-                guard book.days.indices.contains(destination) else { return }
+                guard let destination = book.neighbor(of: day, older: dx < 0) else { return }
                 release = (day, pagePull(value.translation))
-                book.requestRead(book.days[destination]) {
+                book.requestRead(destination, revisit: book.revisit) {
                     if book.page?.day == day {
                         withAnimation(reduceMotion ? nil : .smooth(duration: 0.23)) { release = nil }
                     }
