@@ -98,6 +98,11 @@ struct JournalEntry: Codable, Equatable, Sendable {
     // closes the editor without invalidating another device's last live session.
     private(set) var fixedIDs: Set<UUID>?
     private(set) var fixedAt: [UUID: Date]? // Only for passages sealed independently after the first seal.
+    // An independently sealed version may land on the second page. The
+    // original page can also hold a seal (or a deletion) for the same ID.
+    private(set) var fixedLateAt: [UUID: Date]?
+    // A later effective revision of the same writing, without changing the
+    // original stamp. Only needed for a restore or coalesced identical copies.
     private(set) var restored: [UUID: Date]?
     var manualSeal: Date? { fixedIDs == nil ? nil : sealedAt }
     var additionalTitle: String {
@@ -128,7 +133,19 @@ struct JournalEntry: Codable, Equatable, Sendable {
     }
 
     func sameContent(as other: Self) -> Bool {
-        day == other.day && passages == other.passages && late == other.late
+        day == other.day && sealedAt == other.sealedAt && fixedIDs == other.fixedIDs &&
+            fixedAt == other.fixedAt && fixedLateAt == other.fixedLateAt && removals == other.removals &&
+            passages == other.passages && late == other.late
+    }
+
+    func matchesBackup(_ saved: Self) -> Bool {
+        guard sameContent(as: saved) else { return false }
+        // Reinstating a missing day creates a local receipt. Re-reading that
+        // backup must still be a no-op, but never ignore a newer saved receipt.
+        return saved.restored?.allSatisfy { id, time in
+            if let current = restored?[id] { return current >= time }
+            return false
+        } ?? true
     }
 
     var media: [MediaFile] { (passages + late).flatMap(\.media) }
@@ -171,6 +188,17 @@ struct JournalEntry: Codable, Equatable, Sendable {
         passages = content
     }
 
+    private struct Frozen {
+        let passage: Passage
+        let at: Date
+
+        static func precedes(_ lhs: Self, _ rhs: Self) -> Bool {
+            if lhs.at != rhs.at { return lhs.at < rhs.at }
+            return lhs.passage != rhs.passage &&
+                lhs.passage.preferred(over: rhs.passage, before: lhs.at) == lhs.passage
+        }
+    }
+
     /// Multiple devices may submit the same snapshot. A merge must be idempotent.
     func merging(_ other: Self) -> Self {
         guard day == other.day, self != other else { return self }
@@ -178,85 +206,132 @@ struct JournalEntry: Codable, Equatable, Sendable {
         let sources = [self, other]
         let seal = sources.compactMap(\.manualSeal).min()
         result.sealedAt = seal ?? sources.compactMap(\.sealedAt).min()
-        // A later seal may freeze an independent passage that the first
-        // device never saw. Keep its own cutoff across replay, even when a
-        // third device supplies a conflicting seal or an old deletion.
+        // Resolve explicit seals per passage before classifying either page.
+        // A third replica can move the day's boundary earlier at any time.
         var fixed = [UUID: Date]()
         var picked = [UUID: Passage]()
+        var separate = [UUID: Passage]()
+        var fixedLate = [UUID: Date]()
         if let seal {
+            var versions = [UUID: [Frozen]]()
             for source in sources {
                 guard let date = source.manualSeal, let ids = source.fixedIDs else { continue }
                 for p in source.passages where ids.contains(p.id) {
-                    let when = source.fixedAt?[p.id] ?? date
-                    guard when == seal || p.revision <= seal else { continue }
-                    if let first = fixed[p.id], first < when { continue }
-                    let equal = fixed[p.id] == when
-                    fixed[p.id] = when
-                    picked[p.id] = equal ? p.preferred(over: picked[p.id], before: when) : p
+                    versions[p.id, default: []].append(Frozen(passage: p, at: source.fixedAt?[p.id] ?? date))
+                }
+                for p in source.late {
+                    guard let when = source.fixedLateAt?[p.id] else { continue }
+                    versions[p.id, default: []].append(Frozen(passage: p, at: when))
+                }
+                for id in ids {
+                    let when = source.fixedAt?[id] ?? date
+                    fixed[id] = min(when, fixed[id] ?? when)
                 }
             }
-            for source in sources {
-                guard let date = source.manualSeal, let ids = source.fixedIDs else { continue }
-                for (id, removed) in source.removals where ids.contains(id) && (date == seal || removed <= seal) {
-                    let when = source.fixedAt?[id] ?? date
-                    if when < fixed[id] ?? .distantFuture {
-                        fixed[id] = when
-                        picked[id] = nil
+            for (id, records) in versions {
+                guard let first = records.min(by: Frozen.precedes) else { continue }
+                // An earlier sealed deletion keeps the original page empty,
+                // but cannot destroy another device's independently sealed text.
+                let deletedFirst = fixed[id].map { $0 < first.at } ?? false
+                if !deletedFirst { fixed[id] = nil }
+                if !deletedFirst && (first.at == seal || first.passage.revision <= seal) {
+                    picked[id] = first.passage
+                    fixed[id] = first.at
+                    if let other = records.lazy.filter({ !$0.passage.sameSealedWriting(as: first.passage) })
+                        .min(by: Frozen.precedes) {
+                        separate[id] = other.passage
+                        fixedLate[id] = other.at
                     }
+                } else {
+                    separate[id] = first.passage
+                    fixedLate[id] = first.at
                 }
             }
             result.fixedIDs = Set(fixed.keys)
             let later = fixed.filter { $0.value != seal }
             result.fixedAt = later.isEmpty ? nil : later
+            result.fixedLateAt = fixedLate.isEmpty ? nil : fixedLate
         }
-        var restored = [UUID: Date]()
+        // Compare the edit or restore of each candidate before applying a
+        // deletion. A restore cannot lend its date to another device's draft.
+        var latest = [UUID: (passage: Passage, clock: Date, late: Bool)]()
         for source in sources {
-            restored.merge(source.restored ?? [:], uniquingKeysWith: max)
-            for (id, time) in source.removals where picked[id] == nil {
-                // A deletion explicitly sealed on this device can have a logical
-                // revision later than its wall-clock seal after a clock correction.
-                guard time <= (seal ?? .distantFuture) ||
-                    (source.manualSeal == seal && source.fixedIDs?.contains(id) == true) else { continue }
-                result.removals[id] = max(time, result.removals[id] ?? .distantPast)
-            }
-        }
-        var separate = [UUID: Passage]()
-        var latest = [UUID: Passage]()
-        for source in sources {
-            for p in source.passages + source.late {
-                guard p.beganAt != nil else { continue }
-                if fixed[p.id] != nil {
-                    let original = picked[p.id]
-                    if let original {
-                        guard p.revision >= original.revision, !p.sameWriting(as: original) else { continue }
-                    } else {
-                        guard let removed = result.removals[p.id], p.revision > removed else { continue }
+            result.removals.merge(source.removals, uniquingKeysWith: max)
+            let receiptsOnLate = source.restored == nil ? [] : Set(source.late.map(\.id))
+            func record(_ p: Passage, late: Bool) {
+                let receipt = late || !receiptsOnLate.contains(p.id) ? source.restored?[p.id] : nil
+                let clock = max(p.revision, receipt ?? .distantPast)
+                if let prior = latest[p.id] {
+                    if prior.passage == p {
+                        latest[p.id] = (p, max(prior.clock, clock), prior.late || late)
+                        return
                     }
-                    separate[p.id] = p.preferred(over: separate[p.id], before: nil)
-                    continue
+                    if clock < prior.clock || (clock == prior.clock && !p.winsTie(with: prior.passage, at: clock)) {
+                        return
+                    }
                 }
-                if let deletion = result.removals[p.id], deletion >= max(p.revision, restored[p.id] ?? .distantPast) { continue }
-                // Unsealed replicas already coalesce an edit and its draft.
-                // Choose that same winner before deciding which page owns it.
-                latest[p.id] = p.preferred(over: latest[p.id], before: nil)
+                latest[p.id] = (p, clock, late)
             }
+            for p in source.passages { record(p, late: false) }
+            for p in source.late { record(p, late: true) }
         }
-        // A recovered recording or a new locked visit can have a clock
-        // earlier than the seal. Replaying it must not rewrite the original.
-        let alreadySeparate = Set(sources.flatMap { $0.late.map(\.id) })
-        for (id, p) in latest {
-            let afterSeal = seal.map { p.revision > $0 || (p.beganAt ?? .distantFuture) > $0 } ?? false
-            if alreadySeparate.contains(id) || afterSeal {
-                separate[id] = p
-            } else {
-                picked[id] = p
+        // A recovered recording or locked visit must stay on its own page,
+        // even after a clock correction. Keep frozen content and its stamps.
+        var restored = [UUID: Date]()
+        for (id, version) in latest {
+            if let deletion = result.removals[id], deletion >= version.clock { continue }
+            result.removals[id] = nil
+            let p = version.passage
+            if fixedLate[id] == nil && !p.sameSealedWriting(as: picked[id]) {
+                let afterSeal = seal.map { p.revision > $0 || (p.beganAt ?? .distantFuture) > $0 } ?? false
+                if fixed[id] != nil || version.late || afterSeal {
+                    separate[id] = p
+                } else {
+                    picked[id] = p
+                }
             }
+            // When the same words were saved again, the page keeps the
+            // original timestamp but must still beat intermediate edits.
+            guard let stored = separate[id] ?? picked[id], version.clock > stored.revision else { continue }
+            if fixedLate[id] != nil {
+                if let original = picked[id], version.clock <= original.revision { continue }
+                guard p.sameSealedWriting(as: stored) || p.sameSealedWriting(as: picked[id]) else { continue }
+            }
+            restored[id] = version.clock
         }
-        restored = restored.filter { picked[$0.key] != nil || separate[$0.key] != nil }
         result.restored = restored.isEmpty ? nil : restored
         result.passages = picked.values.sorted(by: Passage.chronological)
         result.late = separate.values.sorted(by: Passage.chronological)
         return result
+    }
+
+    // Each page has one slot per passage ID. Check the original snapshots,
+    // not just the last pair, before acknowledging or pruning any media.
+    func preservesSeals(from sources: [Self]) -> Bool {
+        guard fixedLateAt != nil || sources.contains(where: { $0.manualSeal != nil && !$0.late.isEmpty }) else {
+            return true
+        }
+        let originals = Dictionary(uniqueKeysWithValues: passages.map { ($0.id, $0) })
+        let additional = Dictionary(uniqueKeysWithValues: late.map { ($0.id, $0) })
+        func retained(_ p: Passage) -> Bool {
+            p.sameSealedWriting(as: originals[p.id]) || p.sameSealedWriting(as: additional[p.id])
+        }
+        for source in sources {
+            if let ids = source.fixedIDs {
+                for p in source.passages where ids.contains(p.id) && !retained(p) { return false }
+                // Older readers did not record which additional passages were
+                // sealed elsewhere. A missing timestamp is not proof of a draft.
+                for p in source.late where !retained(p) { return false }
+            }
+            guard let fixedLateAt else { continue }
+            for p in source.passages + source.late where fixedLateAt[p.id] != nil {
+                // A newer offline edit also needs a free slot.
+                let clock = max(p.revision, source.restored?[p.id] ?? .distantPast)
+                if let frozen = additional[p.id], clock >= frozen.revision,
+                   removals[p.id].map({ $0 >= clock }) != true, !retained(p) { return false }
+            }
+        }
+        return true
     }
 }
 
@@ -281,12 +356,27 @@ extension Passage {
         blocks == original?.blocks && city == original?.city && place == original?.place
     }
 
+    fileprivate func sameSealedWriting(as original: Passage?) -> Bool {
+        beganAt == original?.beganAt && offsetSeconds == original?.offsetSeconds &&
+            dateOnly == original?.dateOnly && sameWriting(as: original)
+    }
+
     fileprivate func preferred(over old: Passage?, before seal: Date?) -> Passage {
         guard let old else { return self }
         let newTime = revision, oldTime = old.revision
         if let seal, (oldTime <= seal) != (newTime <= seal) { return oldTime <= seal ? old : self }
         if oldTime != newTime { return oldTime > newTime ? old : self }
         return old == self || old.tieBreak > tieBreak ? old : self
+    }
+
+    // A restored copy can have an older physical stamp than its logical
+    // revision. Resolve a simultaneous edit by the same content on replay.
+    fileprivate func winsTie(with other: Passage, at clock: Date) -> Bool {
+        var a = self, b = other
+        a.modifiedAt = clock
+        b.modifiedAt = clock
+        if a == b { return preferred(over: other, before: nil) == self }
+        return a.tieBreak > b.tieBreak
     }
 
     private var tieBreak: String {
@@ -314,10 +404,16 @@ enum JournalFailure: LocalizedError {
 extension JournalEntry {
     /// Check record structure and identity before syncing or restoring an entry.
     func validate() throws {
-        guard late.isEmpty || sealedAt != nil else { throw JournalFailure.invalid }
+        guard sealedAt != nil || (late.isEmpty && fixedIDs == nil) else { throw JournalFailure.invalid }
         if let fixedAt {
             guard let seal = manualSeal, let fixedIDs, fixedAt.allSatisfy({
                 fixedIDs.contains($0.key) && $0.value > seal && $0.value.timeIntervalSinceReferenceDate.isFinite
+            }) else { throw JournalFailure.invalid }
+        }
+        if let fixedLateAt {
+            let ids = Set(late.map(\.id))
+            guard let seal = manualSeal, fixedLateAt.allSatisfy({
+                ids.contains($0.key) && $0.value >= seal && $0.value.timeIntervalSinceReferenceDate.isFinite
             }) else { throw JournalFailure.invalid }
         }
         // An offline revision and the original can share identities on their

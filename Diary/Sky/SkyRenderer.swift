@@ -40,8 +40,11 @@ final class SkyRenderer {
     private(set) var preparation: Task<Void, Never>?
     private(set) var lighting: Task<Void, Never>?
 
-    init(art: SkyArt) {
+    var visiblePaint: [Int: SkyBeaconPaint] { beacons.mapValues(\.paint) }
+
+    init(art: SkyArt, prepared: [Int: SkyBeaconPaint] = [:]) {
         self.art = art
+        self.prepared = prepared
         lettering = SkyCalendarInk(ink: art.marks)
         layer.masksToBounds = true
         let shade: (CGFloat,CGFloat,CGFloat) = switch art.theme {
@@ -181,6 +184,20 @@ final class SkyRenderer {
         }
     }
 
+    // A returning reader already has a complete paper on screen. Prepare
+    // only missing lights before presenting the first frame on the main actor.
+    static func opening(_ timeline: SkyTimeline, at scroll: CGFloat, art: SkyArt,
+                        reusing prior: [Int: SkyBeaconPaint]) async -> [Int: SkyBeaconPaint] {
+        let target = timeline.visible(at: scroll)
+        let kept = prior.filter { index, paint in
+            target.contains(index) && paint.rank == timeline.rank(index) && (!art.theme.isRiver || paint.haze != nil)
+        }
+        let missing = target.filter { kept[$0] == nil }
+        if missing.isEmpty { return kept }
+        let added = await paint(missing, in: timeline, art: art, sharing: Array(kept.values))
+        return kept.merging(added) { first, _ in first }
+    }
+
     @concurrent private static func paint(_ indices: [Int], in timeline: SkyTimeline, art: SkyArt,
                                           sharing prior: [SkyBeaconPaint]) async -> [Int: SkyBeaconPaint] {
         var available = prior
@@ -197,8 +214,9 @@ final class SkyRenderer {
         return result
     }
 
-    func clearDays() {
+    func clearDays(reusing visible: Range<Int>? = nil) {
         stopPreparing()
+        if let visible { prepared = visiblePaint.filter { visible.contains($0.key) } }
         for beacon in beacons.values { beacon.body.removeFromSuperlayer() }
         beacons.removeAll(keepingCapacity: true)
         sites.removeAll(keepingCapacity: true)
@@ -370,35 +388,38 @@ final class SkyRenderer {
             grains = Array(repeating: SkyGrain(), count: count)
             sky_scatter_dust(&grains, Int32(count), Int32(width), Int32(height),
                              destinations, Int32(destinations.count), fieldSeed)
-        } else {
-            guard f.time != lastDust || dust.bounds.width != f.width else { return }
-            for i in destinations.indices {
-                let day = Int(destinations[i].day)
-                if let beacon = beacons[day] {
-                    destinations[i] = beacon.anchor(day, scale: scale)
-                } else {
-                    destinations[i].weight = 0
-                }
-            }
+        } else if f.time == lastDust && dust.bounds.width == f.width {
+            return
         }
-        if art.theme == .whiteNebula {
-            // The last grains overlap the luminous core. Hand the light to its
-            // rays before the grains can saturate a whole patch of sky.
-            let weight = Float(1 - 0.91 * smooth((f.dustPhase - 0.25) / 0.47))
-            for i in destinations.indices { destinations[i].weight *= weight }
+        // Scatter uses unattenuated anchors. For painting, take each day's
+        // current opacity and hand light to the white core's rays just once.
+        let gain: Float = art.theme == .whiteNebula ? Float(1 - 0.91 * smooth((f.dustPhase - 0.25) / 0.47)) : 1
+        for i in destinations.indices {
+            let day = Int(destinations[i].day)
+            guard let beacon = beacons[day] else {
+                destinations[i].weight = 0
+                continue
+            }
+            let anchor = beacon.anchor(day, scale: scale)
+            destinations[i] = anchor
+            destinations[i].weight = anchor.weight * gain
+        }
+        lastDust = f.time
+        let phase = Float(f.dustPhase)
+        guard sky_dust_can_light(destinations, Int32(destinations.count), grains, Int32(grains.count), phase) != 0 else {
+            // Keep the flight so a later visible frame cannot reseed it.
+            dust.contents = nil
+            dustBuffers = nil
+            return
         }
         if dustBuffers == nil { dustBuffers = DustBuffers() }
         let map = SkyTexture(width: width, height: height, dust: dustBuffers) { pixels in
-            sky_paint_dust(pixels, Int32(width), Int32(height), destinations, Int32(destinations.count),
-                           grains, Int32(grains.count), Float(f.dustPhase))
-            if art.theme == .whiteNebula {
-                sky_white_dust(pixels, Int32(width * height))
-            }
+            let paint = art.theme == .whiteNebula ? sky_paint_white_dust : sky_paint_dust
+            paint(pixels, Int32(width), Int32(height), destinations, Int32(destinations.count), grains, Int32(grains.count), phase)
         }
         dust.frame = CGRect(x: 0, y: 0, width: f.width, height: CGFloat(height) / scale)
         dust.contents = map?.image
         dust.opacity = 1
-        lastDust = f.time
     }
 
     private func drawField(_ f: SkyFrame) {

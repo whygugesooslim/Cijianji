@@ -7,6 +7,7 @@ struct SyncAgreement: Codable, Equatable, Sendable {
     var link: FolderLink?
     var candidates: Int?
     var recoverGaps: Bool?
+    var joiningDrafts: Set<Day>?
 
     func objectID(for day: Day) -> String {
         let source = Data((installation.uuidString + day.description).utf8)
@@ -43,7 +44,13 @@ extension JournalStore {
         }
         try db.transaction {
             try db.prepareSync(reset: reset)
-            if reset { try db.markAllChanged() }
+            if reset {
+                try db.markAllChanged()
+                // Only the open drafts that existed before pairing. A later
+                // edit makes the entire day dirty, including old paragraphs.
+                let open = try db.days(unsealedOnly: true)
+                if !open.isEmpty { plan.joiningDrafts = Set(open) }
+            }
             try Task.checkCancellation()
             try db.setMetadata(Self.folderPlan, plan)
         }
@@ -72,19 +79,22 @@ extension JournalStore {
         let seen = try db.knownPages()
         let missing = seen.subtracting(available.pages)
         let arrivals = available.pages.subtracting(seen)
+        var pendingError: Error? = available.hasInvalidPage ? FolderFailure.invalidObject : nil
         if !arrivals.isEmpty {
-            try await stagePages(arrivals.sorted(), remote: remote, cipher: cipher, check: stillCurrent)
+            let issue = try await stagePages(arrivals.sorted(), remote: remote, cipher: cipher, check: stillCurrent)
+            pendingError = pendingError ?? issue
         }
 
         if try (preparingCleanup || !missing.isEmpty) &&
             (db.hasUnknownSources || (!missing.isEmpty && !db.currentPages().isDisjoint(with: missing))) {
             // Fill legacy owner mappings on explicit cleanup. A repacked
             // head may also be known before its previous page disappears.
-            try await stagePages(available.pages.intersection(seen).sorted(), remote: remote, cipher: cipher,
-                                 check: stillCurrent)
+            let issue = try await stagePages(available.pages.intersection(seen).sorted(), remote: remote,
+                                             cipher: cipher, check: stillCurrent)
+            pendingError = pendingError ?? issue
         }
+        let incompletePages = pendingError != nil
         let days = try db.stagedDays()
-        var pendingError: Error?
         var unreported = false
         var lastReport: ContinuousClock.Instant?
         func reported() throws {
@@ -95,7 +105,7 @@ extension JournalStore {
             try stillCurrent()
         }
 
-        if !days.isEmpty {
+        if !days.isEmpty || incompletePages {
             do {
                 try await remote.verify(cipher)
                 try stillCurrent()
@@ -108,10 +118,16 @@ extension JournalStore {
                         try Task.checkCancellation()
                         let local = try db.entry(next.day)
                         let incoming = try db.snapshots(next.day, cipher: cipher)
-                        let merged = try combine(local, incoming)
-                        batch.append(IncomingDay(local: local, items: incoming, merged: merged))
                         bytes += next.bytes
                         remaining.removeFirst()
+                        do {
+                            let merged = try combine(local, incoming, joining: plan.joiningDrafts?.contains(next.day) == true)
+                            batch.append(IncomingDay(local: local, items: incoming, merged: merged))
+                        } catch FolderFailure.sealConflict(let day) {
+                            // Neither acknowledge the incoming heads nor publish
+                            // over them. Their pending references protect media.
+                            if pendingError == nil { pendingError = FolderFailure.sealConflict(day) }
+                        }
                     }
                     var files = [UUID: RequiredAsset]()
                     var failed = [UUID: Error]()
@@ -142,6 +158,10 @@ extension JournalStore {
                                 try Task.checkCancellation()
                                 let day = ready.removeFirst()
                                 for item in day.items { try db.finishIncoming(item) }
+                                if !incompletePages, plan.joiningDrafts?.remove(day.merged.day) != nil {
+                                    if plan.joiningDrafts?.isEmpty == true { plan.joiningDrafts = nil }
+                                    try db.setMetadata(Self.folderPlan, plan)
+                                }
                                 let covered = day.items.contains { $0.snapshot.entry == day.merged }
                                 if day.local != day.merged {
                                     try db.put(day.merged, dirty: day.local != nil && !covered)
@@ -171,14 +191,13 @@ extension JournalStore {
         }
 
         if pendingError == nil, !days.isEmpty { try db.clearStage() }
-        if !missing.isEmpty || plan.recoverGaps == true {
-            // A missing historical page is harmless only if all its heads
-            // are accounted for. A reselected folder can be reseeded from
-            // the merged library without clearing any inbox or tombstones.
-            let incomplete = try !missing.isEmpty &&
-                (db.hasUnknownSources || !db.currentPages().isDisjoint(with: missing))
-            guard !incomplete || plan.recoverGaps == true else { throw FolderFailure.missingPage }
-            if incomplete, let pendingError { throw pendingError }
+        // A missing current head still requires explicit reselection, even
+        // if a different page failed. Never reseed from a partial inventory.
+        let incomplete = try !missing.isEmpty &&
+            (db.hasUnknownSources || !db.currentPages().isDisjoint(with: missing))
+        guard !incomplete || plan.recoverGaps == true else { throw FolderFailure.missingPage }
+        if incomplete, let pendingError { throw pendingError }
+        if !incompletePages && (!missing.isEmpty || plan.recoverGaps == true) {
             try await remote.verify(cipher)
             try stillCurrent()
             try db.transaction {
@@ -195,6 +214,12 @@ extension JournalStore {
         }
         if preparingCleanup, pendingError == nil { try db.retireOwnReferences(plan) }
         let blocked = try pendingError == nil ? Set<Day>() : Set(db.stagedDays().map(\.day))
+        // An interrupted day keeps its first-merge rule through a restart.
+        if !incompletePages, let drafts = plan.joiningDrafts, !drafts.isSubset(of: blocked) {
+            let waiting = drafts.intersection(blocked)
+            plan.joiningDrafts = waiting.isEmpty ? nil : waiting
+            try db.setMetadata(Self.folderPlan, plan)
+        }
         let dirty = try db.days(visibleOnly: false, changedOnly: true).filter { !blocked.contains($0) }
         var outgoing = Publication()
         if !dirty.isEmpty {
@@ -227,37 +252,73 @@ extension JournalStore {
         let merged: JournalEntry
     }
 
-    /// Small immutable pages share a journal commit. A read failure still
-    /// checkpoints the preceding complete pages, never the failing one.
+    /// Only errors attributable to one immutable page may be deferred.
+    /// Cancellation, database, access and folder identity errors remain fatal.
+    private static func pageIssue(_ error: Error) throws -> Error {
+        try Task.checkCancellation()
+        switch error {
+        case FolderFailure.invalidObject, FolderFailure.waiting, JournalFailure.invalid: return error
+        case CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile: return FolderFailure.waiting
+        case is DecodingError, BackupCipher.Failure.invalidData, CocoaError.fileReadCorruptFile:
+            return FolderFailure.invalidObject
+        default: throw error
+        }
+    }
+
+    /// Pages share a commit, but no partial page may change a head, its media
+    /// references or the inbox. Unacknowledged pages return on the next sync.
     private func stagePages(_ pages: [String], remote: any SyncRepository, cipher: SyncCipher,
-                            check: () throws -> Void) async throws {
+                            check: () throws -> Void) async throws -> Error? {
         var batch = [(String, [String: Data])]()
         var bytes = 0, entries = 0
+        var problem: Error?
         func flush() throws {
             guard !batch.isEmpty else { return }
             try check()
             try db.transaction {
-                for (page, records) in batch { try db.stage(records, page: page, cipher: cipher) }
+                for (page, records) in batch {
+                    try db.execute("SAVEPOINT sync_page")
+                    do { try db.stage(records, page: page, cipher: cipher) }
+                    catch {
+                        let issue = try Self.pageIssue(error)
+                        try db.execute("ROLLBACK TO sync_page")
+                        problem = problem ?? issue
+                    }
+                    try db.execute("RELEASE sync_page")
+                }
             }
             batch.removeAll(keepingCapacity: true)
             bytes = 0
             entries = 0
         }
         var remaining = pages[...]
+        var individual = 0
         while !remaining.isEmpty {
             try check()
-            let ids = Array(remaining.prefix(8))
+            let ids = Array(remaining.prefix(individual > 0 ? 1 : 8))
             let results: SyncResults<[String: Data]>
             do { results = try await remote.readPages(ids) }
-            catch { try flush(); throw error }
+            catch {
+                try flush()
+                let issue = try Self.pageIssue(error)
+                // A provider can fail the coordinated group before naming a file.
+                if ids.count > 1 { individual = ids.count; continue }
+                results = [ids[0]: .failure(issue)]
+            }
             try check()
             guard let first = ids.first, results[first] != nil else { throw FolderFailure.invalidObject }
             for page in ids {
                 guard let result = results[page] else { break }
+                remaining.removeFirst()
+                if individual > 0 { individual -= 1 }
                 let records: [String: Data]
                 do { records = try result.get() }
-                catch { try flush(); throw error }
-                remaining.removeFirst()
+                catch {
+                    try flush()
+                    let issue = try Self.pageIssue(error)
+                    problem = problem ?? issue
+                    continue
+                }
                 let count = records.values.reduce(0) { $0 + $1.count }
                 if batch.count == 8 || bytes + count > 2 << 20 || entries + records.count > 32 || readerWaiting {
                     try flush()
@@ -269,16 +330,36 @@ extension JournalStore {
             }
         }
         try flush()
+        return problem
     }
 
-    private func combine(_ local: JournalEntry?, _ items: [SyncIncoming]) throws -> JournalEntry {
+    private func combine(_ local: JournalEntry?, _ items: [SyncIncoming], joining: Bool) throws -> JournalEntry {
         var result = local
         for item in items {
             let next = item.snapshot.entry
             result = result?.merging(next) ?? next
         }
-        guard let result else { throw JournalFailure.invalid }
+        guard var result else { throw JournalFailure.invalid }
+        // On first pairing a local paragraph can predate a peer's unrelated
+        // seal. Protect it from a later live deletion with a replay receipt,
+        // without claiming that the peer ever sealed this paragraph.
+        if joining, let local, local.sealedAt == nil, let seal = result.manualSeal,
+           !result.removals.isEmpty {
+            let present = Set((result.passages + result.late).map(\.id))
+            let saved = local.passages.filter { p in
+                guard let deleted = result.removals[p.id], deleted > seal else { return false }
+                return p.revision <= seal && !present.contains(p.id) && result.fixedIDs?.contains(p.id) != true
+            }
+            if !saved.isEmpty {
+                var original = JournalEntry(day: local.day, passages: saved)
+                original.reinstating(over: result, at: seal)
+                result = result.merging(original)
+            }
+        }
         try result.validate()
+        var sources = items.map(\.snapshot.entry)
+        if let local { sources.append(local) }
+        guard result.preservesSeals(from: sources) else { throw FolderFailure.sealConflict(result.day) }
         return result
     }
 

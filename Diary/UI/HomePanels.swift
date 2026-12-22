@@ -714,6 +714,7 @@ private struct SearchPanel: View {
     @State private var firstQuery = true
     @State private var shortReveal = false
     @State private var resolved: Request?
+    @State private var searching: Request?
     @State private var matches: [Match] = []
     @State private var error: String?
 
@@ -725,7 +726,7 @@ private struct SearchPanel: View {
     }
     private var current: Bool { resolved?.showsResults == true && resolved == request }
     private var notice: String? {
-        guard current else { return nil }
+        guard current else { return searching != nil && searching == request ? "正在检索…" : nil }
         return error ?? (matches.isEmpty ? "没有找到" : nil)
     }
 
@@ -751,7 +752,7 @@ private struct SearchPanel: View {
         let dateHeight: CGFloat = picker == nil ? (dates == nil ? 0 : 44) : SearchDatePicker.height
         // Retain the last resolved height across edits, including an empty
         // search. Shrinking to the field and opening again hides the first hit.
-        let rows = !showing || resolved == nil ? 0 : max(1, matches.count)
+        let rows = !showing || (resolved == nil && notice == nil) ? 0 : max(1, matches.count)
         let first = !showing && picker == nil && !composing && !lock.covered ? pastYears.first : nil
         let extra = first != nil ? max(48, bar) : rowHeight * CGFloat(rows)
         let controlGap: CGFloat = 6
@@ -853,7 +854,7 @@ private struct SearchPanel: View {
             .scrollBounceBehavior(.basedOnSize)
             .scrollDismissesKeyboard(.interactively)
             .allowsHitTesting(current || first != nil)
-            .accessibilityHidden(!current && first == nil)
+            .accessibilityHidden(!current && first == nil && notice == nil)
         }
         // Long lists already fill the drawer, so its outer height alone
         // cannot animate the results moving underneath the date controls.
@@ -879,6 +880,16 @@ private struct SearchPanel: View {
                     || target.filter != (resolved?.filter ?? .all) || target.dates != resolved?.dates
                 firstQuery = false
                 if !immediate { try await Task.sleep(for: .milliseconds(45)) }
+                // Ordinary edits swap results in place. If a long scan outlives
+                // that transition, retire the old rows without claiming a miss.
+                let progress = Task { @MainActor in
+                    try await Task.sleep(for: .milliseconds(180))
+                    if !Task.isCancelled, request == target, !current { searching = target }
+                }
+                defer {
+                    progress.cancel()
+                    if searching == target { searching = nil }
+                }
                 for try await found in store.searchResults(target.term, media: target.filter, dates: target.dates) {
                     guard !Task.isCancelled, target == request else { return }
                     error = nil

@@ -107,7 +107,7 @@ struct WritingInbox: Sendable {
                 }
                 let new = try JSONDecoder().decode(JournalEntry.self, from: data)
                 guard new.sealedAt == nil, new.late.isEmpty, new.fixedIDs == nil, new.fixedAt == nil,
-                      new.removals.isEmpty, new.restored == nil else { throw JournalFailure.invalid }
+                      new.fixedLateAt == nil, new.removals.isEmpty, new.restored == nil else { throw JournalFailure.invalid }
                 draft = new
             }
             let originals = folder.appending(path: "Media")

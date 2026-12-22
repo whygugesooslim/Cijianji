@@ -44,6 +44,68 @@ final class FolderSyncTests: XCTestCase {
         XCTAssertNotNil(sync.lastCheck, line: line)
     }
 
+    func testIndependentSealSurvivesReplacementOfSharedDraftAndMediaPruning() async throws {
+        // If B published the draft, an old head can accidentally rescue it.
+        // When C published it, C's deletion replaces the last unsealed copy.
+        for owner in [1, 2] { try await checkSealedDraft(owner: owner) }
+    }
+
+    private func checkSealedDraft(owner: Int) async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let stores = try ["a", "b", "c"].map { try JournalStore(folder: root.appending(path: $0)) }
+        let sync = stores.map { FolderSync(store: $0, keys: MemorySecrets()) }
+        let key = try await create(dir, using: sync[owner])
+        try await join(dir, using: sync[3 - owner], secret: key)
+        let t = Sample.midday
+        let p0 = Sample.note("独立封存", at: t + 4)
+        var p1 = Sample.note("一起写", at: t + 14)
+        p1.modifiedAt = t + 19
+        var p16 = Sample.note("雨声", at: t + 34)
+        p16.blocks[0].styles = [TextRun(start: 0, length: 2, bold: true)]
+        let file = MediaFile(name: "雨声.m4a")
+        let sound = Data(repeating: 61, count: 4807)
+        try stores[owner].media.save(sound, as: file)
+        p16.blocks.append(DiaryBlock(kind: .audio, assets: [file]))
+        try await Sample.write(stores[owner], [p1, p16], at: t + 34)
+        try await run(sync[owner], manual: true)
+        try await run(sync[3 - owner], manual: true)
+        let original = try await Sample.write(stores[0], [p0], at: t + 16, mode: .seal)
+        try await Sample.write(stores[1], [p1, p16], at: t + 60, mode: .seal)
+        try await Sample.write(stores[2], [p1], at: t + 35)
+        try await Sample.write(stores[2], [p1], at: t + 56, mode: .seal)
+        try await run(sync[2], manual: true)
+        try await run(sync[1], manual: true)
+        let joined = try await stores[1].entry(original.day)
+        XCTAssertEqual(joined?.late, [p16], "底稿来源 \(owner)")
+        try await stores[1].pruneMedia()
+        XCTAssertEqual(try stores[1].media.load(file), sound)
+        try await join(dir, using: sync[0], secret: key)
+        for i in [0, 1, 2, 0, 2, 1] { try await run(sync[i], manual: true) }
+        let reference = try await stores[0].entry(original.day)
+        XCTAssertEqual(reference?.passages, [p0])
+        XCTAssertEqual(reference?.late, [p1, p16])
+        XCTAssertEqual(reference?.manualSeal, t + 16)
+        XCTAssertEqual(reference?.fixedLateAt, [p1.id: t + 56, p16.id: t + 60])
+        for store in stores {
+            try await store.pruneMedia()
+            let item = try await store.entry(original.day)
+            XCTAssertEqual(item, reference)
+            XCTAssertEqual(try store.media.load(file), sound)
+        }
+        if owner == 2 {
+            let backup = try await stores[0].backup(password: "落雨")
+            defer { backup.discard() }
+            let restored = try JournalStore(folder: root.appending(path: "restore"))
+            let report = try await restored.restore(backup.file, password: "落雨")
+            XCTAssertEqual(report.added, 1)
+            let copy = try await restored.entry(original.day)
+            XCTAssertEqual(copy, reference)
+            XCTAssertEqual(try restored.media.load(file), sound)
+        }
+    }
+
     func testNoEchoSupersededGapAndExplicitReseedOfMissingHead() async throws {
         let root = Sample.root()
         defer { try? fm.removeItem(at: root) }
@@ -679,6 +741,60 @@ final class FolderSyncTests: XCTestCase {
         try saved.write(to: identity)
         try await run(sync)
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: own.path).count, 2)
+    }
+
+    func testDamagedPageDefersCleanupButHealthyDaysTravelBothWays() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let a = try JournalStore(folder: root.appending(path: "a"))
+        let b = try JournalStore(folder: root.appending(path: "b"))
+        let first = FolderSync(store: a, keys: MemorySecrets())
+        let second = FolderSync(store: b, keys: MemorySecrets())
+        let key = try await create(dir, using: first)
+        try await join(dir, using: second, secret: key)
+        func pages() throws -> [String] {
+            try fm.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix("page-") }.sorted()
+        }
+        let t = Sample.midday
+        let old = try await Sample.write(a, [Sample.note("待修复")], at: t - 2 * 86400)
+        try await run(first)
+        let page = dir.appending(path: try XCTUnwrap(pages().first))
+        let saved = try Data(contentsOf: page)
+        let incoming = try await Sample.write(a, [Sample.note("发给乙")], at: t - 86400)
+        try await run(first)
+        let local = try await Sample.write(b, [Sample.note("发给甲")], at: t)
+        try Data([0]).write(to: page)
+        await second.update(manual: true, cleanup: FolderCleanup(archive: nil)) {}
+        XCTAssertEqual(second.message, FolderFailure.invalidObject.localizedDescription)
+        let partial = try await b.days()
+        XCTAssertEqual(partial, [local.day, incoming.day])
+        let after = try pages()
+        XCTAssertEqual(after.count, 3)
+        XCTAssertEqual(try Data(contentsOf: page), Data([0]))
+        try await run(first)
+        let received = try await a.entry(local.day)
+        XCTAssertEqual(received, local)
+        await second.update(manual: true) { XCTFail() }
+        XCTAssertEqual(try pages(), after)
+        try saved.write(to: page)
+        let conflict = dir.appending(path: "page-冲突副本.cij")
+        try Data([1]).write(to: conflict)
+        await second.update(manual: true, cleanup: FolderCleanup(archive: nil)) {}
+        XCTAssertEqual(second.message, FolderFailure.invalidObject.localizedDescription)
+        let repaired = try await b.entry(old.day)
+        XCTAssertEqual(repaired?.passages, old.passages)
+        XCTAssertEqual(try pages().count, 4)
+        try fm.removeItem(at: conflict)
+        try await run(second)
+        XCTAssertEqual(try pages(), after)
+
+        // A damaged copy must not turn a known missing current page into
+        // implicit permission to reconstruct or retire it.
+        try fm.moveItem(at: page, to: conflict)
+        await second.update(manual: true) { XCTFail() }
+        XCTAssertEqual(second.message, FolderFailure.missingPage.localizedDescription)
+        XCTAssertEqual(try Data(contentsOf: conflict), saved)
     }
 
     func testInterruptedMediaAndDamagedPageKeepExistingLibraryIntact() async throws {

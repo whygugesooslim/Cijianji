@@ -116,17 +116,19 @@ final class PerformanceTests: XCTestCase {
         print("[BENCH] \(full.length)字 \(fonts)段字体 \(styles)段样式 提取中位数=\(times.sorted()[12])")
     }
 
-    func testMixedSearchFiltersBeforeCopyingTenYearsOfText() throws {
+    func testMixedSearchFiltersBeforeCopyingTenYearsOfText() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
-        let db = try JournalDatabase(folder: root, key: .init(size: .bits256))
+        let key = SymmetricKey(size: .bits256)
+        let db = try JournalDatabase(folder: root, key: key)
         let paragraph = String(repeating: "四点半又下过一次雨，晾的衬衫还得明天再收。记得的是街角那把伞。\n", count: 64)
-        let terms = ["B站", "2026年", "iPhone拍照", "MacBook合盖", "3月", "5公里", "Café馆", "！？", "😊", "京都"]
+        let terms = ["B站", "2026年", "iPhone拍照", "MacBook合盖", "3月", "5公里", "Café馆", "！？", "😊", "京都",
+                     "二〇二六", "café", "洗\u{FE00}脚"]
         let oldest = Day(Sample.midday - 3649 * 86_400, zone: .gmt)
         try db.transaction {
             for i in 0..<3650 {
                 let date = Sample.midday - Double(i) * 86_400
-                let extra = i == 3649 ? " 在B站看了iPhone拍照，2026年3月跑了5公里。MacBook合盖。Cafe馆。京都！？😊" : ""
+                let extra = i == 3649 ? " 在B站看了iPhone拍照，2026年3月跑了5公里。MacBook合盖。Cafe馆。京都！？😊 二〇二六 洗了个脚" : ""
                 var entry = JournalEntry(day: Day(date, zone: .gmt), passages: [Sample.note("① 温度 23℃ 20°C · ￥5 ¥2 × → " + paragraph + extra, at: date)])
                 entry.seal(at: date + 172_800, automatic: true)
                 try db.put(entry)
@@ -135,12 +137,17 @@ final class PerformanceTests: XCTestCase {
         for word in terms {
             let filter = JournalQuery(word).statement(media: .all, dates: nil, missing: "0")
             XCTAssertEqual(try db.query(filter.sql, parameters: filter.values), 1, word)
+        }
+        db.close()
+        let store = try JournalStore(folder: root, access: VaultSession(key))
+        for word in terms + ["ありがとう"] {
             var times = [Duration]()
             for _ in 0..<3 {
                 let start = ContinuousClock.now
-                let hits = try db.matches(word)
+                var batches = [[Day]]()
+                for try await hits in store.searchResults(word) { batches.append(hits.map(\.id)) }
                 times.append(ContinuousClock.now - start)
-                XCTAssertEqual(hits.map(\.id), [oldest])
+                XCTAssertEqual(batches, word == "ありがとう" ? [[]] : [[oldest]], word)
             }
             print("[BENCH] 加锁混排 3650×\(paragraph.count) \(word) 中位数=\(times.sorted()[1])")
         }
@@ -590,14 +597,14 @@ final class PerformanceTests: XCTestCase {
 
     func testVisibleSkyEntryCostsByTheme() async throws {
         // Compare actual day pixels, including the rim even when it is hidden.
-        func lights(_ renderer: SkyRenderer) -> [SHA256.Digest] {
-            renderer.layer.sublayers?.flatMap { day -> [SHA256.Digest] in
+        func lights(_ renderer: SkyRenderer) -> [Data] {
+            renderer.layer.sublayers?.flatMap { day -> [Data] in
                 let parts = day.sublayers ?? []
                 guard parts.contains(where: { $0.name == "sky.rim" }) else { return [] }
                 return parts.compactMap { part in
                     guard !part.isHidden || part.name == "sky.rim",
                           let image = part.contents as! CGImage?, let data = image.dataProvider?.data else { return nil }
-                    return SHA256.hash(data: data as Data)
+                    return data as Data
                 }
             } ?? []
         }
@@ -613,7 +620,7 @@ final class PerformanceTests: XCTestCase {
             let renderer = SkyRenderer(art: art)
             var cold = [Duration](), warm = [Duration]()
             var reference = [Int: CGPoint]()
-            var pixels = [SHA256.Digest]()
+            var pixels = [Data]()
             for iteration in 0..<10 {
                 renderer.clearDays()
                 let ahead = !iteration.isMultiple(of: 2)
@@ -631,12 +638,16 @@ final class PerformanceTests: XCTestCase {
                 if iteration == 0 {
                     reference = frame.landings
                     pixels = lights(renderer)
+                    XCTAssertFalse(pixels.isEmpty)
+                } else if iteration == 1 {
+                    // One cold/warm pair proves parity. Time the remaining
+                    // draws without repeatedly pulling pixels from the layers.
+                    XCTAssertTrue(pixels == lights(renderer), theme.rawValue)
+                    pixels.removeAll()
                 }
                 XCTAssertEqual(reference, frame.landings)
-                XCTAssertEqual(pixels, lights(renderer), theme.rawValue)
             }
             XCTAssertEqual(reference.count, 7)
-            XCTAssertFalse(pixels.isEmpty)
             renderer.clearDays()
             renderer.prepareDays(timeline, at: scroll)
             let pending = try XCTUnwrap(renderer.preparation)
@@ -667,15 +678,12 @@ final class PerformanceTests: XCTestCase {
     }
 
     func testSkyRenderingAndDustBaseline() throws {
-        func sha256Hex(_ data: Data) -> String {
-            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        }
         func ms(_ d: Duration) -> Double {
             Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
         }
         let seed: UInt64 = 0x517c_c1b7_2722_0a95
 
-        // 1. Dark skies strip + landing golden hashes & timing
+        // Check the landing and the actual trace while the strip is available.
         for (name, plate, theme) in [
             ("Nebula", SkyNebula, SkyTheme.nebula),
             ("Galaxy", SkyGalaxy, SkyTheme.galaxy),
@@ -696,17 +704,28 @@ final class PerformanceTests: XCTestCase {
             let w1 = try XCTUnwrap(SkyTexture.window(theme, seed: seed, at: 0.22, replacing: w0, progress: nil))
             let ts1 = ContinuousClock.now
             XCTAssertEqual(w1.image.width, w0.image.width)
-            print("[BENCH] 天空.\(name) strip816x1400=\(String(format: "%.2f", ms(t1 - t0)))ms shift0.22=\(String(format: "%.2f", ms(ts1 - ts0)))ms land=(\(land.x),\(land.offset)) sha=\(sha256Hex(buf))")
+            XCTAssertTrue((0...1).contains(land.x))
+            XCTAssertLessThanOrEqual(abs(land.offset), 0.041)
+            print("[BENCH] 天空.\(name) strip816x1400=\(String(format: "%.2f", ms(t1 - t0)))ms shift0.22=\(String(format: "%.2f", ms(ts1 - ts0)))ms land=(\(land.x),\(land.offset))")
+            if theme == .nebula {
+                var trace = Data(count: 208 * 208 * 4)
+                trace.withUnsafeMutableBytes { dst in
+                    buf.withUnsafeBytes { src in
+                        sky_paint_trace(dst.bindMemory(to: UInt8.self).baseAddress, 208,
+                                        src.bindMemory(to: UInt8.self).baseAddress, 816, 1400, 680, 0.5, 700, 0.35, 19)
+                    }
+                }
+                XCTAssertTrue(trace.contains { $0 != 0 })
+            }
         }
 
-        // 2. Stamps, Rims, Trace, Emblems golden hashes
-        var stampHash = SHA256()
+        // Every stamp, rim and emblem must contribute visible pixels.
         var starSrc = Data(count: 176 * 176 * 4)
         starSrc.withUnsafeMutableBytes { sky_paint_stamp($0.bindMemory(to: UInt8.self).baseAddress, 176, SkyStar, 0) }
         for stamp in [SkyStar, SkyNacre, SkyHalo] {
             var d = Data(count: 216 * 216 * 4)
             d.withUnsafeMutableBytes { sky_paint_stamp($0.bindMemory(to: UInt8.self).baseAddress, 216, stamp, 7) }
-            stampHash.update(data: d)
+            XCTAssertTrue(d.contains { $0 != 0 })
         }
         for rim in [SkyCloudEdge, SkyRayEdge, SkyFacetEdge] {
             var d = Data(count: 176 * 176 * 4)
@@ -716,26 +735,9 @@ final class PerformanceTests: XCTestCase {
                                   src.bindMemory(to: UInt8.self).baseAddress, 176, rim)
                 }
             }
-            stampHash.update(data: d)
+            XCTAssertTrue(d.contains { $0 != 0 })
         }
-        do {
-            var d = Data(count: 208 * 208 * 4)
-            var strip = Data(count: 816 * 1400 * 4)
-            _ = strip.withUnsafeMutableBytes {
-                sky_paint_strip($0.bindMemory(to: UInt8.self).baseAddress, 816, 1400, 680, SkyNebula, seed, -340, nil)
-            }
-            d.withUnsafeMutableBytes { dst in
-                strip.withUnsafeBytes { src in
-                    sky_paint_trace(dst.bindMemory(to: UInt8.self).baseAddress, 208,
-                                    src.bindMemory(to: UInt8.self).baseAddress, 816, 1400, 680, 0.5, 700, 0.35, 19)
-                }
-            }
-            stampHash.update(data: d)
-        }
-        let stampSha = stampHash.finalize().map { String(format: "%02x", $0) }.joined()
-        print("[BENCH] StampRimTrace sha=\(stampSha)")
 
-        var emblemHash = SHA256()
         let emblems: [SkyEmblem] = [
             SkyEclipse, SkySolstice, SkyCluster, SkySunCluster, SkyComet, SkySpiral,
             SkyLeaf, SkyOpal, SkyPrism, SkyGilt, SkySurfaceLight, SkyRefraction, SkyDawn, SkyHorizon
@@ -744,33 +746,11 @@ final class PerformanceTests: XCTestCase {
             for variant in Int32(0)...2 {
                 var d = Data(count: 192 * 192 * 4)
                 d.withUnsafeMutableBytes { sky_emblem($0.bindMemory(to: UInt8.self).baseAddress, 192, kind, 101, variant) }
-                emblemHash.update(data: d)
+                XCTAssertTrue(d.contains { $0 != 0 })
             }
         }
-        let emblemSha = emblemHash.finalize().map { String(format: "%02x", $0) }.joined()
-        print("[BENCH] Emblems(14x3) sha=\(emblemSha)")
 
-        // 3. Dust C golden hash
-        do {
-            let w: Int32 = 576, h: Int32 = 1248, count: Int32 = 3584
-            var anchors = [
-                SkyDustAnchor(x: 150, y: 300, angle: 0.2, weight: 0.9, day: 0),
-                SkyDustAnchor(x: 420, y: 600, angle: -0.4, weight: 1.0, day: 1),
-                SkyDustAnchor(x: 260, y: 950, angle: 0.8, weight: 0.85, day: 2),
-            ]
-            var grains = Array(repeating: SkyGrain(), count: Int(count))
-            sky_scatter_dust(&grains, count, w, h, &anchors, Int32(anchors.count), 7351)
-            var rgba = Data(count: Int(w * h) * 4)
-            rgba.withUnsafeMutableBytes { ptr in
-                sky_paint_dust(ptr.bindMemory(to: UInt8.self).baseAddress, w, h, &anchors, Int32(anchors.count), grains, count, 0.48)
-            }
-            let darkDustSha = sha256Hex(rgba)
-            rgba.withUnsafeMutableBytes { sky_white_dust($0.bindMemory(to: UInt8.self).baseAddress, w * h) }
-            let whiteDustSha = sha256Hex(rgba)
-            print("[BENCH] DustC darkSha=\(darkDustSha) whiteSha=\(whiteDustSha)")
-        }
-
-        // 4. SkyRenderer 60-frame dust convergence main-thread timing & allocation
+        // Measure 60 frames of dust and its canvas on the main actor.
         let calendar = Calendar(identifier: .gregorian)
         let end = calendar.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 12))!
         let dates = (0..<6).compactMap { calendar.date(byAdding: .day, value: -$0, to: end) }
@@ -798,6 +778,7 @@ final class PerformanceTests: XCTestCase {
                 }
             }
             CATransaction.commit()
+            XCTAssertGreaterThan(frameBytes, 0)
             let sorted = times.sorted()
             let avg = times.reduce(0, +) / Double(times.count)
             let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
@@ -809,7 +790,7 @@ final class PerformanceTests: XCTestCase {
             XCTAssertNil(renderer.dustBuffers)
         }
 
-        // 5. SceneArt theme-switcher still memory baseline
+        // SceneArt theme-switcher still memory baseline
         let idleWindow = Set(SceneArt.window(at: 0, crystal: false, dissolving: false))
         let dragWindow = Set(SceneArt.window(at: 0.35, crystal: false, dissolving: true))
         let stillBytes = 1440 * 3132 * 4

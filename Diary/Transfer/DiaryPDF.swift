@@ -338,8 +338,10 @@ enum DiaryPDF {
         }
 
         private func audio(_ file: MediaFile, tail: CGFloat) throws {
-            try requireMedia(file)
-            if try media.session.read() != nil { _ = try media.digest(media.url(for: file)) }
+            // Only the stored waveform and duration go on paper. Opening
+            // the reader checks the file and authenticated length, without
+            // reading any audio frames. Full verification belongs to backup.
+            guard try media.reader(for: file).mediaSize > 0 else { throw JournalFailure.unavailableMedia }
             guard file.duration.isFinite, file.duration >= 0, file.duration < Double(Int32.max) else {
                 throw JournalFailure.invalid
             }

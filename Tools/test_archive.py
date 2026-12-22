@@ -31,7 +31,11 @@ import CryptoKit
         var secondary=JournalEntry(day:a.day,removals:[UUID():t])
         secondary.seal(at:t.addingTimeInterval(220))
         a=a.merging(secondary)
-        a.late=[Passage(beganAt:t.addingTimeInterval(300),blocks:[DiaryBlock(kind:.audio,assets:[clip])])]
+        let audio=Passage(beganAt:t.addingTimeInterval(300),blocks:[DiaryBlock(kind:.audio,assets:[clip])])
+        var later=JournalEntry(day:a.day,passages:[audio])
+        later.seal(at:t.addingTimeInterval(400))
+        a=a.merging(later)
+        precondition(a.fixedLateAt?[audio.id] == later.sealedAt)
         let rich=DiaryBlock(text:"窗外",legacyRTF:Data(#"{\rtf1\ansi\pard\fs38\b\uc0\u31383 \u22806 }"#.utf8))
         let styled=DiaryBlock(text:"晨光\n🌙雨 e\u{301} 晚风",styles:[
             TextRun(start:0,length:3,paragraph:.title,size:20,bold:true),
@@ -78,7 +82,8 @@ class Interop(unittest.TestCase):
         self.assertEqual(b["passages"][0]["localTime"], "2026-12-02")
         self.assertTrue(a["manualSeal"])
         self.assertFalse(b["manualSeal"])
-        self.assertTrue({"fixedIDs", "fixedAt", "removals", "restored"}.isdisjoint(a))
+        self.assertTrue({"fixedIDs", "fixedAt", "fixedLateAt", "removals", "restored"}.isdisjoint(a))
+        self.assertEqual(a["late"][0]["blocks"][0]["kind"], "audio")
         self.assertEqual(base64.b64decode(p["blocks"][0]["rtf"]), b"=" * 820000)
         self.assertEqual(p["blocks"][1], b["passages"][0]["blocks"][0])
         md = (out / "2026-12-01.md").read_text(encoding="utf-8")
@@ -170,8 +175,9 @@ class Interop(unittest.TestCase):
         item = "0D2F2344-A2C4-41D1-89FD-9FB2187526D7"
         for change in [dict(day="2026-02-30"), dict(day="../../other"), dict(removals=[1]),
                        dict(restored=["invalid", 1]), dict(fixedIDs=["bad"]), dict(fixedAt=[1]),
-                       dict(fixedAt=[], sealedAt=10), dict(late=[{}]),
+                       dict(fixedIDs=[item]), dict(fixedAt=[], sealedAt=10), dict(late=[{}]),
                        dict(fixedIDs=[], fixedAt=[item, 20], sealedAt=10),
+                       dict(fixedIDs=[], fixedLateAt=[item, 20], sealedAt=10), dict(fixedLateAt=[item]),
                        dict(fixedIDs=[item], fixedAt=[item, 9], sealedAt=10)]:
             with self.assertRaises(ValueError):
                 render({**entry, **change}, {})

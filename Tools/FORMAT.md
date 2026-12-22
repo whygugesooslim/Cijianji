@@ -45,4 +45,4 @@ python3 unpack_diary.py 日记.diary --output 我的日记 --json
 
 离线工具仅在旧 RTF 解析结果与 text 逐字相同时采用识别出的样式。旧 RTF 超过 4 MiB 或无法核准时导出原文。Markdown 用标题和强调标记，另用行内 HTML 表示下划线、墨色、字号及容易与标点混淆的强调。显示取决于阅读器。使用 --json 可取得完整样式参数和原始旧块。
 
-day 为公历 YYYY-MM-DD。段落 beganAt、modifiedAt 和封存时间 sealedAt 为从 2001-01-01 00:00:00 UTC 起的秒数，可含小数。offsetSeconds 为落笔时当地相对 UTC 的秒差。dateOnly 为真时只显示日期。含 fixedIDs 表示主动封存。不同设备分别封存时，fixedAt 可选，按 UUID 和时间交替记晚于当天首次主动封存的各段封存时间。removals 和 restored 为交替的 UUID 和时间数组。段落依次保留 city、place 和有序 blocks。kind 取 text、photo、drawing 或 audio，text 也存放图注，rtf 为 Base64。附件含 id、name、width、height、duration 和 waveform。原件保持原始字节。工具不加载媒体内容，不执行嵌入对象或外部链接。
+day 为公历 YYYY-MM-DD。段落 beganAt、modifiedAt 和封存时间 sealedAt 为从 2001-01-01 00:00:00 UTC 起的秒数，可含小数。offsetSeconds 为落笔时当地相对 UTC 的秒差。dateOnly 为真时只显示日期。含 fixedIDs 表示主动封存。不同设备分别封存时，fixedAt 可选，按 UUID 和时间交替记晚于当天首次主动封存的各段封存时间。另存页中被其他设备主动封存的版本另记可选 fixedLateAt，按 UUID 和时间交替排列，须引用 late 中的段落，时间不得早于 sealedAt。原页和另存页可各有同一段的一个版本。removals 记录删除时间，restored 记录恢复或合并同文时晚于原落款的版本时间，均为交替的 UUID 和时间数组。段落依次保留 city、place 和有序 blocks。kind 取 text、photo、drawing 或 audio，text 也存放图注，rtf 为 Base64。附件含 id、name、width、height、duration 和 waveform。原件保持原始字节。工具不加载媒体内容，不执行嵌入对象或外部链接。

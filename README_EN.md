@@ -91,13 +91,14 @@ Two ways back into your past—serendipity and precision:
 | `“下雨”` | Find the exact phrase using straight or curly double quotes |
 | `！？` | Find these two punctuation marks together |
 | `雨 -😊` | Find days that mention rain (雨) and exclude any day containing 😊 |
+| `二〇二六 café` | Find days containing both `二〇二六` and `café`. The second term also matches `Cafe` and `CAFÉ`. |
 
 <details>
 <summary>More filtering details</summary>
 
 - Tap the calendar icon to pick a full year or an inclusive start–end date range.
 - Leave the search field empty and pick **Photos** or **Sketches** to browse each day's first caption without decoding full images.
-- Results are ordered newest-first by day with subtle inline hit highlights.
+- Longer searches show a progress message below the search field. Each result highlights the matching text in context.
 
 </details>
 
@@ -181,8 +182,8 @@ To read and write the same journal across multiple devices, place the dedicated 
 
 - Text, captions, tombstones, and attachments are encrypted locally before writing; each device maintains its own local database and search index.
 - Sync checks run automatically on launch, foregrounding, unlock, and finishing an entry, or manually via **Sync Now**. Delivery latency between devices depends on your cloud drive provider.
-- Passages written on different devices for the same day appear in the order you wrote them. After you seal an entry, later edits from another device are kept separately for comparison.
-- Sync processes complete days in batches. If one day is missing an attachment, other days can still sync.
+- Passages written on different devices for the same day appear in the order you wrote them. After you seal an entry, later edits from another device are kept separately for comparison. If two sealed versions conflict, Cijianji keeps both the local copy and the copy in the sync folder and defers merging that day.
+- Sync runs in batches of complete days. A missing attachment or a damaged batch can wait while other entries sync. Once the files are repaired or restored, sync again to bring in the remaining entries.
 - Turning sync off keeps your entries on the device and in the folder. Turn sync off before switching folders.
 
 **Organizing the sync folder**
@@ -200,9 +201,11 @@ Open **Settings → Encrypted Backup & Restore** to export, verify, or restore a
 | --- | --- |
 | Export Encrypted Backup | Packs all entries and original media into a single AES-256-GCM authenticated `.diary` file |
 | Verify Backup | Authenticates every chunk to EOF and reports day/asset counts without touching local data |
-| Restore Backup | Fills in missing days only; if a day differs locally, keeps the local copy and lists the date without overwriting sealed days |
+| Restore Backup | Adds missing days, keeps existing entries on the device, and lists dates that differ from the backup. |
 
-Under **Local Storage**, **Check Integrity** verifies local records and attachments, and **Repair Missing Attachments** restores verified original files from a backup without altering journal text. **Export Journal** supports single, multiple, date-range, or full exports to **Plain Text**, **Text & Original Media**, or **Journal PDF**.
+Under **Local Storage**, run **Check Integrity** and use **Repair Missing Attachments** to recover missing originals from a backup. Both restore and repair report differences in seal times and deletion history even when the text is identical.
+
+In **Export Journal**, select one entry, several entries, a date range, or your entire collection. **Journal PDF** shows each recording as a waveform with its duration. Choose **Text & Original Media** to keep playable audio, or **Plain Text** for text alone. Exports are unencrypted, and original photos retain their capture metadata.
 
 **Unpack offline on any computer (no app, Apple ID, or internet required)**
 
@@ -264,6 +267,7 @@ The following measurements use sample data on the iPhone Simulator and on a Mac.
 
 | Scenario | Dataset & Setup | Measured Result | Test Reference |
 | --- | --- | --- | --- |
+| **Multilingual search (1.14.6)** | iPhone Simulator, 3,650 encrypted days with 2,048 characters plus common symbols per day. Three runs per query. | Median query time was 73 ms for `二〇二六` and 79 ms for `café`. | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
 | **Scrolling through photos (1.14.4)** | Scrolled to the end of an entry with 200 photos and back to the top | Photos were ready all 384 times they came into view. Peak bitmap cache size was `31.5 MiB` | [ComposerTests.swift](Tests/ComposerTests.swift) |
 | **Mixed search (1.14.2)** | 3,650 encrypted days with 2,048 characters plus common symbols per day. Ten queries including `iPhone拍照`, `5公里`, `！？` and `😊`, three runs each | Median database query times ranged from `66 to 77 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
 | **First-batch search latency** | 3,650 days × 2,048 chars (locked), 24 runs (incl. debounce) | Single term p95 `~154 ms`, combined `~187 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |

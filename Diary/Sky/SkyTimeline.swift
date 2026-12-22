@@ -73,19 +73,37 @@ enum SkyLevel: Int {
     }
 }
 
-/// One per open notebook. Share the same arrays while the paper covers the
-/// sky. No textures, text or global list of dates survive in this cache.
+/// One per open notebook. The paper can take the whole sky view off screen.
+/// Keep only the last screen's light masks, never the backdrop or its layers.
 @MainActor final class SkyLayout {
     private var last: (days: [Day], hours: [Day: Int]?, timeline: SkyTimeline)?
+    private weak var backdrop: SkyArt?
+    private var lights: [Int: SkyBeaconPaint] = [:]
 
     func timeline(_ days: [Day], hours: [Day: Int]?) -> SkyTimeline {
         if let last, days == last.days && hours == last.hours { return last.timeline }
+        clear()
         let timeline = SkyTimeline(days: days, cloudHours: hours)
         last = (days, hours, timeline)
         return timeline
     }
 
-    func clear() { last = nil }
+    func remember(_ renderer: SkyRenderer, days: [Day]) {
+        guard let last, last.days == days, renderer.art.theme == .nebula || renderer.art.theme.isRiver else { return }
+        backdrop = renderer.art
+        lights = renderer.visiblePaint
+    }
+
+    func takeLights(for art: SkyArt?) -> [Int: SkyBeaconPaint] {
+        defer { lights.removeAll(); backdrop = nil }
+        return art != nil && art === backdrop ? lights : [:]
+    }
+
+    func clear() {
+        last = nil
+        lights.removeAll()
+        backdrop = nil
+    }
 }
 
 /// Distances use screen heights, so a turn of the wheel moves the same fraction on every iPhone.

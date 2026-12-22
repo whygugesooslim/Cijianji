@@ -574,7 +574,7 @@ struct BackupPanel: View {
                                                          repairOnly: repaired != nil)
                         }
                         if let repaired {
-                            result = "已补回 \(report.repaired) 份原件。日记和已有附件保持原样。"
+                            result = report.repairMessage
                             if let usage = try? await book.store.storageUsage() { repaired(usage) }
                         } else {
                             try await book.refresh()

@@ -67,7 +67,7 @@ extension FolderVault {
     func tidy(known: Set<String>, candidates: [UUID: AttachmentProof], cipher: SyncCipher,
               request: FolderCleanup, check: @Sendable () async throws -> Void) async throws -> CleanupResult {
         try verify(cipher)
-        guard try inventory().pages == known else { throw FolderFailure.waiting }
+        guard try inventory().completePages == known else { throw FolderFailure.waiting }
         let archive = try request.archive.map { try FolderAccess($0) }
         let marker = "Cijian.retired"
         if let archive {
@@ -138,7 +138,7 @@ extension FolderVault {
         var remaining = known.union(added)
         try await check()
         try verify(cipher)
-        guard try inventory().pages == remaining else { throw FolderFailure.waiting }
+        guard try inventory().completePages == remaining else { throw FolderFailure.waiting }
         for (index, page) in removed.sorted().enumerated() {
             try live()
             if index > 0 && index.isMultiple(of: 16) { try await check() }
@@ -222,7 +222,7 @@ extension FolderVault {
             return try LocalMediaStamp(url)
         }
         let list = try inventory()
-        guard list.pages == pages else { throw FolderFailure.waiting }
+        guard try list.completePages == pages else { throw FolderFailure.waiting }
         guard let original else {
             guard !list.originals.contains("media-" + id.uuidString) else { throw FolderFailure.waiting }
             return

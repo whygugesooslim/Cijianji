@@ -118,28 +118,27 @@ extension JournalDatabase {
     @discardableResult
     func advance(_ id: String, snapshot: SyncSnapshot, payload: Data, page: String) throws -> Bool {
         let revision = snapshot.revision
-        let digest = Data(SHA256.hash(data: payload))
-        var newer = true, same = false
+        var previous: Int64 = 0
+        var priorDigest: Data?
         try query("SELECT digest,revision FROM folder_heads WHERE id=?", key: id) { row in
-            let last = sqlite3_column_int64(row, 1)
-            if revision == last, try bytes(row) != digest { throw FolderFailure.invalidObject }
-            same = revision == last
-            newer = revision > last
+            previous = sqlite3_column_int64(row, 1)
+            if revision == previous { priorDigest = try bytes(row) }
         }
-        if newer {
-            try query("INSERT OR REPLACE INTO folder_heads VALUES(?,\(revision),?)", key: id, data: digest)
-        }
-        if newer || same {
-            let flag = snapshot.entry.media.isEmpty ? 0 : 1
-            if same, flag != 0, try query("SELECT 1 FROM folder_sources WHERE id=? AND page=''", key: id) > 0 {
-                // A missing page has returned. Its head was already applied
-                // and must protect the original again without replaying edits.
+        guard revision >= previous else { return false }
+        let digest = Data(SHA256.hash(data: payload))
+        let flag = snapshot.entry.media.isEmpty ? 0 : 1
+        if let priorDigest {
+            guard priorDigest == digest else { throw FolderFailure.invalidObject }
+            if flag != 0, try query("SELECT 1 FROM folder_sources WHERE id=? AND page=''", key: id) > 0 {
+                // A returning page must protect the original without replaying edits.
                 try track(snapshot.entry, owner: id)
             }
-            try query("INSERT OR REPLACE INTO folder_sources VALUES(?,?,'\(snapshot.entry.day)',\(flag))",
-                      key: id, text: page)
+        } else {
+            try query("INSERT OR REPLACE INTO folder_heads VALUES(?,\(revision),?)", key: id, data: digest)
         }
-        return newer
+        try query("INSERT OR REPLACE INTO folder_sources VALUES(?,?,'\(snapshot.entry.day)',\(flag))",
+                  key: id, text: page)
+        return revision > previous
     }
 
     func rememberPage(_ id: String) throws {

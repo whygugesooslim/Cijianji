@@ -265,8 +265,9 @@ final class JournalDatabase {
         return Data(bytes: address, count: Int(sqlite3_column_bytes(statement, column)))
     }
 
-    func days(visibleOnly: Bool = true, changedOnly: Bool = false) throws -> [Day] {
-        let predicate = (visibleOnly ? " AND visible=1" : "") + (changedOnly ? " AND dirty=1" : "")
+    func days(visibleOnly: Bool = true, changedOnly: Bool = false, unsealedOnly: Bool = false) throws -> [Day] {
+        let predicate = (visibleOnly ? " AND visible=1" : "") + (changedOnly ? " AND dirty=1" : "") +
+            (unsealedOnly ? " AND sealed=0" : "")
         var result: [Day] = []
         try query("SELECT day FROM days WHERE 1" + predicate + " ORDER BY day DESC") { statement in
             guard let text = sqlite3_column_text(statement, 0),
@@ -588,18 +589,60 @@ extension JournalDatabase {
         return files
     }
 
+    // Seek by the indexed date, not by the number of matches. A search with
+    // no hits must also release the database between batches. Never split a
+    // day: its last field can still veto an otherwise exact result.
+    func searchWindow(_ dates: ClosedRange<Day>?, before: Day?, count: Int) throws
+        -> (dates: ClosedRange<Day>, more: Bool)? {
+        var keys = [String]()
+        var bounds = ""
+        if let dates {
+            bounds += " AND day BETWEEN ? AND ?"
+            keys = [dates.lowerBound.description, dates.upperBound.description]
+        }
+        if let before {
+            bounds += " AND day<?"
+            keys.append(before.description)
+        }
+        var window: (ClosedRange<Day>, Bool)?
+        try query("""
+            SELECT min(day),max(day),count(*) FROM (
+                SELECT day FROM days WHERE visible=1\(bounds) ORDER BY day DESC LIMIT \(count)
+            )
+            """, parameters: keys) { row in
+            let size = sqlite3_column_int(row, 2)
+            guard size > 0 else { return }
+            guard let a = sqlite3_column_text(row, 0), let b = sqlite3_column_text(row, 1),
+                  let start = Day(String(cString: a)), let end = Day(String(cString: b)), start <= end
+            else { throw JournalFailure.invalid }
+            window = (start...end, size == count)
+        }
+        return window
+    }
+
+    struct SearchHits {
+        var exact = [Match](), nearby = [Match]()
+        var all: [Match] { nearby.isEmpty ? exact : exact + nearby }
+    }
+
     func matches(_ input: String, media: MediaFilter = .all, dates: ClosedRange<Day>? = nil,
-                 limit: Int? = nil, preview: (([Match]) -> Void)? = nil) throws -> [Match] {
+                 limit: Int? = nil) throws -> [Match] {
+        var hits = SearchHits()
+        try collect(JournalQuery(input), media: media, dates: dates, limit: limit, into: &hits)
+        if let limit { return Array(hits.all.prefix(max(0, limit))) }
+        return hits.all
+    }
+
+    func collect(_ search: JournalQuery, media: MediaFilter, dates: ClosedRange<Day>?,
+                 limit: Int?, into hits: inout SearchHits, preview: (([Match]) -> Void)? = nil) throws {
         try Task.checkCancellation()
-        let search = JournalQuery(input)
-        guard !search.empty || media != .all || dates != nil, limit.map({ $0 > 0 }) ?? true else { return [] }
+        guard !search.empty || media != .all || dates != nil, limit.map({ $0 > 0 }) ?? true else { return }
         let statement = search.statement(media: media, dates: dates, missing: missingSearch)
         let single = search.included.count == 1 && search.excluded.isEmpty
         // Cancel scans that have not yet found even one matching row.
         try checkAccess()
         sqlite3_progress_handler(db, 1000, { _ in Task.isCancelled ? 1 : 0 }, nil)
         defer { sqlite3_progress_handler(db, 0, nil, nil) }
-        var exact = [Match](), nearby = [Match]()
         var active: SearchDay?
         var completed: String?
         enum Stop: Error { case full }
@@ -610,13 +653,13 @@ extension JournalDatabase {
             completed = day.key
             guard let match = try day.result() else { return }
             if day.exact {
-                exact.append(match)
-                if exact.count == limit {
+                hits.exact.append(match)
+                if hits.exact.count == limit {
                     guard let preview else { throw Stop.full }
-                    preview(exact)
+                    preview(hits.exact)
                 }
-            } else if preview != nil || nearby.count < (limit ?? Int.max) {
-                nearby.append(match)
+            } else if preview != nil || hits.nearby.count < (limit ?? Int.max) {
+                hits.nearby.append(match)
             }
         }
 
@@ -680,10 +723,7 @@ extension JournalDatabase {
             }
             try Task.checkCancellation()
             try finish()
-        } catch Stop.full { return exact }
-        let result = exact + nearby
-        if let limit, preview == nil { return Array(result.prefix(limit)) }
-        return result
+        } catch Stop.full { return }
     }
 }
 

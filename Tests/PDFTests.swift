@@ -114,6 +114,36 @@ final class PDFTests: XCTestCase {
         }
     }
 
+    func testAudioOnPaperNeedsAValidLengthButDoesNotReadAudioFrames() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = MediaVault(directory: root, session: VaultSession(.init(size: .bits256)))
+        let file = MediaFile(name: "雨声.m4a", duration: 127, waveform: [0.2, 0.7])
+        let block = DiaryBlock(kind: .audio, assets: [file])
+        let day = JournalEntry(day: Day(start), passages: [Passage(beganAt: start, blocks: [block])])
+        let paper = root.appending(path: "日记.pdf")
+        func export() throws { try DiaryPDF.write(count: 1, media: vault, to: paper) { _ in day } }
+        try vault.save(Data(repeating: 52, count: 80), as: file)
+        let url = vault.url(for: file)
+        var content = try Data(contentsOf: url)
+        content[content.count - 1] ^= 1
+        try content.write(to: url)
+        XCTAssertThrowsError(try vault.load(file))
+        try export()
+        let text = try XCTUnwrap(PDFDocument(url: paper)?.string)
+        XCTAssertTrue(text.filter { !$0.isWhitespace }.contains("2:07"))
+        try content.dropLast().write(to: url)
+        XCTAssertThrowsError(try export())
+        content[0] ^= 1
+        try content.write(to: url)
+        XCTAssertThrowsError(try export())
+        try vault.save(Data(), as: file)
+        XCTAssertThrowsError(try export())
+        try FileManager.default.removeItem(at: url)
+        XCTAssertThrowsError(try export())
+        XCTAssertEqual(PDFDocument(url: paper)?.string, text)
+    }
+
     func testMissingPhotoCannotReplacePreviousExport() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)

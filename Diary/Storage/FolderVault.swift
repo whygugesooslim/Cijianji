@@ -3,16 +3,18 @@ import CryptoKit
 
 enum FolderFailure: LocalizedError {
     case access, occupied, changedFolder, invalidObject, invalidSecret, exists, waiting, missingPage, localOriginal, unavailable
+    case sealConflict(Day)
 
     var errorDescription: String? {
         switch self {
         case .access: "暂时无法访问同步文件夹。请检查文件服务，或重新选择原文件夹。"
         case .occupied: "请选择新建的空文件夹，或已由此间集设置好的同步文件夹。"
         case .changedFolder: "文件夹标识已变更，已暂停同步。请重新选择原文件夹。"
-        case .invalidObject: "文件未通过校验，已暂停同步。本机原文仍保留。"
+        case .invalidObject: "有文件未通过校验，相关内容暂缓同步。本机原文仍保留。"
         case .invalidSecret: "同步恢复密钥与此文件夹不符，请核对后重试。"
         case .exists: "文件夹已由另一台设备设置，请重新选择。"
         case .localOriginal: "有本机附件缺失或损坏，相关日记暂缓上传。可在「本机储存空间」检查完整性。"
+        case .sealConflict(let day): "\(day) 的封存记录有冲突。已保留本机和文件夹中的版本，暂缓合并这一天。"
         case .missingPage: "同步文件夹缺少记录。可等待文件到齐，或重新选择原文件夹，用本机内容补回。"
         case .waiting: "文件还没到齐。待文件服务更新后会再同步。"
         case .unavailable: "暂时无法完成同步，待传内容仍保留在本机。"
@@ -25,6 +27,16 @@ typealias SyncResults<Value> = [String: Result<Value, Error>]
 struct SyncInventory: Sendable {
     let pages: Set<String>
     let originals: Set<String>
+    var hasInvalidPage = false
+
+    // Destructive maintenance needs the whole inventory, even when a
+    // provider has renamed a conflicting copy.
+    var completePages: Set<String> {
+        get throws {
+            guard !hasInvalidPage else { throw FolderFailure.invalidObject }
+            return pages
+        }
+    }
 }
 
 /// Each immutable page is the unit of publication and restart. Media is addressed separately.
@@ -41,7 +53,8 @@ protocol SyncRepository: Actor {
 extension SyncRepository {
     func readPages(_ ids: [String]) async throws -> SyncResults<[String: Data]> {
         guard let id = ids.first else { return [:] }
-        return [id: .success(try await readPage(id))]
+        do { return [id: .success(try await readPage(id))] }
+        catch { return [id: .failure(error)] }
     }
 }
 
@@ -153,16 +166,17 @@ actor FolderVault: SyncRepository {
         guard names.contains(Self.marker) else { throw FolderFailure.changedFolder }
         var pages = Set<String>()
         var originals = Set<String>()
+        var invalid = false
         for name in names {
             if name.hasPrefix("media-"), name.hasSuffix(".cij") {
                 originals.insert(String(name.dropLast(4)))
             }
             guard name.hasPrefix("page-") else { continue }
             let id = String(name.dropFirst(5).dropLast(4))
-            guard name.hasSuffix(".cij"), Self.hex(id) else { throw FolderFailure.invalidObject }
+            guard name.hasSuffix(".cij"), Self.hex(id) else { invalid = true; continue }
             pages.insert(id)
         }
-        return SyncInventory(pages: pages, originals: originals)
+        return SyncInventory(pages: pages, originals: originals, hasInvalidPage: invalid)
     }
 
     func readPage(_ id: String, inspecting: (URL) throws -> Void) throws -> [String: Data] {

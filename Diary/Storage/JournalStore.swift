@@ -114,7 +114,7 @@ actor JournalStore {
     private nonisolated let readers = Mutex(0)
 
     private nonisolated func foreground<T: Sendable>(
-        _ read: @Sendable (isolated JournalStore) throws -> T
+        _ read: @Sendable (isolated JournalStore) async throws -> T
     ) async throws -> T {
         try Task.checkCancellation()
         readers.withLock { $0 += 1 }
@@ -334,13 +334,13 @@ actor JournalStore {
     }
 
     // A prefix of exact hits is final even before all days have been scanned.
-    // Keep one SQL cursor for the rest and cancel it when the user keeps typing.
+    // Release the SQL cursor between complete days so a read or save can proceed.
     nonisolated func searchResults(_ term: String, media: MediaFilter = .all, dates: ClosedRange<Day>? = nil,
                                    first: Int = 24) -> AsyncThrowingStream<[Match], Error> {
         AsyncThrowingStream { stream in
             let search = Task {
                 do {
-                    try await foreground { try $0.publish(term, media: media, dates: dates, first: max(1, first), into: stream) }
+                    try await foreground { try await $0.publish(term, media: media, dates: dates, first: max(1, first), into: stream) }
                     stream.finish()
                 } catch { stream.finish(throwing: error) }
             }
@@ -349,12 +349,39 @@ actor JournalStore {
     }
 
     private func publish(_ term: String, media: MediaFilter, dates: ClosedRange<Day>?, first: Int,
-                         into stream: AsyncThrowingStream<[Match], Error>.Continuation) throws {
+                         into stream: AsyncThrowingStream<[Match], Error>.Continuation) async throws {
+        let search = JournalQuery(term), source = db
+        guard !search.empty || media != .all || dates != nil else { stream.yield([]); return }
+        var version = db.contentVersion
+        var hits = JournalDatabase.SearchHits()
+        var before: Day?
+        var count = 64
         var shown = 0
-        let all = try db.matches(term, media: media, dates: dates, limit: first) { rows in
-            shown = rows.count
-            stream.yield(rows)
+        while let window = try db.searchWindow(dates, before: before, count: count) {
+            let start = ContinuousClock.now
+            try db.collect(search, media: media, dates: window.dates, limit: first, into: &hits) { rows in
+                shown = rows.count
+                stream.yield(rows)
+            }
+            guard window.more else { break }
+            before = window.dates.lowerBound
+            // A page of multilingual long entries costs more than a page of
+            // literal misses. Adapt only the next batch, never delay a result.
+            let elapsed = ContinuousClock.now - start
+            if elapsed > .milliseconds(12) { count = max(4, count / 2) }
+            else if elapsed < .milliseconds(3) { count = min(128, count * 2) }
+            await Task.yield()
+            try Task.checkCancellation()
+            guard db === source else { throw CancellationError() }
+            if db.contentVersion != version {
+                // Never combine excerpts from opposite sides of a local edit.
+                version = db.contentVersion
+                hits = JournalDatabase.SearchHits()
+                before = nil
+                shown = 0
+            }
         }
+        let all = hits.all
         if shown == 0 || all.count > shown { stream.yield(all) }
     }
 

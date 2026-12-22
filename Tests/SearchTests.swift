@@ -7,6 +7,65 @@ final class SearchTests: XCTestCase {
         String(hit.excerpt.enumerated().compactMap { hit.highlighted.contains($0.offset) ? $0.element : nil })
     }
 
+    func testYearSpellingAndMultilingualPrefiltersKeepOriginalHits() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try JournalDatabase(folder: root)
+        let samples = ["二〇二六 Café naïve", "二〇年二六 CAFE NAIVE", "二〇二七", "洗脚", "洗了个脚",
+                       "洗\u{FE00}脚", "ありがとう", "안녕", "Привет", "𠀀野外", "𠀀的野外", "Cafe\u{301} Москва",
+                       "二\u{FE00}〇二六", "が か\u{3099}", "Е\u{308}ж", "〇", "神社", "神社"]
+        for i in 0..<100 {
+            let day = Day(Sample.midday - Double(i) * 86400, zone: .gmt)
+            let text = i < samples.count ? samples[i] : "四点半下过雨。"
+            try db.put(JournalEntry(day: day, passages: [Sample.note(text)]))
+        }
+        let filtered = ["二〇二六", "〇", "洗\u{FE00}脚", "café", "naïve", "ありがとう", "안녕", "привет", "𠀀野外"]
+        for word in filtered {
+            let plan = JournalQuery(word).statement(media: .all, dates: nil, missing: "0")
+            XCTAssertLessThanOrEqual(try db.query(plan.sql, parameters: plan.values), samples.count, word)
+            XCTAssertFalse(try db.matches(word).isEmpty, word)
+        }
+        let terms = filtered + ["“二〇二六”", "二〇二六 café", "二〇二六 -naïve", "-café", "-ありがとう", "Ёж",
+                                "“洗\u{FE00}脚”", "が", "神社", "神社", "𠀀", "“𠀀野外”", "〇 -二〇二六", "cafe\u{483}"]
+        func results(_ word: String) throws -> [String] {
+            try db.matches(word).map { "\($0.id)|\($0.excerpt)|\(marked($0))" }
+        }
+        let hits = try terms.map(results)
+        try db.execute("UPDATE search_text SET simple=0")
+        for (i, term) in terms.enumerated() { XCTAssertEqual(try results(term), hits[i], term) }
+    }
+
+    func testSearchWindowsDoNotSplitDaysOrPromoteNearbyOverLaterExactHits() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let days = (0..<260).map { Day(Sample.midday - Double($0 * 2) * 86400, zone: .gmt) }
+        do {
+            let db = try JournalDatabase(folder: root)
+            try db.transaction {
+                for (i, day) in days.enumerated() {
+                    var p = Sample.note(i % 2 == 0 ? "二〇年二六" : "二〇二六")
+                    p.city = "杭州"
+                    var e = JournalEntry(day: day, passages: [p])
+                    e.seal(at: Sample.midday)
+                    if i % 7 == 0 { e.late = [Sample.note("出差")] }
+                    try db.put(e)
+                }
+            }
+        }
+        let store = try JournalStore(folder: root)
+        let range = days[252]...days[3]
+        for text in ["二〇二六 杭州 -出差", "“二〇年二六”", "ありがとう", "-出差", ""] {
+            let expected = try await store.matches(text, dates: range).map(\.id)
+            var batches = [[Day]]()
+            for try await batch in store.searchResults(text, dates: range, first: 65) {
+                batches.append(batch.map(\.id))
+            }
+            XCTAssertEqual(batches.last, expected, text)
+            if expected.count > 65 { XCTAssertEqual(batches.first, Array(expected.prefix(65)), text) }
+            else { XCTAssertEqual(batches.count, 1) }
+        }
+    }
+
     func testSymbolsKeycapsAndExclusionsMatchUnicodeAfterResumableUpgrade() throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }

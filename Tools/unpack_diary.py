@@ -321,14 +321,18 @@ def render(entry, media, *, markdown=True):
     removed = entry["removals"]
     restored = entry.get("restored")
     times = entry.get("fixedAt")
-    for changes in (removed, [] if restored is None else restored, [] if times is None else times):
+    late_times = entry.get("fixedLateAt")
+    require(isinstance(removed, list))
+    for changes in (removed, restored, times, late_times):
+        if changes is None:
+            continue
         require(isinstance(changes, list) and len(changes) % 2 == 0)
         for i in range(0, len(changes), 2):
             uuid_text(changes[i])
             require(type(changes[i + 1]) in (int, float) and math.isfinite(changes[i + 1]))
     fixed = entry.get("fixedIDs")
     if fixed is not None:
-        require(isinstance(fixed, list))
+        require(isinstance(fixed, list) and type(sealed) in (int, float))
         for value in fixed:
             uuid_text(value)
     if times is not None:
@@ -382,8 +386,13 @@ def render(entry, media, *, markdown=True):
             require(nonempty)
             lines.append("　".join([part["localTime"]] + [literal(x) for x in
                                   (part.get("city"), part.get("place")) if x]))
+    if late_times is not None:
+        require(fixed is not None and type(sealed) in (int, float))
+        late_ids = {uuid_text(part["id"]) for part in entry["late"]}
+        require(all(uuid_text(late_times[i]) in late_ids and late_times[i + 1] >= sealed
+                    for i in range(0, len(late_times), 2)))
     # Keep the exact reference-date numbers, style ranges and legacy RTF.
-    for key in ("fixedIDs", "fixedAt", "removals", "restored"):
+    for key in ("fixedIDs", "fixedAt", "fixedLateAt", "removals", "restored"):
         entry.pop(key, None)
     return day, "\n\n".join(lines) + "\n"
 

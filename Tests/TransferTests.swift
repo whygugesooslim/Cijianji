@@ -327,6 +327,63 @@ final class TransferTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(times.first).bounds(for: page).midY, try XCTUnwrap(dates.min()), accuracy: 1)
     }
 
+    func testRestoreReportsSameWritingWithDifferentSealsAndDeletions() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = root.appending(path: "archive"), b = root.appending(path: "local")
+        let archive = try JournalDatabase(folder: a)
+        let local = try JournalDatabase(folder: b)
+        let t = Sample.midday
+        var expected = [JournalEntry]()
+        enum Difference: CaseIterable { case editable, automatic, sealTime, removal, fixed, fixedLate, none }
+        for (i, difference) in Difference.allCases.enumerated() {
+            let time = t + Double(i) * 86_400
+            let day = Day(time, zone: .gmt)
+            let first = Sample.note("原文", at: time)
+            var saved = JournalEntry(day: day, passages: [first])
+            var current = saved
+            if difference != .removal { saved.seal(at: time + 5) }
+            switch difference {
+            case .editable: break
+            case .automatic: current.seal(at: time + 5, automatic: true)
+            case .sealTime: current.seal(at: time + 6)
+            case .removal: saved.removals[UUID()] = time + 1
+            case .fixed, .fixedLate:
+                let extra = Sample.note("异机封存", at: time + (difference == .fixed ? 1 : 6))
+                func joined(_ delay: TimeInterval) -> JournalEntry {
+                    var independent = JournalEntry(day: day, passages: [extra])
+                    independent.seal(at: time + delay)
+                    return saved.merging(independent)
+                }
+                current = joined(8)
+                saved = joined(7)
+            case .none: current = saved
+            }
+            try archive.put(saved)
+            try local.put(current)
+            expected.append(current)
+        }
+        archive.close()
+        local.close()
+        let source = try JournalStore(folder: a), target = try JournalStore(folder: b)
+        let backup = try await source.backup(password: "封存边界")
+        defer { backup.discard() }
+        for repair in [false, true] {
+            let result = try await target.restore(backup.file, password: "封存边界", repairOnly: repair)
+            XCTAssertEqual(result.unchanged, 1)
+            XCTAssertEqual(result.conflicts, expected.dropLast().map(\.day))
+            let message = repair ? result.repairMessage : result.message
+            for conflict in expected.dropLast() { XCTAssertTrue(message.contains(conflict.day.description)) }
+            XCTAssertFalse(message.contains(try XCTUnwrap(expected.last).day.description))
+            XCTAssertEqual(result.added, 0)
+            XCTAssertEqual(result.repaired, 0)
+        }
+        for entry in expected {
+            let item = try await target.entry(entry.day)
+            XCTAssertEqual(item, entry)
+        }
+    }
+
     func testRestoreAddsOnlyMissingDaysAndNeverOverwritesASeal() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -597,6 +597,93 @@ final class SkyTests: XCTestCase {
         }
     }
 
+    @MainActor func testWhiteDustDependsOnCurrentPhaseNotFrameCount() throws {
+        let book = try timeline([0])
+        let art = try XCTUnwrap(SkyArt(theme: .whiteNebula))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let dense = SkyRenderer(art: art), sparse = SkyRenderer(art: art)
+        func draw(_ renderer: SkyRenderer, _ phase: CGFloat) {
+            var frame = SkyFrame(size: CGSize(width: 393, height: 852), time: phase * 1.64 + 0.24,
+                                 timeline: book, scroll: 0, level: .home, zoom: 2, focus: 0, swipe: 0)
+            frame.dustPhase = phase
+            autoreleasepool { _ = renderer.draw(frame) }
+        }
+        func pixels(_ renderer: SkyRenderer) throws -> Data {
+            let layer = try XCTUnwrap(renderer.layer.sublayers?.first { $0.zPosition > 0 })
+            let image = try XCTUnwrap(layer.contents as! CGImage?)
+            return try XCTUnwrap(image.dataProvider?.data) as Data
+        }
+        for step in 1...100 {
+            let phase = CGFloat(step) / 100
+            draw(dense, phase)
+            if step == 99 {
+                XCTAssertNil(dense.dustBuffers)
+                XCTAssertNil(dense.layer.sublayers?.first { $0.zPosition > 0 }?.contents)
+            }
+            if [1, 30, 56, 72, 79].contains(step) {
+                draw(sparse, phase)
+                let actual = try pixels(dense)
+                XCTAssertEqual(actual, try pixels(sparse), "相位 \(phase)")
+                if step > 1 {
+                    let peak = actual.withUnsafeBytes { (data: UnsafeRawBufferPointer) -> UInt8 in
+                        stride(from: 3, to: data.count, by: 4).reduce(0) { max($0, data[$1]) }
+                    }
+                    XCTAssertGreaterThan(peak, 0, "相位 \(phase)")
+                    print("[BENCH] whiteDust phase=\(phase) alpha=\(peak)")
+                }
+            }
+        }
+        XCTAssertNil(dense.dustBuffers)
+    }
+
+    func testSkippedDustFramesAreFullyTransparent() {
+        let width: Int32 = 192, height: Int32 = 416, count: Int32 = 512
+        var anchor = SkyDustAnchor(x: 88, y: 180, angle: 0.4, weight: 1, day: 0)
+        var grains = Array(repeating: SkyGrain(), count: Int(count))
+        sky_scatter_dust(&grains, count, width, height, &anchor, 1, 7351)
+        for weight: Float in [1, 0.09, 0] {
+            anchor.weight = weight
+            var skipped = 0
+            for step in 1..<100 {
+                let phase = Float(step) / 100
+                guard sky_dust_can_light(&anchor, 1, grains, count, phase) == 0 else { continue }
+                var pixels = Data(count: Int(width * height) * 4)
+                pixels.withUnsafeMutableBytes { bytes in
+                    sky_paint_dust(bytes.bindMemory(to: UInt8.self).baseAddress, width, height,
+                                   &anchor, 1, grains, count, phase)
+                }
+                XCTAssertEqual(pixels, Data(count: pixels.count))
+                skipped += 1
+            }
+            XCTAssertGreaterThan(skipped, 0)
+            if weight == 0 { XCTAssertEqual(skipped, 99) }
+        }
+    }
+
+    func testSunlitDustMatchesTheOriginalAlphaComposite() {
+        let width: Int32 = 191, height: Int32 = 397, count: Int32 = 1536
+        let anchors = [SkyDustAnchor(x: 23, y: 122, angle: -0.3, weight: 1, day: 0),
+                       SkyDustAnchor(x: 168, y: 355, angle: 0.1, weight: 0.09, day: 1)]
+        var grains = Array(repeating: SkyGrain(), count: Int(count))
+        sky_scatter_dust(&grains, count, width, height, anchors, 2, 7351)
+        for phase: Float in [0.062, 0.31, 0.62, 0.93] {
+            var expected = Data(count: Int(width * height) * 4)
+            var result = Data(count: expected.count)
+            expected.withUnsafeMutableBytes { bytes in
+                let pixels = bytes.bindMemory(to: UInt8.self).baseAddress
+                sky_paint_dust(pixels, width, height, anchors, 2, grains, count, phase)
+                sky_white_dust(pixels, width * height)
+            }
+            result.withUnsafeMutableBytes { bytes in
+                sky_paint_white_dust(bytes.bindMemory(to: UInt8.self).baseAddress, width, height,
+                                     anchors, 2, grains, count, phase)
+            }
+            XCTAssertEqual(result, expected)
+        }
+    }
+
     @MainActor func testDustFollowsWrittenDaysOnlyAndReleasesItsSurface() throws {
         let book = try timeline([0])
         let art = try XCTUnwrap(SkyArt(theme: .fragments))
@@ -779,6 +866,66 @@ final class SkyTests: XCTestCase {
         })
         let changed = cache.timeline(Array(days.dropFirst()), hours: nil)
         XCTAssertEqual(changed.entries.first?.civil, days[1])
+    }
+
+    @MainActor func testReturnReusesOnlyCurrentScreenAndPaintsNewDaysBeforeDisplay() async throws {
+        let days = try timeline(Array(0..<18)).entries.map(\.civil)
+        let layout = SkyLayout()
+        let scroll: CGFloat = 0.64
+        for theme in [SkyTheme.nebula, .glass] {
+            let book = layout.timeline(days, hours: nil)
+            let art = try XCTUnwrap(SkyArt(theme: theme, seed: 17, at: scroll - book.last))
+            func frame(_ offset: CGFloat) -> SkyFrame {
+                SkyFrame(size: CGSize(width: 393, height: 852), time: 0, timeline: book, scroll: offset,
+                         level: .home, zoom: 2, focus: 0, swipe: 0)
+            }
+            let original = SkyRenderer(art: art)
+            let start = ContinuousClock.now
+            let points = original.draw(frame(scroll))
+            let cold = ContinuousClock.now - start
+            XCTAssertGreaterThan(points.count, 1)
+            layout.remember(original, days: days)
+            let previous = layout.takeLights(for: art)
+            XCTAssertTrue(layout.takeLights(for: art).isEmpty)
+            let prepared = await SkyRenderer.opening(book, at: scroll, art: art, reusing: previous)
+            let next = SkyRenderer(art: art, prepared: prepared)
+            let warm = ContinuousClock.now
+            let returned = next.draw(frame(scroll))
+            print("[BENCH] \(theme) \(points.count) 点 首绘=\(cold) 复用=\(ContinuousClock.now - warm)")
+            XCTAssertEqual(returned.map(\.center), points.map(\.center))
+            for spot in returned {
+                let old = try XCTUnwrap(previous[spot.index])
+                let current = try XCTUnwrap(next.visiblePaint[spot.index])
+                XCTAssertNotNil(current.surface)
+                XCTAssertNotNil(current.rim)
+                XCTAssertTrue(current.surface === old.surface && current.rim === old.rim)
+                if theme.isRiver {
+                    XCTAssertNotNil(current.haze)
+                    XCTAssertTrue(current.haze === old.haze)
+                }
+            }
+            next.clearDays(reusing: book.visible(at: scroll))
+            _ = next.draw(frame(scroll))
+            for spot in points { XCTAssertTrue(next.visiblePaint[spot.index]?.rim === previous[spot.index]?.rim) }
+
+            let offset = scroll + 0.28
+            let target = book.visible(at: offset)
+            let moved = await SkyRenderer.opening(book, at: offset, art: art, reusing: previous)
+            XCTAssertEqual(Set(moved.keys), Set(target))
+            XCTAssertLessThanOrEqual(moved.count, 7)
+            XCTAssertTrue(target.contains { previous[$0] == nil })
+            let jump = SkyRenderer(art: art, prepared: moved)
+            for spot in jump.draw(frame(offset)) {
+                let light = try XCTUnwrap(jump.visiblePaint[spot.index])
+                XCTAssertTrue(light.rim === moved[spot.index]?.rim)
+                XCTAssertEqual(light.rank, book.rank(spot.index))
+                let preferred = book.suggested(spot.index, theme: theme)
+                XCTAssertEqual(light.location, art.field.landing(preferred, theme: theme, freedom: book.freedom(spot.index)))
+            }
+            layout.remember(jump, days: days)
+            _ = layout.timeline(Array(days.dropLast()), hours: nil)
+            XCTAssertTrue(layout.takeLights(for: art).isEmpty)
+        }
     }
 
     @MainActor func testNightGlowPreparesOnlyDuringHoldAndStaysHiddenUntilArrival() async throws {

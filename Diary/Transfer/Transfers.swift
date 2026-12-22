@@ -7,14 +7,19 @@ struct RestoreReport: Equatable, Sendable {
     var recoveryFingerprint: Data?
     var conflicts = [Day]()
 
+    private var differences: String {
+        guard !conflicts.isEmpty else { return "" }
+        return "\n以下 \(conflicts.count) 天的内容或封存记录不同，已保留本机版本。\n"
+            + conflicts.prefix(8).map(\.description).joined(separator: "、")
+            + (conflicts.count > 8 ? "…" : "")
+    }
+
     var message: String {
-        var text = "补入 \(added) 天，跳过 \(unchanged) 天相同的日记。"
-        if !conflicts.isEmpty {
-            text += "\n以下 \(conflicts.count) 天有差异，保留本机原文。\n"
-                + conflicts.prefix(8).map(\.description).joined(separator: "、")
-                + (conflicts.count > 8 ? "…" : "")
-        }
-        return text
+        "补入 \(added) 天，跳过 \(unchanged) 天相同的日记。" + differences
+    }
+
+    var repairMessage: String {
+        "已补回 \(repaired) 份原件。日记和已有附件保持原样。" + differences
     }
 }
 
@@ -119,7 +124,7 @@ extension JournalStore {
                 guard !entry.isEmpty else { return false }
                 let current = try db.entry(entry.day)
                 if let current, !current.isEmpty {
-                    guard current.sameContent(as: entry) else {
+                    guard current.matchesBackup(entry) else {
                         report.conflicts.append(entry.day)
                         return false
                     }

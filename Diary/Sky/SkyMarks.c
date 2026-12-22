@@ -193,8 +193,13 @@ void sky_paint_rim(uint8_t *rgba,int side,const uint8_t *source,int width,SkyRim
 
 // Deposit a soft point in premultiplied sRGB. Subpixel coverage keeps the
 // finest grains moving continuously. Only the brightest grains have a bloom.
-static void dustPoint(Pixel *out,int width,int height,float x,float y,
-                      float radius,float energy,float warmth) {
+static inline void dustPoint(Pixel *out,int width,int height,float x,float y,
+                             float radius,float energy,float warmth,int white) {
+    // A tap can change any 8-bit channel by at most 255 * energy * q².
+    // Stay just below half a step to allow for float rounding at the edge.
+    const float cutoff=.49f/255.f;
+    if (energy<cutoff) return;
+    const float threshold=sqrtf(cutoff/energy);
     int reach=(int)ceilf(radius);
     if (x < -reach || x > width+reach || y < -reach || y > height+reach) return;
     float scale=1/(radius*radius);
@@ -203,13 +208,15 @@ static void dustPoint(Pixel *out,int width,int height,float x,float y,
     for (int j=top;j<=top+2*reach;++j) {
         if (j<0 || j>=height) continue;
         float dy=square(j+.5f-y)*scale;
-        if (dy>=1) continue;
+        if (dy>=1-threshold) continue;
         for (int i=left;i<=left+2*reach;++i) {
             if (i<0 || i>=width) continue;
             float q=1-dy-square(i+.5f-x)*scale;
-            if (q<=0) continue;
+            if (q<=threshold) continue;
             Pixel *p=out+j*width+i;
             float a=unit(energy*q*q), remain=1-a, ink=255*a;
+            // The sunlit pass replaces all four channels from final alpha.
+            if (white) { p->a=byte(p->a*remain+ink); continue; }
             *p=(Pixel){byte(p->r*remain+red*ink),byte(p->g*remain+green*ink),
                        byte(p->b*remain+blue*ink),byte(p->a*remain+ink)};
         }
@@ -257,10 +264,30 @@ void sky_scatter_dust(SkyGrain *field,int grains,int w,int h,
     }
 }
 
+static inline float dustPower(const SkyGrain *g,float weight,float phase,float t) {
+    float fade=smooth(0,.122f,phase-g->birth)*smooth(1,.63f,t);
+    float light=.77f+.23f*bell((t-.18f-.38f*g->depth)*6);
+    return weight*fade*light*(.42f+1.02f*g->fire)*(.72f+.43f*g->depth);
+}
+
+// The core at full coverage bounds every tap, including bloom and trail.
+// If even that rounds to zero on a clear RGBA8 surface, no tap can light it.
+int sky_dust_can_light(const SkyDustAnchor *anchors,int count,const SkyGrain *field,int grains,float phase) {
+    if (!anchors || count<1 || count>7 || !field || phase<=0 || phase>=1) return 0;
+    for (int i=0;i<grains;++i) {
+        const SkyGrain *g=&field[i];
+        int k=g->destination;
+        if (phase<=g->birth || phase>=g->arrival || k<0 || k>=count) continue;
+        float t=unit((phase-g->launch)/(g->arrival-g->launch));
+        if (byte(255*dustPower(g,anchors[k].weight,phase,t))) return 1;
+    }
+    return 0;
+}
+
 // Each grain eases along its own cubic arc. Both velocity endpoints are
 // zero and the projection onto the chord always advances toward the day.
-void sky_paint_dust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
-                    int count,const SkyGrain *field,int grains,float phase) {
+static inline void paintDust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
+                             int count,const SkyGrain *field,int grains,float phase,int white) {
     if (!rgba || w<1 || h<1 || !anchors || count<1 || count>7 || !field || phase<=0 || phase>=1) return;
     Pixel *out=(Pixel *)rgba;
     const float pixel=w/768.f;
@@ -280,19 +307,28 @@ void sky_paint_dust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
         const float slope=1+g.bias*(2*travel-1);
         const float side=4*g.bend*span*slope;
         const float x=g.x*w+travel*dx-side*dy, y=g.y*h+travel*dy+side*dx;
-        float fade=smooth(0,.122f,phase-g.birth)*smooth(1,.63f,t);
-        float light=.77f+.23f*bell((t-.18f-.38f*g.depth)*6);
-        float power=a.weight*fade*light*(.42f+1.02f*g.fire)*(.72f+.43f*g.depth);
+        float power=dustPower(&g,a.weight,phase,t);
         float radius=pixel*(1.04f+g.depth*.48f+g.fire*.66f);
         if (g.fire>.12f) {
             float tangent=4*g.bend*((1-2*travel)*slope+2*g.bias*span);
             float trail=.016f*span;
-            dustPoint(out,w,h,x,y,radius*3.74f,power*.15f,g.warmth);
+            dustPoint(out,w,h,x,y,radius*3.74f,power*.15f,g.warmth,white);
             dustPoint(out,w,h,x-trail*(dx-tangent*dy),y-trail*(dy+tangent*dx),
-                      radius*1.11f,power*.37f,g.warmth);
+                      radius*1.11f,power*.37f,g.warmth,white);
         }
-        dustPoint(out,w,h,x,y,radius,power,g.warmth);
+        dustPoint(out,w,h,x,y,radius,power,g.warmth,white);
     }
+}
+
+void sky_paint_dust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
+                    int count,const SkyGrain *field,int grains,float phase) {
+    paintDust(rgba,w,h,anchors,count,field,grains,phase,0);
+}
+
+void sky_paint_white_dust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
+                          int count,const SkyGrain *field,int grains,float phase) {
+    paintDust(rgba,w,h,anchors,count,field,grains,phase,1);
+    sky_white_dust(rgba,w*h);
 }
 
 // Screen white light over a sunlit field. R=G=B=alpha is premultiplied

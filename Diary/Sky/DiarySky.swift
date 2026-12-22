@@ -221,7 +221,7 @@ final class SkySurface: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
-    private func position(at day: Day?) {
+    private func position(at day: Day?, sameLayout: Bool = false) {
         stopLoading()
         route = nil
         zoom.settle(level, motion: false)
@@ -234,7 +234,7 @@ final class SkySurface: UIView {
         resetContact()
         spots.removeAll(keepingCapacity: true)
         controls.reset()
-        renderer?.clearDays()
+        renderer?.clearDays(reusing: sameLayout ? timeline.visible(at: scroll.position) : nil)
     }
 
     private func stopLoading() {
@@ -247,17 +247,28 @@ final class SkySurface: UIView {
     private func loadArt() {
         stopLoading()
         let theme = content.theme
-        let position = scroll.position - timeline.last
-        if let art = SkyCache.ready(theme, at: position) {
-            install(art)
+        let offset = scroll.position
+        let position = offset - timeline.last
+        let cached = SkyCache.ready(theme, at: position)
+        let lights = level == .home && (theme == .nebula || theme.isRiver) && !timeline.entries.isEmpty
+        let prior = content.layout?.takeLights(for: cached) ?? [:]
+        if let art = cached, !lights || timeline.visible(at: offset).allSatisfy({ index in
+            guard let light = prior[index], light.rank == timeline.rank(index) else { return false }
+            return !theme.isRiver || light.haze != nil
+        }) {
+            install(art, prepared: lights ? prior : [:])
             return
         }
-        // Let the painter start while SwiftUI is still laying out the home.
-        loader = Task.immediate { [weak self] in
-            let art = await SkyCache.load(theme, at: position)
+        loader = Task { [weak self, timeline] in
+            let art: SkyArt?
+            if let cached { art = cached } else { art = await SkyCache.load(theme, at: position) }
+            var prepared = [Int: SkyBeaconPaint]()
+            if let art, lights, !Task.isCancelled, art.field.bounded(position) == position {
+                prepared = await SkyRenderer.opening(timeline, at: offset, art: art, reusing: prior)
+            }
             guard let self, !Task.isCancelled else { return }
             loader = nil
-            if let art, canPaint, content.theme == theme { install(art) }
+            if let art, canPaint, content.theme == theme { install(art, prepared: prepared) }
         }
     }
 
@@ -343,10 +354,10 @@ final class SkySurface: UIView {
         }
     }
 
-    private func install(_ art: SkyArt) {
+    private func install(_ art: SkyArt, prepared: [Int: SkyBeaconPaint]) {
         SkyCache.keep(art)
         controls.setTheme(art.theme)
-        let view = SkyRenderer(art: art)
+        let view = SkyRenderer(art: art, prepared: prepared)
         let old = renderer?.layer
         if old == nil { guideStart = clock }
         // Let the status bar sample the finished sky, even when a drawer pauses the clock.
@@ -465,7 +476,9 @@ final class SkySurface: UIView {
             }
             timeline = updated
         }
-        if (datesChanged || focusChanged) && !anchored { position(at: content.focus) }
+        if (datesChanged || focusChanged) && !anchored {
+            position(at: content.focus, sameLayout: !datesChanged && !themeChanged && !hoursChanged)
+        }
         if hoursChanged { renderer?.clearDays() }
         if canPaint, loader == nil, renderer?.art.theme != content.theme ||
            (datesChanged && renderer?.art.field.bounded(scroll.position - timeline.last) != scroll.position - timeline.last) {
@@ -487,6 +500,7 @@ final class SkySurface: UIView {
     }
 
     func stop() {
+        if let renderer, foreground, !constrained { content.layout?.remember(renderer, days: content.days) }
         active = false
         foreground = false
         NotificationCenter.default.removeObserver(self)

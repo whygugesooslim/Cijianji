@@ -144,11 +144,15 @@ struct JournalQuery {
             let letters = value.unicodeScalars.filter { $0.properties.generalCategory != .nonspacingMark }
             han = !exact && letters.count >= 2 && letters.allSatisfy(\.properties.isIdeographic) ? Array(letters) : []
             literalHan = value.unicodeScalars.allSatisfy(Self.commonHan)
-            needle = literalHan && !han.isEmpty ? Array(value.utf8) : []
+            // Variation selectors are not part of a nearby match. The byte
+            // scanner below is only valid for three-byte ideographs.
+            if !han.isEmpty && han.allSatisfy(Self.commonHan) {
+                needle = literalHan ? Array(value.utf8) : Array(String(letters).utf8)
+            } else { needle = [] }
         }
 
         private static func commonHan(_ scalar: Unicode.Scalar) -> Bool {
-            (0x3400...0x9FFF).contains(scalar.value)
+            scalar.value == 0x3007 || (0x3400...0x9FFF).contains(scalar.value)
         }
 
         var canVeto: Bool {
@@ -166,10 +170,11 @@ struct JournalQuery {
 
         func predicate(binding values: inout [String]) -> String? {
             let parameter = "?\(values.count + 1)"
-            if literalHan {
+            if literalHan || !needle.isEmpty {
                 // Keep SQLite's uninterrupted substring work bounded for
                 // quoted repetitions too. Swift checks the entire phrase.
-                values.append(han.isEmpty ? String(value.unicodeScalars.prefix(32)) : value)
+                values.append(han.isEmpty ? String(value.unicodeScalars.prefix(32)) :
+                    (literalHan ? value : String(decoding: needle, as: UTF8.self)))
                 if han.isEmpty { return "simple=0 OR instr(body,\(parameter))" }
                 let first = "instr(body,substr(\(parameter),1,1))"
                 if han.first == han.last { return "simple=0 OR " + first }
@@ -181,7 +186,34 @@ struct JournalQuery {
                 let fallback = keys ? "simple<>1" : "simple=0"
                 return "\(fallback) OR " + literalTest(binding: &values)
             }
-            guard han.isEmpty else { return nil }
+            // These base letters cannot occur in simple rows, including the
+            // decorated-key variant. Complex rows still use Foundation's full
+            // comparison, including composed/decomposed and case variants.
+            if scalars.contains(where: { scalar in
+                if scalar.value > 0xFFFF && scalar.properties.isUnifiedIdeograph { return true }
+                switch scalar.value {
+                case 0x0400...0x052F:
+                    // The Cyrillic block also includes ignorable accents.
+                    let kind = scalar.properties.generalCategory
+                    return kind == .uppercaseLetter || kind == .lowercaseLetter
+                case 0x3041...0x3096, 0x30A1...0x30FA, 0xAC00...0xD7A3: return true
+                default: return false
+                }
+            }) { return "simple=0" }
+            if !han.isEmpty {
+                // Compatibility ideographs may have a different spelling.
+                // Any ordinary ideograph is required, but not its neighbours.
+                guard let anchor = han.first(where: Self.commonHan) else { return nil }
+                values.append(String(anchor))
+                return "simple=0 OR instr(body,\(parameter))"
+            }
+            if value.utf8.count <= 96 {
+                let folded = value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+                if !folded.isEmpty, folded.utf8.allSatisfy({ (97...122).contains($0) }) {
+                    values.append(folded)
+                    return "simple=0 OR instr(lower(body),\(parameter))"
+                }
+            }
             // A literal Han substring is necessary even in Café馆. For symbols
             // and emoji use one stable base, ignoring presentation selectors.
             if let first = scalars.firstIndex(where: Self.commonHan) {

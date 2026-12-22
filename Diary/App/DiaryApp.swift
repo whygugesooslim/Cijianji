@@ -709,6 +709,9 @@ private struct Home: View {
             book.pausePredictions(value || !book.sync.active)
             if !value && book.sync.active { resume(refresh: false) }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            skyLayout.clear()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in resume() }
     }
 

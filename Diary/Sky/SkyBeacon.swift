@@ -7,7 +7,8 @@ struct SkyBeaconPaint: Sendable {
     let rank: Int
     let angle: CGFloat
     let variant: Int
-    let surface, rim, haze: CGImage?
+    let surface, rim: CGImage?
+    var haze: CGImage?
 
     init(art: SkyArt, rank: Int, location: CGPoint, sharing prior: [SkyBeaconPaint], ahead: Bool) {
         self.location = location
@@ -69,7 +70,7 @@ extension SkyRenderer {
         private let rim = CALayer()
         private let haze = CALayer()
         private let glint: CAGradientLayer?
-        let paint: SkyBeaconPaint
+        private(set) var paint: SkyBeaconPaint
         private var surface: CGImage? { paint.surface }
         private let theme: SkyTheme
         private let form: Form
@@ -278,7 +279,9 @@ extension SkyRenderer {
                 let star = theme == .galaxy || theme == .whiteNebula
                 if haze.contents == nil {
                     let warm = f.timeline.rank(spot.index).isMultiple(of: 3)
-                    haze.contents = star ? SkyArt.halo : SkyTexture.afterglow(surface, warm: warm, sunlight: theme.isDaylight)
+                    let image = star ? SkyArt.halo : SkyTexture.afterglow(surface, warm: warm, sunlight: theme.isDaylight)
+                    if theme.isRiver { paint.haze = image }
+                    haze.contents = image
                 }
                 let spread: CGFloat = star ? 1.24 + 0.46 * starlight : 1.5 + 0.24 * accent
                 let power: CGFloat = star ? 0.38 + 0.24 * starlight : 0.84 + 0.16 * accent
