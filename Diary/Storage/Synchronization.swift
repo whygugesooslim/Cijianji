@@ -1,15 +1,10 @@
 import Foundation
 import CryptoKit
 
-struct CloudAgreement: Codable, Equatable, Sendable {
-    let account: String
+struct SyncAgreement: Codable, Equatable, Sendable {
+    let folderID: String
     let installation: UUID
-    var enabled: Bool
-    var cursor: Data?
-    var format: Int? = 2
-    var legacyCursor: Data?
-    var verifyingLegacy: Bool?
-    var pendingLegacyCursor: Data?
+    var link: FolderLink?
     var candidates: Int?
 
     func objectID(for day: Day) -> String {
@@ -21,47 +16,39 @@ struct CloudAgreement: Codable, Equatable, Sendable {
 private struct RequiredAsset {
     let file: MediaFile
     let proof: AttachmentProof?
-    var legacy = false
     var stamp: LocalMediaStamp?
     var id: String { "media-" + file.id.uuidString }
 }
 
 extension JournalStore {
-    func agreement() throws -> CloudAgreement? {
-        try db.metadata("sync.v2", as: CloudAgreement.self) ?? db.metadata("sync", as: CloudAgreement.self)
+    private static let folderPlan = "folder.sync.v1"
+
+    func agreement() throws -> SyncAgreement? {
+        try db.metadata(Self.folderPlan, as: SyncAgreement.self)
     }
 
-    func chooseSync(enabled: Bool, account: String) throws {
+    /// Choosing the same folder renews its local authorization without starting a new replica.
+    func chooseSync(folderID: String, link: FolderLink?) throws {
         try Task.checkCancellation()
+        guard writing == nil, session == nil else { throw JournalFailure.busy }
         let current = try agreement()
-        let reset = current?.account != account || current?.format != 2
-        var plan = CloudAgreement(account: account, installation: UUID(), enabled: enabled)
-        if let current, !reset { plan = current }
-        plan.enabled = enabled
+        let reset = current?.folderID != folderID
+        guard !reset || (current?.link == nil && link != nil) else { throw FolderFailure.changedFolder }
+        var plan = SyncAgreement(folderID: folderID, installation: UUID(), link: link)
+        if let current, !reset { plan = current; plan.link = link }
         try db.transaction {
             try db.prepareSync(reset: reset)
             if reset { try db.markAllChanged() }
-            if current?.format == nil, let current {
-                // An old client must not accidentally reuse a V2 token or write
-                // new plaintext snapshots after a downgrade on this device.
-                struct Paused: Codable {
-                    let account: String
-                    let installation: UUID
-                    var enabled = false
-                    var media: [UUID] = []
-                }
-                try db.setMetadata("sync", Paused(account: current.account, installation: current.installation))
-            }
             try Task.checkCancellation()
-            try db.setMetadata("sync.v2", plan)
+            try db.setMetadata(Self.folderPlan, plan)
         }
     }
 
-    func synchronize(with remote: any JournalCloud, cipher: CloudCipher, constrained: Bool = false,
+    func synchronize(with remote: any SyncRepository, cipher: SyncCipher, constrained: Bool = false,
                      didMerge: @Sendable () async -> Void = {}) async throws {
-        guard var plan = try agreement(), plan.enabled else { return }
-        guard plan.format == 2, plan.account == cipher.account else { throw CloudVault.Failure.invalidSecret }
-        guard !synchronizing, session == nil else { throw JournalFailure.busy }
+        guard var plan = try agreement(), plan.link != nil else { return }
+        guard plan.folderID == cipher.folderID else { throw FolderFailure.invalidSecret }
+        guard !synchronizing, writing == nil, session == nil else { throw JournalFailure.busy }
         synchronizing = true
         beginTransfer()
         defer { endTransfer(); synchronizing = false }
@@ -69,116 +56,70 @@ extension JournalStore {
         func stillCurrent() throws {
             try Task.checkCancellation()
             guard session == nil, db.contentVersion == version else { throw JournalFailure.busy }
-            guard try agreement() == plan else { throw CloudVault.Failure.changedAccount }
+            guard try agreement() == plan else { throw FolderFailure.changedFolder }
         }
-        guard try await remote.accountID() == plan.account else { throw CloudVault.Failure.changedAccount }
-        try stillCurrent()
-        guard let verifier = try await remote.verifier() else { throw CloudVault.Failure.resetKeys }
-        try cipher.confirm(verifier)
-        try stillCurrent()
 
-        // The protected inbox keeps only one copy of each remote snapshot.
-        // A restart resumes after the last validated page, never a partial page.
-        let previousLegacy = plan.pendingLegacyCursor ?? plan.legacyCursor
-        var stage = try db.metadata("sync.staged", as: CloudStaging.self)
-            ?? CloudStaging(cursor: plan.cursor, legacy: previousLegacy, tracksMedia: true)
-        for legacy in [true, false] {
-            var cursor = legacy ? stage.legacy : stage.cursor
-            var restarted = false
-            while true {
-                let batch: CloudBatch
-                do { batch = try await remote.changes(since: cursor, legacy: legacy) }
-                catch CloudVault.Failure.expiredToken where !restarted {
-                    try stillCurrent()
-                    restarted = true
-                    cursor = nil
-                    if legacy { stage.legacy = nil } else { stage.cursor = nil }
-                    try db.transaction {
-                        try db.restartStage(legacy: legacy)
-                        try db.setMetadata("sync.staged", stage)
-                    }
-                    continue
-                }
-                try stillCurrent()
-                guard !batch.more || (batch.token != nil && batch.token != cursor) else {
-                    throw CloudVault.Failure.invalidObject
-                }
-                if batch.token != cursor || !batch.records.isEmpty {
-                    cursor = batch.token
-                    if legacy { stage.legacy = cursor } else { stage.cursor = cursor }
-                    try db.transaction {
-                        try db.stage(batch, legacy: legacy, cipher: cipher)
-                        try db.setMetadata("sync.staged", stage)
-                    }
-                }
-                if !batch.more { break }
-            }
+        try await remote.verify(cipher)
+        try stillCurrent()
+        let available = try await remote.inventory()
+        try stillCurrent()
+        let seen = try db.knownPages()
+        guard seen.isSubset(of: available.pages) else { throw FolderFailure.waiting }
+        for page in available.pages.subtracting(seen).sorted() {
+            let batch = try await remote.readPage(page)
+            try stillCurrent()
+            try db.transaction { try db.stage(batch, page: page, cipher: cipher) }
         }
 
         let days = try db.stagedDays()
         if !days.isEmpty {
             let files = try await requiredAssets(days, cipher: cipher, check: stillCurrent)
             try await download(files, remote: remote, cipher: cipher, constrained: constrained, check: stillCurrent)
+            try await remote.verify(cipher)
             try stillCurrent()
-        }
-        let staged = try db.metadata("sync.staged", as: CloudStaging.self)
-        if !days.isEmpty || stage.cursor != plan.cursor || stage.legacy != previousLegacy || staged != nil {
-            plan = try await commitChanges(days, stage: stage, plan: plan, cipher: cipher, check: stillCurrent)
+            try await commitChanges(days, cipher: cipher, check: stillCurrent)
             if version != db.contentVersion {
-                // Committed pages must be visible even if an upload later fails.
-                // Refresh may seal expired days. Take the outgoing snapshot afterwards.
+                // Readers see the merge even if a later upload fails. Refresh may seal expired days.
                 await didMerge()
                 version = db.contentVersion
                 try stillCurrent()
             }
         }
         let dirty = try db.days(visibleOnly: false, changedOnly: true)
-        try await upload(dirty, plan: plan, remote: remote, cipher: cipher, constrained: constrained, check: stillCurrent)
-        try stillCurrent()
-        if !dirty.isEmpty || !days.isEmpty || plan.verifyingLegacy == true || plan.candidates != 0 || db.hasOrphans {
+        if !dirty.isEmpty {
+            try await upload(dirty, plan: plan, originals: available.originals, remote: remote,
+                             cipher: cipher, constrained: constrained, check: stillCurrent)
+            try stillCurrent()
+        }
+        if !dirty.isEmpty || !days.isEmpty || plan.candidates != 0 || db.hasOrphans {
             try db.transaction {
                 let count = try db.orphanCandidates(at: .now).count
-                if plan.verifyingLegacy == true || plan.candidates != count {
-                    if let verified = plan.pendingLegacyCursor { plan.legacyCursor = verified }
-                    plan.verifyingLegacy = nil
-                    plan.pendingLegacyCursor = nil
+                if plan.candidates != count {
                     plan.candidates = count
-                    try db.setMetadata("sync.v2", plan)
+                    try db.setMetadata(Self.folderPlan, plan)
                 }
             }
         }
     }
 
-    // Keep the final cursor, all days and their references atomic. A tap
-    // interrupts only this local transaction, never a validated download.
-    private func commitChanges(_ days: [Day], stage: CloudStaging, plan: CloudAgreement,
-                               cipher: CloudCipher, check: () throws -> Void) async throws -> CloudAgreement {
+    // A foreground read interrupts only this transaction. The validated pages are already durable.
+    private func commitChanges(_ days: [Day], cipher: SyncCipher, check: () throws -> Void) async throws {
         struct ReaderWaiting: Error {}
         var quietPeriod = Duration.milliseconds(250)
         while true {
             do {
                 return try db.transaction {
-                    var next = plan
                     for day in days {
                         try Task.checkCancellation()
                         if readerWaiting { throw ReaderWaiting() }
                         let local = try db.entry(day)
                         let incoming = try db.snapshots(day, cipher: cipher)
                         let merged = try combine(local, incoming)
-                        let migrating = incoming.contains(where: \.legacy)
-                        if migrating { next.verifyingLegacy = true }
                         for item in incoming { try db.track(item.snapshot.entry, owner: item.id) }
-                        if local != merged || migrating {
-                            try db.put(merged, dirty: migrating || local != nil)
-                        }
+                        if local != merged { try db.put(merged, dirty: local != nil) }
                     }
-                    next.cursor = stage.cursor
-                    if next.verifyingLegacy == true { next.pendingLegacyCursor = stage.legacy }
-                    else { next.legacyCursor = stage.legacy }
                     try db.clearStage()
                     try Task.checkCancellation()
-                    try db.setMetadata("sync.v2", next)
-                    return next
                 }
             } catch is ReaderWaiting {
                 try await yieldToReaders(quietPeriod: quietPeriod)
@@ -188,7 +129,7 @@ extension JournalStore {
         }
     }
 
-    private func combine(_ local: JournalEntry?, _ items: [CloudIncoming]) throws -> JournalEntry {
+    private func combine(_ local: JournalEntry?, _ items: [SyncIncoming]) throws -> JournalEntry {
         var result = local
         for item in items {
             let next = item.snapshot.entry
@@ -199,7 +140,7 @@ extension JournalStore {
         return result
     }
 
-    private func requiredAssets(_ days: [Day], cipher: CloudCipher,
+    private func requiredAssets(_ days: [Day], cipher: SyncCipher,
                                 check: () throws -> Void) async throws -> [RequiredAsset] {
         var files = [UUID: RequiredAsset]()
         for (index, day) in days.enumerated() {
@@ -210,7 +151,6 @@ extension JournalStore {
             }
             let incoming = try db.snapshots(day, cipher: cipher)
             let merged = try combine(db.entry(day), incoming)
-            let legacyIDs = Set(incoming.filter(\.legacy).flatMap { $0.snapshot.entry.media.map(\.id) })
             for file in merged.media {
                 var proof = files[file.id]?.proof
                 if let previous = files[file.id], previous.file.fileName != file.fileName { throw JournalFailure.invalid }
@@ -225,8 +165,7 @@ extension JournalStore {
                     guard proof == nil || cached.proof == proof else { throw JournalFailure.invalid }
                     proof = cached.proof
                 }
-                let legacy = legacyIDs.contains(file.id) || files[file.id]?.legacy == true
-                files[file.id] = RequiredAsset(file: file, proof: proof, legacy: proof == nil && legacy)
+                files[file.id] = RequiredAsset(file: file, proof: proof)
             }
         }
         return files.values.sorted { $0.id < $1.id }
@@ -241,7 +180,7 @@ extension JournalStore {
     private static let mediaBudget: UInt64 = 8 << 20
 
     // If an original changed on disk, verify its bytes before reusing a
-    // previous cloud acknowledgement. Never substitute a different file.
+    // previous acknowledgement. Never substitute a different file.
     private func verifiedProof(_ file: MediaFile, expected: AttachmentProof? = nil,
                                check: () throws -> Void) async throws -> AttachmentProof? {
         let cached = try db.verified(file)
@@ -259,7 +198,7 @@ extension JournalStore {
         return proof
     }
 
-    private func download(_ files: [RequiredAsset], remote: any JournalCloud, cipher: CloudCipher,
+    private func download(_ files: [RequiredAsset], remote: any SyncRepository, cipher: SyncCipher,
                           constrained: Bool, check: () throws -> Void) async throws {
         var missing = [RequiredAsset]()
         for (index, item) in files.enumerated() {
@@ -272,91 +211,83 @@ extension JournalStore {
             if FileManager.default.fileExists(atPath: local.path) {
                 if let proof = item.proof {
                     _ = try await verifiedProof(item.file, expected: proof, check: check)
-                } else if item.legacy {
-                    // A V1 snapshot has no signed digest. Compare a colliding
-                    // local UUID with the old original before migrating it.
-                    let proof = try await media.originalProof(item.file)
-                    try check()
-                    missing.append(RequiredAsset(file: item.file, proof: proof, legacy: true))
                 }
             } else {
-                guard item.proof != nil || item.legacy else { throw JournalFailure.unavailableMedia }
+                guard item.proof != nil else { throw JournalFailure.unavailableMedia }
                 missing.append(item)
             }
         }
-        for legacy in [false, true] {
-            var waiting = ArraySlice(missing.filter { $0.legacy == legacy })
-            while let first = waiting.first {
-                try check()
-                var group = [first]
-                waiting.removeFirst()
-                if let next = waiting.first, !constrained, mediaLimit > 1,
-                   let a = first.proof?.size, let b = next.proof?.size {
-                    let bytes = try legacy ? a : FileFrames.encryptedSize(a)
-                    let more = try legacy ? b : FileFrames.encryptedSize(b)
-                    if bytes <= Self.mediaBudget, more <= Self.mediaBudget - bytes {
-                        group.append(waiting.removeFirst())
-                    }
+        var waiting = ArraySlice(missing)
+        while let first = waiting.popFirst() {
+            try check()
+            var group = [first]
+            if let next = waiting.first, !constrained, mediaLimit > 1,
+               let a = first.proof?.size, let b = next.proof?.size {
+                let bytes = try FileFrames.encryptedSize(a)
+                let more = try FileFrames.encryptedSize(b)
+                if bytes <= Self.mediaBudget, more <= Self.mediaBudget - bytes {
+                    group.append(waiting.removeFirst())
                 }
-                let received = try await remote.fetch(group.map(\.id), legacy: legacy)
-                try check()
-                var failure: Error?
-                for item in group {
-                    do {
-                        guard let result = received[item.id] else { throw JournalFailure.unavailableMedia }
-                        let comparing = legacy && item.proof != nil
-                        try await cipher.receive(result.get(), file: item.file, proof: item.proof, legacy: legacy,
-                                                 into: comparing ? nil : media)
-                        try check()
-                        if !legacy, let proof = item.proof {
-                            try db.confirm(item.file, proof: proof, stamp: LocalMediaStamp(media.url(for: item.file)))
-                        }
-                    } catch {
-                        try check()
-                        if error is CancellationError { throw error }
-                        failure = error
-                    }
-                }
-                if let failure { throw failure }
             }
+            let received = try await fetch(group, from: remote)
+            try check()
+            var failure: Error?
+            for item in group {
+                do {
+                    guard let result = received[item.id], let proof = item.proof else { throw JournalFailure.unavailableMedia }
+                    try await cipher.receive(result.get(), file: item.file, proof: proof, into: media)
+                    try check()
+                    try db.confirm(item.file, proof: proof, stamp: LocalMediaStamp(media.url(for: item.file)))
+                } catch {
+                    try check()
+                    if error is CancellationError { throw error }
+                    failure = error
+                }
+            }
+            if let failure { throw failure }
         }
     }
 
-    private func upload(_ dirty: [Day], plan: CloudAgreement, remote: any JournalCloud, cipher: CloudCipher,
-                        constrained: Bool, check: () throws -> Void) async throws {
-        // Only new references to previously confirmed originals need a
-        // presence check. Editing a caption never fetches the attachment.
-        var candidates = [RequiredAsset]()
+    private func fetch(_ group: [RequiredAsset], from remote: any SyncRepository) async throws -> SyncResults<SyncAsset> {
+        var sizes = [String: UInt64]()
+        for item in group {
+            guard let proof = item.proof else { throw JournalFailure.unavailableMedia }
+            sizes[item.id] = try FileFrames.encryptedSize(proof.size)
+        }
+        return try await remote.fetchMedia(sizes)
+    }
+
+    private func upload(_ dirty: [Day], plan: SyncAgreement, originals: Set<String>, remote: any SyncRepository,
+                        cipher: SyncCipher, constrained: Bool, check: () throws -> Void) async throws {
+        // The page listing also tells us which originals still exist, even for a caption-only edit.
         var scheduled = Set<UUID>()
-        // On a first sync, let the existing reference index skip text-only
-        // JSON. A small edit is cheaper to inspect than scanning all dates.
+        var group = [MediaFile]()
+        var volume: UInt64 = 0
         let possible = try dirty.count > 32 ? db.daysWithPossibleMedia(changedOnly: true) : dirty
         for (index, day) in possible.enumerated() {
             if index > 0 && index.isMultiple(of: 16) { await Task.yield() }
             try check()
             guard let entry = try db.entry(day) else { throw JournalFailure.invalid }
-            let files = entry.media
-            guard !files.isEmpty else { continue }
-            let owner = plan.objectID(for: day)
-            for file in files where !scheduled.contains(file.id) {
+            for file in entry.media where scheduled.insert(file.id).inserted {
                 let proof = try await verifiedProof(file, check: check)
-                if proof != nil, try db.tracks(file, owner: owner) { continue }
-                // A previously tracked reference cannot stand in for a new
-                // reference to the same original in an older day.
-                scheduled.insert(file.id)
-                candidates.append(RequiredAsset(file: file, proof: proof))
-                if candidates.count == 32 {
-                    try await ensureMedia(candidates, verify: plan.verifyingLegacy == true, remote: remote,
-                                          cipher: cipher, constrained: constrained, check: check)
-                    candidates.removeAll(keepingCapacity: true)
+                if proof != nil, originals.contains("media-" + file.id.uuidString) { continue }
+                let stored = try FileFrames.regularSize(media.url(for: file))
+                let size = try media.session.read() == nil ? FileFrames.encryptedSize(stored) : stored
+                if !group.isEmpty, constrained || group.count >= mediaLimit ||
+                    volume > Self.mediaBudget || size > Self.mediaBudget - volume {
+                    try await uploadMedia(group, remote: remote, cipher: cipher, check: check)
+                    group.removeAll(keepingCapacity: true)
+                    volume = 0
                 }
+                group.append(file)
+                volume += size
             }
         }
-        try await ensureMedia(candidates, verify: plan.verifyingLegacy == true, remote: remote,
-                              cipher: cipher, constrained: constrained, check: check)
+        if !group.isEmpty { try await uploadMedia(group, remote: remote, cipher: cipher, check: check) }
 
-        var entries = [String: CloudSnapshot]()
-        var payloads = [String: CloudPayload]()
+        var entries = [String: SyncSnapshot]()
+        var payloads = [String: Data]()
+        let revision = try db.nextFolderRevision()
         var bytes = 0
         for (index, day) in dirty.enumerated() {
             if index > 0 && index.isMultiple(of: 16) { await Task.yield() }
@@ -368,58 +299,26 @@ extension JournalStore {
                 proofs[file.id.uuidString] = proof
             }
             let id = plan.objectID(for: day)
-            let snapshot = CloudSnapshot(entry: entry, proofs: proofs)
+            let snapshot = SyncSnapshot(entry: entry, proofs: proofs, revision: revision)
             let value = try cipher.snapshot(snapshot, id: id)
-            let size: Int
-            switch value {
-            case let .inline(data): size = data.count
-            case let .asset(asset): size = Int(clamping: try FileFrames.regularSize(asset.url))
-            }
-            if !entries.isEmpty, entries.count >= 32 || bytes + size > 2 << 20 {
-                try await uploadEntries(entries, payloads, verify: plan.verifyingLegacy == true,
-                                        remote: remote, cipher: cipher, check: check)
+            if !entries.isEmpty, entries.count >= 32 || bytes + value.count > 2 << 20 {
+                try await uploadEntries(entries, payloads, remote: remote, check: check)
                 entries.removeAll()
                 payloads.removeAll()
                 bytes = 0
             }
             entries[id] = snapshot
             payloads[id] = value
-            bytes += size
+            bytes += value.count
         }
         if !entries.isEmpty {
-            try await uploadEntries(entries, payloads, verify: plan.verifyingLegacy == true,
-                                    remote: remote, cipher: cipher, check: check)
+            try await uploadEntries(entries, payloads, remote: remote, check: check)
         }
     }
 
-    private func ensureMedia(_ candidates: [RequiredAsset], verify: Bool, remote: any JournalCloud,
-                             cipher: CloudCipher, constrained: Bool, check: () throws -> Void) async throws {
-        let reused = candidates.compactMap { $0.proof == nil ? nil : $0.id }
-        let missing = reused.isEmpty ? [] : try await remote.missingMedia(reused)
-        try check()
-        var group = [MediaFile]()
-        var volume: UInt64 = 0
-        for item in candidates where item.proof == nil || missing.contains(item.id) {
-            let stored = try FileFrames.regularSize(media.url(for: item.file))
-            // The local library may be plaintext. V2 always sends frames.
-            let size = try media.session.read() == nil ? FileFrames.encryptedSize(stored) : stored
-            if !group.isEmpty, constrained || group.count >= mediaLimit ||
-                volume > Self.mediaBudget || size > Self.mediaBudget - volume {
-                try await uploadMedia(group, verify: verify, remote: remote, cipher: cipher, check: check)
-                group.removeAll(keepingCapacity: true)
-                volume = 0
-            }
-            group.append(item.file)
-            volume += size
-        }
-        if !group.isEmpty {
-            try await uploadMedia(group, verify: verify, remote: remote, cipher: cipher, check: check)
-        }
-    }
-
-    private func uploadMedia(_ group: [MediaFile], verify: Bool, remote: any JournalCloud, cipher: CloudCipher,
+    private func uploadMedia(_ group: [MediaFile], remote: any SyncRepository, cipher: SyncCipher,
                              check: () throws -> Void) async throws {
-        var values = [String: CloudPayload]()
+        var values = [String: SyncAsset]()
         var records = [RequiredAsset]()
         for file in group {
             try check()
@@ -432,7 +331,7 @@ extension JournalStore {
             values[item.id] = payload
         }
         try check()
-        let saved = try await remote.save(values)
+        let saved = try await remote.saveMedia(values)
         try check()
         func acknowledge(_ item: RequiredAsset) throws {
             guard let proof = item.proof, let stamp = item.stamp,
@@ -442,21 +341,19 @@ extension JournalStore {
         var readBack = [RequiredAsset]()
         var failure: Error?
         for record in records {
-            guard let result = saved[record.id] else { throw CloudVault.Failure.invalidObject }
+            guard let result = saved[record.id] else { throw FolderFailure.invalidObject }
             switch result {
-            case .success:
-                if verify { readBack.append(record) }
-                else { try acknowledge(record) }
-            case .failure(CloudVault.Failure.exists): readBack.append(record)
+            case .success: try acknowledge(record)
+            case .failure(FolderFailure.exists): readBack.append(record)
             case let .failure(error): failure = error
             }
         }
         if !readBack.isEmpty {
-            let received = try await remote.fetch(readBack.map(\.id), legacy: false)
+            let received = try await fetch(readBack, from: remote)
             try check()
             for record in readBack {
                 guard let value = received[record.id], let proof = record.proof else { throw JournalFailure.unavailableMedia }
-                try await cipher.receive(value.get(), file: record.file, proof: proof, legacy: false, into: nil)
+                try await cipher.receive(value.get(), file: record.file, proof: proof, into: nil)
                 try check()
                 try acknowledge(record)
             }
@@ -464,39 +361,20 @@ extension JournalStore {
         if let failure { throw failure }
     }
 
-    private func uploadEntries(_ entries: [String: CloudSnapshot], _ values: [String: CloudPayload],
-                               verify: Bool, remote: any JournalCloud, cipher: CloudCipher,
-                               check: () throws -> Void) async throws {
-        let saved = try await remote.save(values)
+    private func uploadEntries(_ entries: [String: SyncSnapshot], _ values: [String: Data],
+                               remote: any SyncRepository, check: () throws -> Void) async throws {
         try check()
-        var accepted = [String]()
-        var failure: Error?
-        for key in entries.keys {
-            guard let result = saved[key] else { throw CloudVault.Failure.invalidObject }
-            switch result {
-            case .success: accepted.append(key)
-            case let .failure(error): failure = error
-            }
-        }
-        if verify, !accepted.isEmpty {
-            let result = try await remote.fetch(accepted, legacy: false)
-            try check()
-            for id in accepted {
-                guard let value = result[id] else { throw CloudVault.Failure.invalidObject }
-                let bytes = try cipher.open(value.get().body(), id: id)
-                guard try JSONDecoder().decode(CloudSnapshot.self, from: bytes) == entries[id] else {
-                    throw CloudVault.Failure.invalidObject
-                }
-            }
-        }
+        let page = try await remote.writePage(values)
+        try check()
         try db.transaction {
-            for id in accepted {
-                guard let item = entries[id] else { throw CloudVault.Failure.invalidObject }
+            for (id, item) in entries {
+                guard let payload = values[id],
+                      try db.advance(id, revision: item.revision, payload: payload) else { throw FolderFailure.invalidObject }
                 try db.acknowledge(item.entry)
                 try db.track(item.entry, owner: id)
             }
+            try db.rememberPage(page)
         }
-        if let failure { throw failure }
     }
 }
 
@@ -504,38 +382,5 @@ private extension MediaVault {
     @concurrent func originalProof(_ file: MediaFile) async throws -> AttachmentProof {
         let size = try reader(for: file).mediaSize
         return try AttachmentProof(fileName: file.fileName, size: size, digest: Data(digest(url(for: file))))
-    }
-}
-
-extension JournalEntry {
-    /// Validate an entire record before importing it or creating SwiftUI identities.
-    func validate() throws {
-        guard late.isEmpty || sealedAt != nil else { throw JournalFailure.invalid }
-        // An offline revision and the original can share identities on their
-        // separate, read-only pages. A page itself cannot contain duplicates.
-        try Self.validatePage(passages)
-        try Self.validatePage(late)
-    }
-
-    private static func validatePage(_ page: [Passage]) throws {
-        var ids = Set<UUID>()
-        for p in page {
-            guard ids.insert(p.id).inserted, !p.isEmpty, let first = p.beganAt,
-                  first.timeIntervalSinceReferenceDate.isFinite, abs(Double(p.offsetSeconds)) <= 64800 else {
-                throw JournalFailure.invalid
-            }
-            for block in p.blocks {
-                guard ids.insert(block.id).inserted, (block.kind == .text) == block.assets.isEmpty,
-                      block.styles == nil || block.validStyles != nil else {
-                    throw JournalFailure.invalid
-                }
-                for file in block.assets {
-                    guard ids.insert(file.id).inserted, file.width >= 0, file.height >= 0,
-                          file.duration.isFinite, file.duration >= 0, file.waveform.allSatisfy(\.isFinite) else {
-                        throw JournalFailure.invalid
-                    }
-                }
-            }
-        }
     }
 }

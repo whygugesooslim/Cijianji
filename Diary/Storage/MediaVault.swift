@@ -154,33 +154,11 @@ struct MediaVault: Sendable {
     func write(_ target: URL, size: UInt64, replacing: Bool = false,
                progress: Progress? = nil, validate: () throws -> Void = {}, read: (Int) throws -> Data) throws {
         let key = try session.read()
-        let fm = FileManager.default
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        guard try fm.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType == .typeDirectory
-        else { throw JournalFailure.invalid }
-        let temp = directory.appending(path: ".\(UUID().uuidString).partial")
-        try Data().write(to: temp, options: [.withoutOverwriting, .completeFileProtection])
-        defer { try? fm.removeItem(at: temp) }
-        let output = try FileHandle(forWritingTo: temp)
-        defer { try? output.close() }
-        let frames = try FileFrames.media(output, name: target.lastPathComponent, key: key, writing: true)
-        if key != nil { try frames.write(FileFrames.word(size)) }
-        try FileFrames.chunks(size) { count in
-            let data = try read(count)
-            guard data.count == count else { throw JournalFailure.invalid }
-            try frames.write(data)
-            progress?.completedUnitCount += Int64(count)
-        }
-        try output.close()
-        try validate()
-        try Task.checkCancellation()
-        guard try session.read() == key else { throw JournalFailure.busy }
-        if replacing, fm.fileExists(atPath: target.path) {
-            _ = try FileFrames.regularSize(target)
-            _ = try fm.replaceItemAt(target, withItemAt: temp, options: .usingNewMetadataOnly)
-        } else {
-            try fm.moveItem(at: temp, to: target)
-        }
+        try FileFrames.MediaWriter(target: target, key: key).write(
+            size: size, replacing: replacing, progress: progress, validate: {
+                try validate()
+                guard try session.read() == key else { throw JournalFailure.busy }
+            }, read: read)
     }
 
     func digest(_ source: URL, progress: Progress? = nil) throws -> SHA256.Digest {
@@ -250,9 +228,13 @@ struct MediaVault: Sendable {
               try input.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else {
             throw JournalFailure.invalid
         }
-        if try session.read() != nil {
+        if let key = try session.read() {
             try MediaVault(directory: Self.scratch).withInput(input) { size, read in
-                try write(url(for: file), size: size, read: read)
+                try write(url(for: file), size: size) { count in
+                    try Task.checkCancellation()
+                    guard try session.read() == key else { throw JournalFailure.busy }
+                    return try read(count)
+                }
             }
             discardTemporary(input)
         } else {

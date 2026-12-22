@@ -1,4 +1,4 @@
-import CloudKit
+import Combine
 import SwiftUI
 
 #if DEBUG && targetEnvironment(simulator)
@@ -271,7 +271,7 @@ struct LibraryRoot: View {
                     } completion: {
                         // Let the system ask over the actual sky. An earlier prompt
                         // suspends the renderer while the launch surface is still up.
-                        guard ordinaryLaunch, !covered, book.page == nil, book.sync.invitation == nil,
+                        guard ordinaryLaunch, !covered, book.page == nil,
                               UIApplication.shared.applicationState == .active else { return }
                         book.askForLocationOnArrival()
                     }
@@ -335,10 +335,9 @@ struct LibraryRoot: View {
             .animation(launchFade, value: previewReady)
             .zIndex(2)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
-            powerLimited = DiaryImages.powerLimited
-        }
-        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
+            .merge(with: NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification))
+            .receive(on: DispatchQueue.main)) { _ in
             powerLimited = DiaryImages.powerLimited
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
@@ -485,10 +484,6 @@ private struct Home: View {
     private var publicDesk: Bool { book.store.writing != nil }
     private var covered: Bool { publicDesk ? lock.concealed || lock.review != nil : lock.covered }
     @State private var overview = false
-    private var inviting: Bool {
-        book.sync.invitation != nil && !book.writing && !covered && panel == nil
-    }
-
     private var needsHours: Bool {
         theme == .cloudDream && phase == .active && !covered && book.cloudHours == nil
     }
@@ -502,6 +497,31 @@ private struct Home: View {
         return JournalPage(book: book, day: day, reading: book.writing ? nil : book.visible,
                            years: book.revisit == nil ? [] : book.readingDays, review: review)
             .environment(publicDesk ? nil : lock)
+    }
+
+    private var openingDay: Bool {
+        book.page != nil && !book.writing && book.skyOrigin?.fromMonth == true
+    }
+
+    private var pageAnimation: Animation? {
+        if covered { return nil }
+        if openingDay {
+            return .easeInOut(duration: reduceMotion ? SkyRenderer.quietOpening : SkyRenderer.dayOpening)
+        }
+        return reduceMotion ? nil : .easeInOut(duration: SkyRenderer.pageReturn)
+    }
+
+    private var paperTransition: AnyTransition {
+        if openingDay && !covered {
+            let total = reduceMotion ? SkyRenderer.quietOpening : SkyRenderer.dayOpening
+            let calendar = total * SkyRenderer.labelExit
+            let enter = Animation.easeInOut(duration: total - calendar).delay(calendar)
+            let leave = Animation.easeOut(duration: SkyRenderer.pageReturn * SkyRenderer.inkExit)
+            return .asymmetric(insertion: .opacity.animation(enter),
+                               removal: reduceMotion ? .identity : .opacity.animation(leave))
+        }
+        let enter = book.writing && !reduceMotion ? AnyTransition.opacity.combined(with: .scale(scale: 0.962)) : .opacity
+        return .asymmetric(insertion: enter, removal: .opacity)
     }
 
     @ViewBuilder private var canvas: some View {
@@ -522,8 +542,7 @@ private struct Home: View {
             if let page = book.page {
                 pageView(page.day)
                     .zIndex(1)
-                    .transition(.asymmetric(insertion: book.writing && !reduceMotion
-                        ? .opacity.combined(with: .scale(scale: 0.962)) : .opacity, removal: .opacity))
+                    .transition(paperTransition)
             } else if hint {
                 Text("还没有日记")
                     .font(.footnote)
@@ -536,7 +555,7 @@ private struct Home: View {
                     }
             }
         }
-        .animation(reduceMotion || covered ? nil : .easeInOut(duration: 0.38), value: book.page == nil)
+        .animation(pageAnimation, value: book.page == nil)
         // The privacy window already covers this handoff. Starting a second
         // paper fade at uncover would briefly expose the bare background.
         .transaction(value: covered) { transaction in
@@ -563,20 +582,6 @@ private struct Home: View {
             .alert(DiaryApp.displayName, isPresented: Binding(get: { book.notice != nil }, set: { if !$0 { book.notice = nil } })) {
                 Button("好", role: .cancel) {}
             } message: { Text(book.notice ?? "") }
-            .sheet(item: Binding(get: { book.sync.pairing }, set: { book.sync.pairing = $0 })) { request in
-                SyncKeyPanel(book: book, request: request)
-                    .environment(lock)
-            }
-            .alert("启用 iCloud 加密同步？", isPresented: Binding(
-                get: { inviting },
-                set: { if !$0 { book.sync.invitation = nil } }),
-                presenting: book.sync.invitation) { request in
-                    Button("开启") { Task { await book.sync.choose(true, for: request.id); await book.updateCloud(manual: true) } }
-                    Button("仅在本机", role: .cancel) { Task { await book.sync.choose(false, for: request.id) } }
-            } message: { request in
-                Text(request.changed ? "iCloud 账号已更换。开启后，本机所有日记，包括曾从原账号同步的内容，都会合入新账号。"
-                                     : "正文和附件在本机加密后同步，换机需要同步恢复密钥。旧版云记录会保留原有保护方式。")
-            }
     }
 
     private var canStartShortcut: Bool {
@@ -601,7 +606,7 @@ private struct Home: View {
                 book.cancelRead()
                 panel = nil
             }
-            guard panel == nil, !inviting, book.notice == nil, book.sync.pairing == nil else { return }
+            guard panel == nil, book.notice == nil, book.sync.pairing == nil else { return }
             switch action {
             case .write: compose()
             case .search:
@@ -609,10 +614,9 @@ private struct Home: View {
             case .random: randomEntry()
             }
         }
-        .task(id: book.sync.enabled && phase == .active && !covered && !limited) {
-            if book.sync.enabled && phase == .active && !covered && !limited {
-                await book.sync.watchConnectivity { Task { await book.updateCloud() } }
-            }
+        .task(id: watchedFolder) {
+            guard let link = watchedFolder else { return }
+            await book.watchFolder(link)
         }
         .onChange(of: phase) { _, state in
             if state != .active { book.preserveDraft() }
@@ -663,13 +667,10 @@ private struct Home: View {
             if !value && book.sync.active { resume(refresh: false) }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in resume() }
-        .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)) { _ in
-            guard !publicDesk else { return }
-            Task {
-                await book.sync.accountChanged()
-                if book.sync.active { await book.updateCloud() }
-            }
-        }
+    }
+
+    private var watchedFolder: FolderLink? {
+        phase == .active && !covered && !publicDesk && !limited ? book.sync.link : nil
     }
 
     private var revisitAction: ((SkyBookmark?) -> Void)? {
@@ -684,7 +685,7 @@ private struct Home: View {
         let review: ((PrivacyLock.Review) -> Void)? = publicDesk ? { lock.requestReview($0) } : nil
         return DiarySky(days: publicDesk ? [] : book.days, focus: publicDesk ? nil : book.focus, theme: theme,
                  cloudHours: publicDesk ? [:] : book.cloudHours, limited: limited,
-                 previewing: (panel != nil || book.returning) && phase == .active && !covered,
+                 previewing: (panel != nil || book.returning || book.notice != nil) && phase == .active && !covered,
                  fingerGlow: fingerGlow, visit: learned ? 0 : visit, painted: { ready in
                     guard ready == theme, !covered, phase == .active,
                           ready != .cloudDream || book.cloudHours != nil else { return }
@@ -700,9 +701,12 @@ private struct Home: View {
                  onCompose: compose,
                  bookmark: book.returning ? book.skyOrigin : nil,
                  onVisible: book.updateVisibleDays,
-                 onRead: { mark in
-                    book.requestRead(mark.day, origin: mark)
+                 onRead: { mark, ready in
+                    book.requestRead(mark.day, origin: mark) {
+                        if book.page?.day == mark.day { ready() }
+                    }
                  },
+                 cancelRead: book.cancelRead,
                  onPanel: {
                     book.cancelRead()
                     if publicDesk, case .search = $0 { lock.requestReview(.search) }
@@ -713,7 +717,7 @@ private struct Home: View {
                  restoreMenu: book.returning && book.revisit?.source == .home,
                  protectedReview: review,
                  overview: $overview)
-        .disabled(panel != nil || book.busy || book.returning || book.notice != nil || covered || inviting)
+        .disabled(panel != nil || book.busy || book.returning || book.notice != nil || covered)
         .task(id: needsHours) {
             if needsHours { try? await book.loadCloudHours() }
         }
@@ -732,7 +736,7 @@ private struct Home: View {
                 if book.writing { await book.flush() }
                 do { try await book.refresh() } catch { book.notice = error.localizedDescription }
             }
-            await book.updateCloud()
+            await book.syncFolder()
         }
     }
 }

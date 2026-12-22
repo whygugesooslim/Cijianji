@@ -299,8 +299,10 @@ final class SkyUITests: XCTestCase {
             } else {
                 wait(app.buttons["sky.period." + String(date.prefix(7))]).tap()
                 wait(app.buttons["sky.locate." + date]).tap()
-                wait(mark).tap()
+                XCTAssertEqual(wait(all["reader.date"]).label, "日记 " + date)
                 wait(close).tap()
+                wait(app.buttons["sky.locate." + date])
+                wait(app.buttons["sky.overview.back"]).tap()
             }
             wait(mark)
             XCTAssertFalse(app.buttons["sky.overview.back"].exists)
@@ -399,6 +401,55 @@ final class SkyUITests: XCTestCase {
         wait(sky)
         XCTAssertFalse(close.exists)
         XCTAssertFalse(app.buttons["sky.theme"].exists)
+    }
+
+    func testMonthDayOpensExactEntryAndReturnsToTheSameCalendar() throws {
+        #if targetEnvironment(simulator)
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let entries = ["2026-07-01": "蝉鸣", "2026-05-30": "小雨", "2026-05-21": "我沿河走到桥边，听了一会儿雨。",
+                       "2026-05-18": "石阶", "2026-05-11": "落花", "2026-05-04": "风过桥头"]
+        app.launchArguments = ["-DiaryUI", "-DiaryLibrary", UUID().uuidString, "-DiaryFirst"]
+        app.launchEnvironment["DiaryTestEntries"] = String(decoding: try JSONEncoder().encode(entries), as: UTF8.self)
+        app.launch()
+        wait(app.buttons["theme.confirm"]).tap()
+        let all = app.descendants(matching: .any)
+        let sky = wait(all["sky.surface"])
+        sky.pinch(withScale: 0.5, velocity: -1.5)
+        wait(all["sky.month"])
+        sky.pinch(withScale: 0.5, velocity: -1.5)
+        wait(all["sky.year"])
+        wait(app.buttons["sky.period.2026-05"]).tap()
+        wait(all["sky.month"])
+        XCTAssertFalse(all["reader.date"].exists)
+        for date in ["2026-05-21", "2026-05-04"] {
+            let target = wait(app.buttons["sky.locate." + date])
+            let original = target.frame
+            XCTAssertTrue(target.label.hasPrefix("阅读"))
+            target.tap()
+            XCTAssertEqual(wait(all["reader.date"]).label, "日记 " + date)
+            let text = wait(all.matching(identifier: "reader.text").firstMatch)
+            let value = entries[date]!
+            XCTAssertTrue(text.label.contains(value) || (text.value as? String)?.contains(value) == true)
+            XCTAssertFalse(all["sky.month"].exists)
+            XCTAssertFalse(all["editor.text"].exists)
+            let close = wait(app.buttons["reader.close"])
+            XCTAssertEqual(close.label, "返回月览")
+            if date == "2026-05-21" {
+                text.swipeLeft()
+                XCTAssertTrue(all["reader.date"].wait(for: \.label, toEqual: "日记 2026-05-18", timeout: 4))
+            }
+            close.tap()
+            wait(all["sky.month"])
+            XCTAssertEqual(wait(target).frame.midX, original.midX, accuracy: 1)
+            XCTAssertEqual(target.frame.midY, original.midY, accuracy: 1)
+        }
+        wait(app.buttons["sky.overview.back"]).tap()
+        wait(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sky.day.'")).firstMatch)
+        XCTAssertFalse(all["reader.date"].exists)
+        #else
+        throw XCTSkip("仅在模拟器独立测试库运行。")
+        #endif
     }
 
     func testPinchFromHomeWritesAndOverviewReturnsToReading() throws {

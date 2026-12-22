@@ -16,18 +16,20 @@ struct PhotoImport {
     private(set) var completed = 0
     private(set) var failed = false
 
-    @MainActor mutating func append(_ file: MediaFile?, to passage: inout Passage) {
+    @MainActor @discardableResult
+    mutating func append(_ file: MediaFile?, to passage: inout Passage) -> Bool {
         completed += 1
-        guard let file, passage.id == anchor.passageID else { failed = true; return }
+        guard let file, passage.id == anchor.passageID else { failed = true; return false }
         if let tailID {
             guard let tail = passage.blocks.firstIndex(where: { $0.id == tailID }),
-                  tail > 0, passage.blocks[tail - 1].kind == .photo else { failed = true; return }
+                  tail > 0, passage.blocks[tail - 1].kind == .photo else { failed = true; return false }
             passage.blocks[tail - 1].assets.append(file)
         } else {
             let photo = DiaryBlock(kind: .photo, assets: [file])
             tailID = passage.insert(photo, at: anchor, began: began)
-            if tailID == nil { failed = true }
+            if tailID == nil { failed = true; return false }
         }
+        return true
     }
 }
 
@@ -46,8 +48,10 @@ extension Passage {
         if beganAt == nil && !isEmpty { beganAt = time }
     }
 
-    mutating func replaceText(_ text: DiaryBlock, at time: Date) {
+    mutating func replaceText(_ text: DiaryBlock, replacing previous: DiaryBlock? = nil, at time: Date) {
         guard let index = blocks.firstIndex(where: { $0.id == text.id && $0.kind == text.kind }) else { return }
+        // The view can deliver one last edit before SwiftUI reconciles a merge.
+        if let previous, blocks[index].text != previous.text || blocks[index].styles != previous.styles { return }
         if text.supportsCaption {
             // A late keyboard callback must never restore moved or removed assets.
             blocks[index].text = text.text

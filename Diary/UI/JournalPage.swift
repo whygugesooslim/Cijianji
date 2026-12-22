@@ -150,8 +150,7 @@ struct JournalPage: View {
         return DiaryComposer(passages: Binding(
             get: { ticket != nil && ticket == book.session?.id ? book.visible : visible },
             set: { if let ticket, ticket == book.session?.id { book.replace($0) } }),
-            editing: writing, media: book.store.media,
-            markStart: { book.markStart($0, at: $1) }, discardMark: book.discardMark) { id in
+            editing: writing, book: book) { id in
                 guard let part = visible.first(where: { $0.id == id }) else { return AnyView(EmptyView()) }
                 return AnyView(Stamp(part: part, editing: writing) { selected = part })
             }
@@ -229,7 +228,8 @@ struct JournalPage: View {
                     JournalGlyph.close
                 }
                 .buttonStyle(JournalButtonStyle(resting: 0.62, disc: false))
-                .accessibilityLabel(book.revisit?.source == .search ? "返回检索" : "回到首页")
+                .accessibilityLabel(book.revisit?.source == .search ? "返回检索" :
+                    book.skyOrigin?.fromMonth == true ? "返回月览" : "回到首页")
                 .accessibilityIdentifier("reader.close")
                 .allowsHitTesting(!book.returning)
             }

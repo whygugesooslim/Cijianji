@@ -1,6 +1,7 @@
 import AVFAudio
 import CryptoKit
 import ImageIO
+import PencilKit
 import UIKit
 import UniformTypeIdentifiers
 import XCTest
@@ -76,7 +77,7 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(size(String(repeating: "雨", count: 800)), 16.5)
         let block = DiaryBlock(text: "回家 2026")
         var editor = InkEditor(block: block, passageID: UUID(), editing: false, requested: false,
-                               cursor: InkCursor(), bodySize: size(block.text)) { _ in XCTFail("阅读不应写入") }
+                               cursor: InkCursor(), bodySize: size(block.text)) { _, _ in XCTFail("阅读不应写入") }
         let view = UITextView()
         let delegate = editor.makeCoordinator()
         for limit in [size(block.text), size(block.text, attachments: 1), size(block.text)] {
@@ -127,7 +128,7 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(JournalTypography(read.attributes(at: 0, effectiveRange: nil)).size, 22)
         var saved: DiaryBlock?
         let editor = InkEditor(block: block, passageID: UUID(), editing: true, requested: false,
-                               cursor: InkCursor()) { saved = $0 }
+                               cursor: InkCursor()) { saved = $1 }
         let view = InkTextView()
         let coordinator = editor.makeCoordinator()
         coordinator.update(editor, view: view)
@@ -223,7 +224,7 @@ final class ComposerTests: XCTestCase {
     @MainActor func testLiningFiguresWhenTypingAndReopeningMixedText() throws {
         let original = try XCTUnwrap(JournalTypography().attributes[.font] as? UIFont)
         let editor = InkEditor(block: DiaryBlock(), passageID: UUID(), editing: true,
-                               requested: false, cursor: InkCursor()) { _ in }
+                               requested: false, cursor: InkCursor()) { _, _ in }
         let coordinator = editor.makeCoordinator()
         let view = UITextView()
         coordinator.update(editor, view: view)
@@ -251,26 +252,30 @@ final class ComposerTests: XCTestCase {
         try check(view.textStorage, bold: true)
         let block = DiaryBlock(text: text, styles: try XCTUnwrap(JournalTypography.styles(view.textStorage)))
         let reader = InkEditor(block: block, passageID: editor.passageID, editing: false,
-                               requested: false, cursor: InkCursor()) { _ in }
+                               requested: false, cursor: InkCursor()) { _, _ in }
         let reopened = UITextView()
         let delegate = reader.makeCoordinator()
         delegate.update(reader, view: reopened)
         try check(reopened.textStorage, bold: true)
     }
 
-    @MainActor func testClearingStylesThenUndoAndPastingUntaggedText() throws {
+    @MainActor func testClearingStylesThenUndoAndPastingUntaggedText() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIViewController()
+        let root = PresentationProbe()
+        let ready = expectation(description: "editor is onscreen")
+        root.appeared = ready
+        window.rootViewController = root
         let previous = scene.keyWindow
         window.makeKeyAndVisible()
         defer { window.isHidden = true; previous?.makeKey() }
+        await fulfillment(of: [ready], timeout: 2)
         let view = InkTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 200))
         window.rootViewController?.view.addSubview(view)
         let runs = [TextRun(start: 1, length: 2, tone: .celadon, italic: true)]
         var saved = DiaryBlock(text: "风13雨", styles: runs)
         let editor = InkEditor(block: saved, passageID: UUID(), editing: true,
-                               requested: false, cursor: InkCursor()) { saved = $0 }
+                               requested: false, cursor: InkCursor()) { saved = $1 }
         let coordinator = editor.makeCoordinator()
         view.delegate = coordinator
         coordinator.update(editor, view: view)
@@ -300,7 +305,7 @@ final class ComposerTests: XCTestCase {
         var saved = DiaryBlock()
         let cursor = InkCursor()
         let editor = InkEditor(block: saved, passageID: UUID(), editing: true,
-                               requested: false, cursor: cursor) { saved = $0 }
+                               requested: false, cursor: cursor) { saved = $1 }
         let coordinator = editor.makeCoordinator()
         let view = InkTextView()
         coordinator.update(editor, view: view)
@@ -438,6 +443,37 @@ final class ComposerTests: XCTestCase {
         more.append(b, to: &blank)
         XCTAssertEqual(blank.blocks.map(\.assets), [[a, b], []])
         XCTAssertEqual(blank.beganAt, first)
+    }
+
+    @MainActor func testRegroupAfterMovingAnotherPassageRepairsDeadCaret() throws {
+        let a = DiaryBlock(kind: .photo, assets: [MediaFile(name: "a.jpg")])
+        let b = DiaryBlock(kind: .photo, assets: [MediaFile(name: "b.jpg")])
+        let gap = DiaryBlock(), tail = DiaryBlock(text: "后记")
+        let note = Passage(blocks: [a, gap, b])
+        let cursor = InkCursor()
+        cursor.focus(passage: note.id, block: gap.id)
+        let stale = try XCTUnwrap(cursor.insertion(in: [note]))
+        let trailing = Passage()
+        var merged = note.groupingPhotos
+        let repaired = try XCTUnwrap(cursor.insertion(in: [merged, trailing]))
+        XCTAssertEqual(repaired.passageID, trailing.id)
+        XCTAssertEqual(repaired.blockID, trailing.blocks[0].id)
+        var invalid = PhotoImport(anchor: stale, began: .now)
+        XCTAssertFalse(invalid.append(MediaFile(name: "lost.png"), to: &merged))
+        XCTAssertTrue(invalid.failed)
+        XCTAssertEqual(merged.media, a.assets + b.assets)
+        merged.blocks.append(tail)
+        let local = try XCTUnwrap(cursor.insertion(in: [merged, trailing]))
+        XCTAssertEqual(local.passageID, note.id)
+        XCTAssertEqual(local.blockID, tail.id)
+        for kind in [DiaryBlock.Kind.audio, .drawing, .photo] {
+            var part = merged
+            let file = MediaFile(name: kind == .audio ? "1.m4a" : "1.png")
+            let item = DiaryBlock(kind: kind, assets: [file])
+            XCTAssertNotNil(part.insert(item, at: local, began: .now))
+            XCTAssertEqual(part.media.last, file)
+            XCTAssertEqual(part.plainText, "后记")
+        }
     }
 
     @MainActor func testRegroupAcrossEmptyTextDoesNotLoseTheInsertionPoint() async throws {
@@ -583,6 +619,39 @@ final class ComposerTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    @MainActor func testBackgroundSketchPreservesInkAndTransparentMargin() async throws {
+        let points: [PKStrokePoint] = (0..<6).map { i in
+            let position = CGPoint(x: CGFloat(22 + i * 8), y: CGFloat(35 + i * 5))
+            return PKStrokePoint(location: position, timeOffset: 0.02 * Double(i),
+                                 size: CGSize(width: 4, height: 4), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+        }
+        let path = PKStrokePath(controlPoints: points, creationDate: Sample.midday)
+        let drawing = PKDrawing(strokes: [PKStroke(ink: PKInk(.pen, color: InkTone.mist.storedColor), path: path)])
+        let traits = UITraitCollection(userInterfaceStyle: .light)
+        for height in [160, 960] {
+            let bounds = CGRect(x: 0, y: 0, width: 124, height: height)
+            let scale = min(3, 2400 / bounds.height)
+            var reference: UIImage?
+            traits.performAsCurrent { reference = drawing.image(from: bounds, scale: scale) }
+            let bytes = try await SketchSheet.png(drawing, bounds: bounds, traits: traits)
+            let saved = try XCTUnwrap(UIImage(data: bytes)?.cgImage)
+            let previous = try XCTUnwrap(reference?.cgImage)
+            XCTAssertEqual(saved.width, previous.width)
+            XCTAssertEqual(saved.height, min(3 * height, 2400))
+            func pixels(_ image: CGImage) throws -> Data {
+                let ctx = try XCTUnwrap(CGContext(data: nil, width: saved.width, height: saved.height,
+                    bitsPerComponent: 8, bytesPerRow: 4 * saved.width, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: saved.width, height: saved.height))
+                return Data(bytes: try XCTUnwrap(ctx.data), count: ctx.bytesPerRow * saved.height)
+            }
+            let result = try pixels(saved)
+            XCTAssertTrue(result.contains { $0 > 0 })
+            XCTAssertEqual(result[3], 0)
+            XCTAssertEqual(result, try pixels(previous))
+        }
+    }
+
     // The signal is only decoded offline. Playback uses a separate all-zero recording.
     private func aacFixture(in vault: MediaVault, silent: Bool) throws -> MediaFile {
         let temp = try vault.temporaryURL(extension: "m4a")
@@ -624,6 +693,34 @@ final class ComposerTests: XCTestCase {
         reader.close()
         clip.waveform = envelope.peaks
         return clip
+    }
+
+    func testRecoveryInTheGapBetweenRecorderStopAndSave() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = MediaVault(directory: root.appending(path: "Fixture"))
+        let original = try aacFixture(in: fixture, silent: true)
+        let url = root.appending(path: "Journal")
+        let day = Day(Sample.midday, zone: .gmt)
+        do {
+            let journal = try JournalStore(folder: url)
+            let record = try RecordingDraft(store: journal, day: day, began: Sample.midday, zone: .gmt)
+            try FileManager.default.copyItem(at: fixture.url(for: original), to: record.input)
+            let partial = record.folder.appending(path: ".\(UUID().uuidString).partial")
+            try Data(repeating: 55, count: 1024).write(to: partial)
+            let cancelled = try RecordingDraft(store: journal, day: day)
+            try FileManager.default.copyItem(at: record.input, to: cancelled.input)
+            cancelled.discard()
+        }
+        let journal = try JournalStore(folder: url)
+        let restored = try await journal.receiveWriting()
+        XCTAssertTrue(restored)
+        let entry = try await journal.entry(day)
+        XCTAssertEqual(entry?.media.count, 1)
+        let sound = try XCTUnwrap(entry?.media.first)
+        XCTAssertEqual(sound.duration, 4, accuracy: 0.1)
+        XCTAssertEqual(try journal.media.load(sound), try fixture.load(original))
+        XCTAssertTrue(try RecordingDraft.pending(in: url).isEmpty)
     }
 
     func testAACDecodeAndMetering() throws {
@@ -740,6 +837,19 @@ final class ComposerTests: XCTestCase {
             XCTAssertEqual(deck.progress, saved)
             try await deck.toggle(clip, in: vault, fraction: saved)
             XCTAssertEqual(deck.progress, saved, accuracy: 0.001)
+            // Pause while a seek has handed its node to the cleanup queue.
+            // Immediate resume must drain both the stop and the engine pause.
+            let engine = try XCTUnwrap(deck.currentEngine)
+            for position in [0.1, 0.5, 0.2, 0.7] {
+                deck.seek(to: position)
+                deck.pause()
+                XCTAssertFalse(deck.playing)
+                XCTAssertEqual(deck.progress, position, accuracy: 0.001)
+                try await deck.toggle(clip, in: vault, fraction: deck.progress)
+                XCTAssertTrue(deck.currentEngine === engine)
+                XCTAssertTrue(engine.isRunning)
+            }
+            deck.seek(to: 0.3)
             // Opening a missing clip must invalidate A's queued buffers and
             // playback state, even when the new decoder never opens.
             do {
@@ -810,7 +920,7 @@ final class ComposerTests: XCTestCase {
     @MainActor func testDeleteAtParagraphStartAndReturnPreserveIndentation() throws {
         let cursor = InkCursor()
         var saved = DiaryBlock()
-        let editor = InkEditor(block: saved, passageID: UUID(), editing: true, requested: false, cursor: cursor) { saved = $0 }
+        let editor = InkEditor(block: saved, passageID: UUID(), editing: true, requested: false, cursor: cursor) { saved = $1 }
         let coordinator = editor.makeCoordinator()
         let view = InkTextView()
         view.delegate = coordinator
@@ -857,7 +967,7 @@ final class ComposerTests: XCTestCase {
     @MainActor func testFirstKeystrokeCanCancelIndentWithoutWritingASpace() throws {
         var saved: DiaryBlock?
         let editor = InkEditor(block: DiaryBlock(), passageID: UUID(), editing: true, requested: false,
-                               cursor: InkCursor()) { saved = $0 }
+                               cursor: InkCursor()) { saved = $1 }
         let coordinator = editor.makeCoordinator()
         let view = InkTextView()
         view.delegate = coordinator
@@ -886,11 +996,63 @@ final class ComposerTests: XCTestCase {
         }
     }
 
+    @MainActor func testModelMergeDuringCompositionCannotLoseFollowingStyledText() throws {
+        let cursor = InkCursor(), view = UITextView()
+        let left = DiaryBlock(text: "雨")
+        let photo = DiaryBlock(kind: .photo, assets: [MediaFile(name: "图.jpg")])
+        let text = String(repeating: "后文", count: 250)
+        let right = DiaryBlock(text: text, styles: [TextRun(start: 0, length: 2, bold: true)])
+        var note = Passage(blocks: [left, photo, right])
+        var editor = InkEditor(block: left, passageID: note.id, editing: true, requested: false, cursor: cursor) { previous, updated in
+            note.replaceText(updated, replacing: previous, at: .now)
+        }
+        let delegate = editor.makeCoordinator()
+        delegate.update(editor, view: view)
+        delegate.textViewDidBeginEditing(view)
+        view.setMarkedText("ye", selectedRange: NSRange(location: 2, length: 0))
+        XCTAssertNotNil(view.markedTextRange)
+        delegate.textViewDidChange(view)
+        _ = note.changeAttachment(photo.id, .remove(photo.assets[0].id))
+        editor.block = note.blocks[0]
+        delegate.update(editor, view: view)
+        view.unmarkText()
+        delegate.textViewDidEndEditing(view)
+        XCTAssertTrue(note.blocks[0].text.hasSuffix(text))
+        XCTAssertEqual(note.blocks[0].styles?.first?.bold, true)
+        XCTAssertEqual(view.text, note.blocks[0].text)
+    }
+
+    @MainActor func testRemovingPhotoSettlesMarkedTextAndRejectsLateCallback() throws {
+        let cursor = InkCursor(), view = UITextView()
+        let left = DiaryBlock(text: "前"), image = MediaFile(name: "图.jpg")
+        let photo = DiaryBlock(kind: .photo, assets: [image])
+        let right = DiaryBlock(text: "后", styles: [TextRun(start: 0, length: 1, underline: true)])
+        var note = Passage(blocks: [left, photo, right])
+        let editor = InkEditor(block: left, passageID: note.id, editing: true, requested: false, cursor: cursor) {
+            note.replaceText($1, replacing: $0, at: .now)
+        }
+        let delegate = editor.makeCoordinator()
+        delegate.update(editor, view: view)
+        view.delegate = delegate
+        delegate.textViewDidBeginEditing(view)
+        view.setMarkedText("中", selectedRange: NSRange(location: 1, length: 0))
+        XCTAssertEqual(note.blocks[0], left)
+        cursor.editor?.settleComposition()
+        XCTAssertNil(view.markedTextRange)
+        XCTAssertEqual(note.blocks[0].text, "前中")
+        _ = note.changeAttachment(photo.id, .remove(image.id))
+        view.text = "前"
+        delegate.textViewDidEndEditing(view)
+        XCTAssertEqual(note.blocks.count, 1)
+        XCTAssertEqual(note.blocks[0].text, "前中后")
+        XCTAssertEqual(note.blocks[0].styles?.last?.underline, true)
+    }
+
     @MainActor func testChineseMarkedTextWaitsForCandidateAndKeepsParagraphIndent() {
         let cursor = InkCursor()
         var saved = [DiaryBlock]()
         let editor = InkEditor(block: DiaryBlock(), passageID: UUID(), editing: true,
-                               requested: false, cursor: cursor) { saved.append($0) }
+                               requested: false, cursor: cursor) { saved.append($1) }
         let delegate = editor.makeCoordinator()
         let view = UITextView()
         delegate.update(editor, view: view)
@@ -923,7 +1085,7 @@ final class ComposerTests: XCTestCase {
         let cursor = InkCursor()
         let id = UUID()
         let inputs = [DiaryBlock(text: "第一段"), DiaryBlock(text: "第二段")].map { block in
-            InkEditor(block: block, passageID: id, editing: true, requested: true, cursor: cursor) { _ in }
+            InkEditor(block: block, passageID: id, editing: true, requested: true, cursor: cursor) { _, _ in }
         }
         let probes = [FocusProbe(), FocusProbe()]
         let delegates = inputs.map { $0.makeCoordinator() }
@@ -947,7 +1109,7 @@ final class ComposerTests: XCTestCase {
         autoreleasepool {
             let cursor = InkCursor()
             let input = InkEditor(block: DiaryBlock(), passageID: UUID(), editing: true,
-                                  requested: false, cursor: cursor) { _ in }
+                                  requested: false, cursor: cursor) { _, _ in }
             let delegate = input.makeCoordinator()
             let view = UITextView()
             delegate.update(input, view: view)
@@ -957,6 +1119,31 @@ final class ComposerTests: XCTestCase {
         }
         XCTAssertNil(prior)
         XCTAssertNil(priorCursor)
+    }
+
+    func testExtendedRGBZoomTilesKeepPrimariesAtEightBits() throws {
+        let cases: [(CFString, CFString)] = [
+            (CGColorSpace.extendedSRGB, CGColorSpace.sRGB),
+            (CGColorSpace.extendedLinearSRGB, CGColorSpace.linearSRGB),
+            (CGColorSpace.extendedDisplayP3, CGColorSpace.displayP3),
+            (CGColorSpace.extendedLinearDisplayP3, CGColorSpace.linearDisplayP3),
+            (CGColorSpace.displayP3, CGColorSpace.displayP3),
+            (CGColorSpace.genericGrayGamma2_2, CGColorSpace.sRGB)
+        ]
+        for (original, expected) in cases {
+            let source = try XCTUnwrap(CGColorSpace(name: original))
+            let tile = try XCTUnwrap(DiaryImages.regionContext(width: 73, height: 42, source: source))
+            let space = try XCTUnwrap(tile.colorSpace)
+            XCTAssertFalse(CGColorSpaceUsesExtendedRange(space))
+            XCTAssertEqual(space.name, expected)
+            XCTAssertEqual(tile.bitsPerComponent, 8)
+            XCTAssertEqual(tile.bitsPerPixel, 32)
+            tile.setFillColor(red: 0.9, green: 0.3, blue: 0.2, alpha: 0.5)
+            tile.fill(CGRect(x: 0, y: 0, width: 73, height: 42))
+            let image = try XCTUnwrap(tile.makeImage())
+            XCTAssertEqual(image.width, 73)
+            XCTAssertEqual(image.height, 42)
+        }
     }
 
     @MainActor func testImageFormatsHighResRegionAndZoomPreservation() async throws {
@@ -1439,6 +1626,50 @@ final class ComposerTests: XCTestCase {
         XCTAssertNil(pending.image(first.file, in: store.media, pixels: first.pixels))
         book.close()
         XCTAssertNil(book.firstScreen)
+    }
+
+    @MainActor func testLookaheadRemeasuresOnlyChangedTextAndMatchesFullLayout() {
+        let defaults = UserDefaults.standard
+        let key = JournalFace.preference
+        let saved = defaults.object(forKey: key)
+        defer { defaults.set(saved, forKey: key) }
+        defaults.set(JournalFace.kai.rawValue, forKey: key)
+        var notes = (0..<15).map { i in Sample.note(String(i) + String(repeating: "夜雨细细，沿路灯光 2026。", count: 28)) }
+        let photo = MediaFile(name: "风景.jpg", width: 1200, height: 900)
+        notes[4].blocks.append(DiaryBlock(kind: .photo, text: "在桥上", assets: [photo]))
+        notes[14].blocks.append(DiaryBlock(kind: .drawing, assets: [MediaFile(name: "桥.png")]))
+        let cache = DiaryComposer.TextHeights()
+        func check(_ count: Int, width: CGFloat = 393, line: UInt = #line) {
+            func targets(_ heights: DiaryComposer.TextHeights?) -> [DiaryComposer.MediaTarget] {
+                DiaryComposer.mediaTargets(in: notes, width: width, viewportHeight: 852, scale: 3,
+                    editing: true, yRange: 0...CGFloat.greatestFiniteMagnitude, heights: heights)
+            }
+            let warm = targets(cache)
+            let cold = targets(nil)
+            XCTAssertEqual(cache.measurements, count, line: line)
+            XCTAssertEqual(warm.map { $0.file.id }, cold.map { $0.file.id }, line: line)
+            XCTAssertEqual(warm.map { $0.pixels }, cold.map { $0.pixels }, line: line)
+            XCTAssertEqual(warm.map { $0.minY...$0.maxY }, cold.map { $0.minY...$0.maxY }, line: line)
+        }
+        check(16)
+        notes[1].city = "杭州"
+        check(0)
+        notes[0].blocks[0].text += "\n过桥以后"
+        check(1)
+        notes[7].blocks[0].styles = [TextRun(start: 0, length: 22, paragraph: .title, bold: true)]
+        check(1)
+        notes[4].blocks[1].text = String(repeating: "水面上的倒影", count: 10)
+        check(1)
+        notes.swapAt(0, 14)
+        check(0)
+        check(16, width: 320)
+        defaults.set(JournalFace.song.rawValue, forKey: key)
+        check(16, width: 320)
+        let savedNotes = notes
+        notes.removeAll()
+        check(0, width: 320)
+        notes = savedNotes
+        check(16, width: 320)
     }
 
     @MainActor func testTwoHundredPhotosFirstScreenOnlyAndBoundedScrollCache() async throws {

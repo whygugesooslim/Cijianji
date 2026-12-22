@@ -1,72 +1,139 @@
 import SwiftUI
 
-struct SyncKeyPanel: View {
+struct FolderSyncPanel: View {
     let book: Notebook
-    let request: CloudSync.Pairing
     @Environment(PrivacyLock.self) private var lock
+    @Environment(\.measuringDrawer) private var measuring
+    private var sync: FolderSync { book.sync }
+
+    var body: some View {
+        Form {
+            if let request = sync.pairing, !measuring {
+                SyncKeyPanel(book: book, request: request).id(request.id)
+            } else if let link = sync.link {
+                Section {
+                    LabeledContent("同步文件夹", value: link.name).lineLimit(1)
+                    Button { Task { await book.syncFolder(manual: true) } } label: {
+                        HStack {
+                            Text("现在同步")
+                            Spacer()
+                            if sync.running { ProgressView() }
+                        }
+                    }
+                    .disabled(sync.running || sync.configuring)
+                    .accessibilityIdentifier("folder.now")
+                } footer: {
+                    if let message = sync.message {
+                        Text(message)
+                    } else if let last = sync.lastCheck {
+                        Text("上次核对文件夹  \(last.formatted(date: .abbreviated, time: .shortened))")
+                    }
+                    if sync.limited { Text("自动同步已暂停，仍可手动同步。") }
+                }
+                Section {
+                    SyncFolderButton(sync: sync)
+                    Button("关闭同步") { Task { await sync.stop() } }
+                        .disabled(sync.configuring)
+                        .accessibilityIdentifier("folder.stop")
+                } footer: {
+                    Text("跨设备传递由文件服务完成。关闭同步会保留本机和文件夹里的内容。要换文件夹，请先关闭同步。")
+                }
+            } else {
+                Section {
+                    SyncFolderButton(sync: sync)
+                } footer: {
+                    if let message = sync.message { Text(message) }
+                    Text("在 iCloud 云盘新建一个专用空文件夹。其他设备选择同一文件夹，输入同步恢复密钥。选「我的 iPhone」只能在本机保存。")
+                }
+                Section {
+                    Text("开启后，日记和附件在本机加密，再与文件夹中的记录合并。修改和删除也会同步。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                } footer: {
+                    Text("如需独立留存，请使用「加密备份与恢复」。")
+                }
+            }
+        }
+        .privacySensitive()
+        .navigationTitle("文件夹同步")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: sync.pairing?.id, initial: true) { _, id in
+            if !measuring { lock.settingUp = id != nil }
+        }
+        .onChange(of: lock.status) { _, status in
+            if !measuring && status != .open { sync.cancelPairing() }
+        }
+        .onDisappear {
+            guard !measuring else { return }
+            lock.settingUp = false
+            if sync.pairing != nil || sync.configuring { sync.cancelPairing() }
+        }
+    }
+}
+
+private struct SyncKeyPanel: View {
+    let book: Notebook
+    let request: FolderSync.Pairing
     @State private var answer = ""
     @State private var copied = false
     @State private var problem: String?
     @State private var confirming = false
 
     var body: some View {
-        NavigationStack {
-            Form {
-                if let secret = request.creating, !copied {
-                    Section {
-                        Text("请按顺序保存下方八组字符。换机时用它接入同一份日记。它与应用锁和备份密码各自独立。")
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(0..<4, id: \.self) { row in
-                                Text(secret.groups[(row * 2)..<(row * 2 + 2)].joined(separator: "  "))
-                                    .font(.system(.body, design: .monospaced)).lineLimit(1).minimumScaleFactor(0.65)
-                            }
-                        }
-                        Button("已记下，开始核对") { copied = true }
-                    } footer: {
-                        Text("密钥仅展示这一次。所有设备和密钥都遗失后，云端副本将无法恢复。")
-                    }
-                } else {
-                    Section {
-                        if request.creating != nil {
-                            Text("请回填第 \(request.challenge + 1) 组的八个字符。")
-                        } else {
-                            Text("请输入首台设备上保存的八组同步恢复密钥。")
-                        }
-                        SecureField("同步恢复密钥", text: $answer)
-                            .textInputAutocapitalization(.characters)
-                            .autocorrectionDisabled()
-                            .onChange(of: answer) { problem = nil }
-                        Button("确认并开启同步") {
-                            confirming = true
-                            Task {
-                                defer { confirming = false }
-                                do {
-                                    try await book.sync.confirm(request, input: answer)
-                                    answer = ""
-                                    await book.updateCloud(manual: true)
-                                } catch { problem = error.localizedDescription }
-                            }
-                        }
-                        .disabled(confirming || RecoveryCode.normalized(answer).count != (request.creating == nil ? 64 : 8))
-                    } footer: {
-                        if let problem { Text(problem) }
+        Section {
+            LabeledContent("同步文件夹", value: request.choice.link.name).lineLimit(1)
+        } footer: {
+            Text("开启后会合并本机和文件夹里的所有日记与附件。")
+        }
+        if let secret = request.creating, !copied {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(0..<4, id: \.self) { row in
+                        Text(secret.groups[(row * 2)..<(row * 2 + 2)].joined(separator: "  "))
+                            .font(.system(.body, design: .monospaced)).lineLimit(1).minimumScaleFactor(0.65)
                     }
                 }
+                Button("已记下，开始核对") { copied = true }
+                    .accessibilityIdentifier("folder.saved")
+            } header: {
+                Text("同步恢复密钥")
+            } footer: {
+                Text("请按顺序另存这八组字符，只显示这一次。新设备需要它，与应用锁和备份密钥各自独立。")
             }
-            .navigationTitle("同步恢复密钥")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { book.sync.pairing = nil }.disabled(confirming)
+        } else {
+            Section {
+                if !request.returning {
+                    if request.creating != nil {
+                        Text("请回填第 \(request.challenge + 1) 组的八个字符。")
+                    } else {
+                        Text("请输入首台设备上保存的八组同步恢复密钥。")
+                    }
+                    SecureField("同步恢复密钥", text: $answer)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("folder.key")
+                        .onChange(of: answer) { problem = nil }
                 }
+                Button(request.returning ? "继续同步" : "确认并开启同步") {
+                    confirming = true
+                    Task {
+                        defer { confirming = false }
+                        do {
+                            try await book.sync.confirm(request, input: answer)
+                            answer = ""
+                            await book.syncFolder(manual: true)
+                        } catch is CancellationError {
+                        } catch { problem = FolderSync.explanation(error) }
+                    }
+                }
+                .disabled(confirming || (!request.returning && RecoveryCode.normalized(answer).count != (request.creating == nil ? 64 : 8)))
+                .accessibilityIdentifier("folder.confirm")
+            } footer: {
+                if let problem { Text(problem) }
             }
         }
-        .interactiveDismissDisabled(confirming)
-        .privacySensitive()
-        .onAppear { lock.settingUp = true }
-        .onDisappear { lock.settingUp = false }
-        .onChange(of: lock.status) { _, status in
-            if status == .locked { answer = ""; book.sync.pairing = nil }
+        Section {
+            Button("取消") { book.sync.cancelPairing() }.disabled(confirming)
+                .accessibilityIdentifier("folder.cancel")
         }
     }
 }

@@ -163,7 +163,7 @@ struct CredentialPanel: View {
                 authenticateFace()
             }
         }
-        .task(id: lock.retryDate) {
+        .task(id: lock.retryDeadline) {
             guard !measuring else { return }
             waitSeconds = lock.waitSeconds
             while waitSeconds > 0, !Task.isCancelled {

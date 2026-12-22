@@ -62,8 +62,10 @@ final class MediaUITests: XCTestCase {
         let end = sheet.coordinate(withNormalizedOffset: CGVector(dx: 0.68, dy: 0.58))
         origin.press(forDuration: 0.09, thenDragTo: end)
         XCTAssertTrue(save.wait(for: \.isEnabled, toEqual: true, timeout: 5))
-        save.tap()
+        save.doubleTap()
         let sketch = find("media.drawing")
+        XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "media.drawing").count, 1)
+        XCTAssertFalse(app.alerts["手绘保存未完成，请重试"].exists)
         if app.keyboards.firstMatch.exists { find("editor.keyboard").tap() }
         sketch.press(forDuration: 0.65)
         find("media.caption").tap()

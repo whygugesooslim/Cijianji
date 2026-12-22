@@ -106,7 +106,7 @@ final class ProtectedLibraryTests: XCTestCase {
         note.blocks.append(DiaryBlock(kind: .photo, text: "半池波光", assets: [photo]))
         try store.media.save(bytes, as: photo)
         let page = try await Sample.write(store, [note], mode: .seal)
-        try await store.chooseSync(enabled: false, account: "test-only")
+        try await store.chooseSync(folderID: "test-only", link: FolderLink(bookmark: Data([3]), name: "授权目录"))
         let sync = try await store.agreement()
         let file = root.appending(path: "Journal.sqlite")
         let plain = try Data(contentsOf: file)

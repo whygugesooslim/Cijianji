@@ -70,7 +70,10 @@ final class IntegrationTests: XCTestCase {
         app.launch()
         let day = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sky.day.'")).firstMatch
         XCTAssertTrue(day.waitForExistence(timeout: 10))
-        day.tap()
+        let date = String(day.identifier.dropFirst("sky.day.".count))
+        see("sky.surface").pinch(withScale: 0.5, velocity: -1.5)
+        see("sky.locate." + date).tap()
+        XCTAssertEqual(see("reader.date").label, "日记 " + date)
         XCTAssertTrue(photos.element(boundBy: 1).waitForExistence(timeout: 8))
         let reopened = see("reader.caption")
         XCTAssertEqual(any.matching(identifier: "reader.caption").count, 1)
@@ -124,6 +127,34 @@ final class IntegrationTests: XCTestCase {
         let keep = app.buttons.matching(NSPredicate(format: "label IN %@", ["保留两者", "两者都保留", "Keep Both"])).firstMatch
         if keep.waitForExistence(timeout: 2) { keep.tap() }
         XCTAssertTrue(save.waitForNonExistence(timeout: 10))
+    }
+
+    func testExportSingleAndMultipleChoicesFollowTheVisibleCheckmarks() throws {
+        app.launchEnvironment["DiaryTestEntries"] = #"{"2026-06-20":"雨","2026-06-18":"风","2026-06-14":"晴"}"#
+        try open()
+        settings()
+        see("settings.export").tap()
+        let action = app.buttons["export.go"]
+        XCTAssertTrue(action.waitForExistence(timeout: 5) && action.isEnabled)
+        app.buttons["单篇"].tap()
+        let first = app.buttons["2026-06-20"], next = app.buttons["2026-06-18"]
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        XCTAssertFalse(action.isEnabled)
+        first.tap()
+        XCTAssertTrue(first.isSelected && action.isEnabled)
+        next.tap()
+        XCTAssertTrue(next.isSelected && !first.isSelected)
+        app.buttons["多选"].tap()
+        XCTAssertFalse(next.isSelected || action.isEnabled)
+        next.tap()
+        first.tap()
+        XCTAssertTrue(first.isSelected && next.isSelected && action.isEnabled)
+        next.tap()
+        XCTAssertTrue(first.isSelected && !next.isSelected && action.isEnabled)
+        first.tap()
+        XCTAssertFalse(action.isEnabled)
+        app.buttons["日期范围"].tap()
+        XCTAssertTrue(action.isEnabled)
     }
 
     func testCancelLongExportAndRetry() throws {
@@ -278,6 +309,30 @@ final class IntegrationTests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap()
         XCTAssertTrue(see("sky.surface").isHittable)
         XCTAssertFalse(any["theme.settings"].exists)
+    }
+
+    func testCancelFolderPickerKeepsSyncOff() throws {
+        try open()
+        settings()
+        let link = see("settings.folder")
+        let start = link.frame.midY
+        link.tap()
+        see("folder.choose").tap()
+        let action = app.buttons.matching(NSPredicate(format: "label IN %@",
+            ["打开", "Open", "取消", "Cancel", "关闭", "Close"])).firstMatch
+        XCTAssertTrue(action.waitForExistence(timeout: 30))
+        if ["打开", "Open"].contains(action.label) {
+            let bar = app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: app.frame.width * 0.3, dy: action.frame.midY))
+            bar.press(forDuration: 0.09, thenDragTo: bar.withOffset(CGVector(dx: 0, dy: app.frame.height * 0.66)),
+                      withVelocity: .fast, thenHoldForDuration: 0)
+        } else { action.tap() }
+        XCTAssertTrue(action.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(see("folder.choose").isEnabled)
+        XCTAssertFalse(any["folder.now"].exists)
+        XCTAssertFalse(any["folder.confirm"].exists)
+        app.navigationBars["文件夹同步"].buttons.firstMatch.tap()
+        XCTAssertEqual(see("settings.folder").frame.midY, start, accuracy: 3)
     }
 
     func testLockSetupEntry() throws {

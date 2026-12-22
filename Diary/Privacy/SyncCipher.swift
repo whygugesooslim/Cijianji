@@ -1,0 +1,214 @@
+import CryptoKit
+import Foundation
+import Security
+
+/// A private, short-lived copy keeps the provider's URL inside its coordinated read.
+final class SyncAsset: Sendable {
+    private let temporary: TransferFile
+    var url: URL { temporary.file }
+
+    init(copying source: URL? = nil) throws {
+        let item = try TransferFile(name: "Ciphertext")
+        do {
+            if let source {
+                try FileManager.default.copyItem(at: source, to: item.file)
+            } else {
+                try Data().write(to: item.file, options: [.withoutOverwriting, .completeFileProtection])
+            }
+            temporary = item
+        } catch {
+            item.discard()
+            throw error
+        }
+    }
+
+    deinit { temporary.discard() }
+}
+
+struct AttachmentProof: Codable, Equatable, Sendable {
+    let fileName: String
+    let size: UInt64
+    let digest: Data
+}
+
+struct SyncSnapshot: Codable, Equatable, Sendable {
+    let entry: JournalEntry
+    let proofs: [String: AttachmentProof]
+
+    let revision: Int64
+
+    func validate() throws {
+        guard revision > 0 else { throw JournalFailure.invalid }
+        try entry.validate()
+        var unique = [UUID: MediaFile]()
+        for file in entry.media {
+            if let prior = unique[file.id], prior != file { throw JournalFailure.invalid }
+            unique[file.id] = file
+            guard let proof = proofs[file.id.uuidString], proof.digest.count == 32,
+                  proof.fileName == file.fileName else { throw JournalFailure.invalid }
+        }
+        guard proofs.count == unique.count else { throw JournalFailure.invalid }
+    }
+}
+
+struct SyncCipher: Sendable {
+    private static let verifierID = "folder-identity"
+    private static let header = Data("CIJIAN-FOLDER".utf8) + [1]
+    let folderID: String
+    private let secret: SymmetricKey
+    private let key: SymmetricKey
+
+    init(folderID: String, secret: SymmetricKey = SymmetricKey(size: .bits256)) {
+        self.folderID = folderID
+        self.secret = secret
+        key = HKDF<SHA256>.deriveKey(inputKeyMaterial: secret, salt: Data(folderID.utf8),
+                                      info: Self.header, outputByteCount: 32)
+    }
+
+    init(folderID: String, recovery: String) throws {
+        let code = RecoveryCode.normalized(recovery)
+        guard code.utf8.count == 64, code.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+            throw FolderFailure.invalidSecret
+        }
+        var data = Data()
+        var cursor = code.startIndex
+        while cursor < code.endIndex {
+            let end = code.index(cursor, offsetBy: 2)
+            guard let byte = UInt8(code[cursor..<end], radix: 16) else { throw FolderFailure.invalidSecret }
+            data.append(byte)
+            cursor = end
+        }
+        self.init(folderID: folderID, secret: SymmetricKey(data: data))
+    }
+
+    var groups: [String] {
+        secret.withUnsafeBytes { raw in
+            stride(from: 0, to: raw.count, by: 4).map { i in
+                raw[i..<(i + 4)].map { String(format: "%02X", $0) }.joined()
+            }
+        }
+    }
+
+    fileprivate var deviceSecret: Data { secret.withUnsafeBytes { Data($0) } }
+
+    func seal(_ bytes: Data, id: String) throws -> Data {
+        let box = try AES.GCM.seal(bytes, using: key, authenticating: Self.header + Data(id.utf8))
+        guard let combined = box.combined else { throw FolderFailure.invalidObject }
+        return Self.header + combined
+    }
+
+    func open(_ data: Data, id: String) throws -> Data {
+        guard data.starts(with: Self.header) else { throw FolderFailure.invalidObject }
+        do {
+            let box = try AES.GCM.SealedBox(combined: data.dropFirst(Self.header.count))
+            return try AES.GCM.open(box, using: key, authenticating: Self.header + Data(id.utf8))
+        } catch { throw FolderFailure.invalidObject }
+    }
+
+    func verifier() throws -> Data { try seal(Self.header, id: Self.verifierID) }
+
+    func confirm(_ verifier: Data) throws {
+        guard (try? open(verifier, id: Self.verifierID)) == Self.header else {
+            throw FolderFailure.invalidSecret
+        }
+    }
+
+    func snapshot(_ item: SyncSnapshot, id: String) throws -> Data {
+        try item.validate()
+        return try seal(JSONEncoder().encode(item), id: id)
+    }
+
+    func readSnapshot(_ data: Data, id: String) throws -> SyncSnapshot {
+        let item = try JSONDecoder().decode(SyncSnapshot.self, from: open(data, id: id))
+        try item.validate()
+        return item
+    }
+
+    @concurrent func encrypt(_ file: MediaFile, from media: MediaVault) async throws -> (SyncAsset, AttachmentProof) {
+        let asset = try SyncAsset()
+        let output = try FileHandle(forWritingTo: asset.url)
+        defer { try? output.close() }
+        let frames = try FileFrames.media(output, name: file.fileName, key: key, writing: true)
+        var length: UInt64 = 0
+        var hash = SHA256()
+        try media.withInput(media.url(for: file)) { size, read in
+            length = size
+            try frames.write(FileFrames.word(size))
+            try FileFrames.chunks(size) { count in
+                let piece = try read(count)
+                hash.update(data: piece)
+                try frames.write(piece)
+            }
+        }
+        try output.close()
+        return (asset, AttachmentProof(fileName: file.fileName, size: length, digest: Data(hash.finalize())))
+    }
+
+    /// A nil destination verifies a previously published file without replacing the local one.
+    @concurrent func receive(_ asset: SyncAsset, file: MediaFile, proof: AttachmentProof,
+                             into media: MediaVault?) async throws {
+        guard proof.fileName == file.fileName else { throw FolderFailure.invalidObject }
+        defer { withExtendedLifetime(asset) {} }
+        let input = try FileHandle(forReadingFrom: asset.url)
+        defer { try? input.close() }
+        do {
+            let frames = try FileFrames.media(input, name: file.fileName, key: key, writing: false)
+            let size = try frames.mediaSize(stored: FileFrames.regularSize(asset.url))
+            guard proof.size == size else { throw FolderFailure.invalidObject }
+            var hash = SHA256()
+            func read(_ count: Int) throws -> Data {
+                let piece = try frames.read(count)
+                hash.update(data: piece)
+                return piece
+            }
+            func validate() throws {
+                guard try FileFrames.atEnd(input), Data(hash.finalize()) == proof.digest else {
+                    throw FolderFailure.invalidObject
+                }
+            }
+            if let media {
+                try media.write(media.url(for: file), size: size, validate: validate, read: read)
+            } else {
+                try FileFrames.chunks(size) { _ = try read($0) }
+                try validate()
+            }
+        } catch is BackupCipher.Failure { throw FolderFailure.invalidObject }
+    }
+}
+
+/// Neither a diary export nor a local app-lock credential contains this key.
+protocol SyncSecrets: Actor {
+    func load(_ folderID: String) throws -> SyncCipher?
+    func save(_ cipher: SyncCipher) throws
+}
+
+actor SyncKeychain: SyncSecrets {
+    private func query(_ folderID: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecUseDataProtectionKeychain as String: true,
+         kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "Diary") + ".folder-sync.v1",
+         kSecAttrAccount as String: folderID]
+    }
+
+    func load(_ folderID: String) throws -> SyncCipher? {
+        var request = query(folderID)
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data, data.count == 32 else { throw LockIssue.unavailable }
+        return SyncCipher(folderID: folderID, secret: SymmetricKey(data: data))
+    }
+
+    func save(_ cipher: SyncCipher) throws {
+        let request = query(cipher.folderID)
+        let values: [String: Any] = [kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                                     kSecValueData as String: cipher.deviceSecret]
+        let result = SecItemUpdate(request as CFDictionary, values as CFDictionary)
+        if result == errSecItemNotFound {
+            let item = request.merging(values) { _, new in new }
+            guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw LockIssue.unavailable }
+        } else if result != errSecSuccess { throw LockIssue.unavailable }
+    }
+}

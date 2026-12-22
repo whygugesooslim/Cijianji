@@ -4,11 +4,7 @@ import LocalAuthentication
 import Observation
 import Security
 
-enum LockIssue: LocalizedError, Equatable {
-    case unavailable, faceUnavailable, faceLocked, faceFailed, invalidPassword, invalidKey, wrongGroup, expired
-
-    case waiting(Int), faceChanged, ownerFailed
-
+extension LockIssue: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unavailable: "暂时无法读取钥匙串，请解锁 iPhone 后重试。"
@@ -172,18 +168,23 @@ final class PrivacyLock {
     @ObservationIgnored private var pending: (credential: LockCredential, answer: String, master: SymmetricKey)?
     @ObservationIgnored private let storage: any CredentialStorage
     @ObservationIgnored private let now: @MainActor () -> Date
+    @ObservationIgnored private let elapsed: @MainActor () -> TimeInterval
     @ObservationIgnored private let verifyFace: @MainActor () async throws -> Bool
 
     @ObservationIgnored private let verifyOwner: @MainActor () async throws -> Bool
     @ObservationIgnored private let faceKeys: any FaceKeyStore
 
     init(now: @escaping @MainActor () -> Date = { .now },
+         elapsed: @escaping @MainActor () -> TimeInterval = {
+             Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000
+         },
          storage: any CredentialStorage = DeviceCredentials(),
          faceKeys: any FaceKeyStore = DeviceFaceKeys(),
          verifyFace: @escaping @MainActor () async throws -> Bool = PrivacyLock.faceID,
          verifyOwner: @escaping @MainActor () async throws -> Bool = PrivacyLock.owner) {
         self.storage = storage
         self.now = now
+        self.elapsed = elapsed
         self.verifyFace = verifyFace
         self.verifyOwner = verifyOwner
         self.faceKeys = faceKeys
@@ -229,7 +230,7 @@ final class PrivacyLock {
         busy = true
         defer { busy = false }
         do {
-            credential = try await storage.load()
+            credential = try await restoredCredential()
             guard options.valid else { throw LockIssue.unavailable }
             if enabled {
                 lockNow()
@@ -374,11 +375,35 @@ final class PrivacyLock {
         guard ticket == revision, awaySince == nil, !Task.isCancelled else { throw LockIssue.expired }
     }
 
-    var retryDate: Date? { credential?.attempts?.until }
+    // The continuous clock advances through sleep and survives app relaunch.
+    // Keep it in the local credential only. An older record has a wall date
+    // alone, so translate its remaining wait once, bounded by that retry level.
+    private func restoredCredential() async throws -> LockCredential? {
+        guard var restored = try await storage.load() else { return nil }
+        guard let attempts = restored.attempts, let until = attempts.until else { return restored }
+        let limit = LockCredential.Attempts.delay(after: attempts.failures)
+        let ticks = elapsed()
+        let remaining: TimeInterval
+        if let deadline = attempts.deadline {
+            guard deadline - ticks > limit else { return restored }
+            // The clock restarted. Count time since boot, never wait for the
+            // uptime of the previous boot or extend the penalty on relaunch.
+            remaining = max(0, limit - ticks)
+        } else {
+            remaining = min(limit, max(0, until.timeIntervalSince(now())))
+        }
+        restored.attempts = .init(failures: attempts.failures,
+                                  until: remaining > 0 ? now().addingTimeInterval(remaining) : nil,
+                                  deadline: remaining > 0 ? ticks + remaining : nil)
+        try await storage.set(restored)
+        return restored
+    }
+
+    var retryDeadline: TimeInterval? { credential?.attempts?.deadline }
 
     var waitSeconds: Int {
-        guard let until = retryDate else { return 0 }
-        return Int(max(0, min(300, ceil(until.timeIntervalSince(now())))))
+        guard let deadline = retryDeadline else { return 0 }
+        return Int(max(0, min(300, ceil(deadline - elapsed()))))
     }
 
     private func noteFailure(_ current: LockCredential) async throws {
@@ -386,8 +411,9 @@ final class PrivacyLock {
         // Persist with the device-only wrapped key. Three failures start the
         // wait at five seconds. Full authentication clears the count.
         let count = min(9, max(0, current.attempts?.failures ?? 0)) + 1
-        let delay = count < 3 ? 0 : min(300, 5 << (count - 3))
-        next.attempts = .init(failures: count, until: delay > 0 ? now().addingTimeInterval(Double(delay)) : nil)
+        let delay = LockCredential.Attempts.delay(after: count)
+        next.attempts = .init(failures: count, until: delay > 0 ? now().addingTimeInterval(delay) : nil,
+                              deadline: delay > 0 ? elapsed() + delay : nil)
         credential = next
         try await storage.set(next)
     }

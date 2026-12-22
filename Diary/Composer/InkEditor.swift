@@ -12,6 +12,22 @@ final class InkCursor {
     var style = JournalTypography()
     @ObservationIgnored weak var editor: InkCoordinator?
 
+    func insertion(in parts: [Passage]) -> InsertionPoint? {
+        let selected = parts.first { $0.id == passageID }
+        if let selected, let blockID, selected.blocks.contains(where: { $0.id == blockID && $0.kind == .text }) {
+            let range = editor?.owner.block.id == blockID ? editor?.selection : nil
+            return InsertionPoint(passageID: selected.id, blockID: blockID,
+                                  offset: range.map(NSMaxRange) ?? Int.max)
+        }
+        // Grouping adjacent photos may consume the empty text field under
+        // the caret. Prefer this passage, then the editor's trailing blank.
+        if let selected, let text = selected.blocks.last(where: { $0.kind == .text }) {
+            return InsertionPoint(passageID: selected.id, blockID: text.id, offset: Int.max)
+        }
+        guard let last = parts.last, let text = last.blocks.last(where: { $0.kind == .text }) else { return nil }
+        return InsertionPoint(passageID: last.id, blockID: text.id, offset: Int.max)
+    }
+
     func dismiss() {
         wantsFocus = nil
         editor?.view?.resignFirstResponder()
@@ -58,13 +74,17 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
     }
 
     func update(_ next: InkEditor, view: UITextView) {
-        let refresh = self.view == nil ||
-            ((owner.bodySize != next.bodySize || owner.block != next.block) && view.markedTextRange == nil)
+        let changed = owner.block != next.block
+        let refresh = self.view == nil || changed ||
+            (owner.bodySize != next.bodySize && view.markedTextRange == nil)
         if self.view == nil { view.textStorage.delegate = self }
         self.view = view
-        owner = next
         changing = true
         defer { changing = false }
+        // An external edit (e.g. joining two text blocks) supersedes the
+        // old text storage. Never pair that storage with the new owner.
+        if changed, view.markedTextRange != nil { view.unmarkText() }
+        owner = next
 
         if view.isEditable != next.editing {
             view.isEditable = next.editing
@@ -134,6 +154,15 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
         cursor.wantsFocus = nil
         cursor.keyboardOpen = true
         textViewDidChangeSelection(textView)
+    }
+
+    func settleComposition() {
+        guard !changing, let view, owner.editing, view.markedTextRange != nil else { return }
+        changing = true
+        defer { changing = false }
+        view.unmarkText()
+        selection = view.selectedRange
+        commit(view)
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
@@ -219,8 +248,9 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
         rich = changed.styles != nil
         changed.legacyRTF = nil
         guard changed != owner.block else { return }
+        let previous = owner.block
         owner.block = changed
-        owner.changed(changed)
+        owner.changed(previous, changed)
     }
 
     func revealCaret() {
@@ -345,7 +375,7 @@ struct InkEditor: UIViewRepresentable {
     let requested: Bool
     let cursor: InkCursor
     var bodySize = InkParagraph.body.size
-    let changed: (DiaryBlock) -> Void
+    let changed: (_ previous: DiaryBlock, _ updated: DiaryBlock) -> Void
 
     func makeCoordinator() -> InkCoordinator { InkCoordinator(self) }
 

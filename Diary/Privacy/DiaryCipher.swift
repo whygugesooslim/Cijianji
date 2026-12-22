@@ -2,6 +2,11 @@ import CommonCrypto
 import CryptoKit
 import Foundation
 
+enum LockIssue: Error, Equatable {
+    case unavailable, faceUnavailable, faceLocked, faceFailed, invalidPassword, invalidKey, wrongGroup, expired
+    case waiting(Int), faceChanged, ownerFailed
+}
+
 private enum PasswordKey {
     static func salt() -> Data {
         SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
@@ -174,7 +179,12 @@ struct LockCredential: Codable, Sendable {
     private(set) var kind: PasswordKind
     struct Attempts: Codable, Sendable {
         let failures: Int
-        let until: Date?
+        let until: Date? // For readers predating the continuous deadline.
+        var deadline: TimeInterval?
+
+        static func delay(after count: Int) -> TimeInterval {
+            count < 3 ? 0 : Double(min(300, 5 << (min(9, count) - 3)))
+        }
     }
     var attempts: Attempts?
     var options: LockOptions?

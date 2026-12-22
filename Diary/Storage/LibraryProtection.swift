@@ -164,6 +164,7 @@ extension JournalStore {
         guard canMaintainLibrary else { throw JournalFailure.busy }
         let access = media.session
         if try access.read() == key { return }
+        try requireMergedWriting()
         db = try LibraryProtection.convert(folder, source: db, media: media, to: key, progress: progress)
         db.access = access
         access.changeIfOpen(key)

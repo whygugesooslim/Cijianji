@@ -25,8 +25,7 @@ struct WritingInbox: Sendable {
     private static let name = "Passages"
     private static let header = "Envelope"
 
-    func save(_ entry: JournalEntry, session: VaultSession) throws {
-        guard try session.read() != nil else { throw JournalFailure.invalid }
+    func prepare() throws {
         let fm = FileManager.default
         let key = folder.appending(path: Self.header)
         if !fm.fileExists(atPath: key.path) {
@@ -34,6 +33,11 @@ struct WritingInbox: Sendable {
                                    attributes: [.protectionKey: FileProtectionType.complete])
             try JSONEncoder().encode(envelope).write(to: key, options: [.atomic, .completeFileProtection])
         }
+    }
+
+    func save(_ entry: JournalEntry, session: VaultSession) throws {
+        guard try session.read() != nil else { throw JournalFailure.invalid }
+        try prepare()
         // No deletions, seals or revision history can travel from a locked editor.
         let snapshot = JournalEntry(day: entry.day, passages: entry.passages)
         let bytes = try JSONEncoder().encode(snapshot)
@@ -50,7 +54,7 @@ struct WritingInbox: Sendable {
         let fm = FileManager.default
         // Inaccessible protected data is not evidence that a visit was empty.
         guard let names = try? fm.contentsOfDirectory(atPath: folder.path),
-              !names.contains(Self.name) else { return }
+              !names.contains(Self.name), (try? RecordingDraft.pending(in: folder).isEmpty) == true else { return }
         try? fm.removeItem(at: folder)
     }
 
@@ -63,9 +67,11 @@ struct WritingInbox: Sendable {
             guard UUID(uuidString: item.lastPathComponent)?.uuidString == item.lastPathComponent else { return false }
             // Keep unreadable visits pending. Each is checked independently
             // during merge, so it cannot hold back unrelated valid entries.
-            do { try checkDirectory(item) }
-            catch { return true }
-            return fm.fileExists(atPath: item.appending(path: name).path)
+            do {
+                try checkDirectory(item)
+                if fm.fileExists(atPath: item.appending(path: name).path) { return true }
+                return try !RecordingDraft.pending(in: item).isEmpty
+            } catch { return true }
         }
     }
 
@@ -88,21 +94,34 @@ struct WritingInbox: Sendable {
             let access = VaultSession(try envelope.open(with: master, id: id))
             defer { access.lock() }
             let source = MediaVault(directory: folder, session: access)
-            var data = Data()
-            try source.withInput(folder.appending(path: name)) { size, read in
-                try FileFrames.chunks(size) { length in
-                    try db.checkAccess()
-                    data.append(try read(length))
+            let snapshot = folder.appending(path: name)
+            var draft: JournalEntry?
+            if fm.fileExists(atPath: snapshot.path) {
+                var data = Data()
+                try source.withInput(snapshot) { size, read in
+                    try FileFrames.chunks(size) { length in
+                        try db.checkAccess()
+                        data.append(try read(length))
+                    }
                 }
+                let new = try JSONDecoder().decode(JournalEntry.self, from: data)
+                guard new.sealedAt == nil, new.late.isEmpty, new.fixedIDs == nil, new.fixedAt == nil,
+                      new.removals.isEmpty, new.restored == nil else { throw JournalFailure.invalid }
+                draft = new
             }
-            let new = try JSONDecoder().decode(JournalEntry.self, from: data)
-            guard new.sealedAt == nil, new.late.isEmpty, new.fixedIDs == nil, new.removals.isEmpty,
-                  new.restored == nil else { throw JournalFailure.invalid }
-            if !new.isEmpty {
+            let originals = folder.appending(path: "Media")
+            if fm.fileExists(atPath: originals.path) { try checkDirectory(originals) }
+            let local = MediaVault(directory: originals, session: access)
+            for item in try RecordingDraft.pending(in: folder) {
+                try db.checkAccess()
+                guard let clip = try RecordingDraft.recover(item, to: local) else { continue }
+                var entry = draft ?? JournalEntry(day: clip.day)
+                try clip.append(to: &entry)
+                draft = entry
+            }
+            if let new = draft, !new.isEmpty {
                 var files = [UUID: OriginalReference]()
                 try OriginalReference.collect(new, in: &files)
-                let originals = folder.appending(path: "Media")
-                if !files.isEmpty { try checkDirectory(originals) }
                 var entry = try db.entry(new.day) ?? JournalEntry(day: new.day)
                 let prior = Set((entry.passages + entry.late).map(\.id)).union(entry.removals.keys)
                 guard prior.isDisjoint(with: new.passages.map(\.id)) else { throw JournalFailure.invalid }
@@ -153,16 +172,30 @@ struct WritingInbox: Sendable {
 }
 
 extension JournalStore {
-    static let pendingNotice = "部分新落笔尚未合入，原件已加密保留。请检查可用空间后重新解锁。"
+    static let pendingNotice = "部分新落笔尚未合入，原件已保留。请检查可用空间后重新打开。"
 
     func receiveWriting() throws -> Bool {
-        guard writing == nil, try media.session.read() != nil else { return true }
-        let pending: [URL]
-        do { pending = try WritingInbox.pending(folder) }
-        catch { return false }
-        guard !pending.isEmpty else { return true }
+        guard writing == nil else { return true }
+        let pending: [URL], recordings: [URL]
+        do {
+            pending = try media.session.read() == nil ? [] : WritingInbox.pending(folder)
+            recordings = try RecordingDraft.pending(in: folder)
+        } catch { return false }
+        guard !pending.isEmpty || !recordings.isEmpty else { return true }
         guard canMaintainLibrary, !synchronizing else { return false }
         var success = true
+        for item in recordings {
+            try Task.checkCancellation()
+            try db.checkAccess()
+            do {
+                if let clip = try RecordingDraft.recover(item, to: media) {
+                    var entry = try db.entry(clip.day) ?? JournalEntry(day: clip.day)
+                    if try clip.append(to: &entry) { try db.put(entry) }
+                }
+                try FileManager.default.removeItem(at: item)
+            } catch is CancellationError { throw CancellationError() }
+            catch { success = false }
+        }
         for item in pending {
             try Task.checkCancellation()
             try db.checkAccess()
@@ -174,7 +207,8 @@ extension JournalStore {
     }
 
     func requireMergedWriting() throws {
-        guard try WritingInbox.pending(folder).isEmpty else { throw JournalFailure.storage(Self.pendingNotice) }
+        guard try WritingInbox.pending(folder).isEmpty, try RecordingDraft.pending(in: folder).isEmpty
+        else { throw JournalFailure.storage(Self.pendingNotice) }
     }
 
     func retireWriting() {

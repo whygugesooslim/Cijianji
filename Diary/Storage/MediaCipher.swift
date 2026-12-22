@@ -18,19 +18,78 @@ final class FileFrames {
         return bytes + UInt64(headerLength) + frames * UInt64(overhead)
     }
 
+    // The recorder can finish just its own file if the diary locks before
+    // the background callback. This retains neither the library key nor a
+    // way to read other files. The existing on-disk format is unchanged.
+    struct MediaWriter: Sendable {
+        let target: URL
+        private let salt: Data
+        private let derived: SymmetricKey?
+
+        init(target: URL, key: SymmetricKey?) {
+            self.target = target
+            if let key {
+                let salt = SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
+                self.salt = salt
+                derived = mediaKey(key, salt: salt, name: target.lastPathComponent)
+            } else {
+                salt = Data()
+                derived = nil
+            }
+        }
+
+        func write(size: UInt64, replacing: Bool = false, progress: Progress? = nil,
+                   validate: () throws -> Void = {}, read: (Int) throws -> Data) throws {
+            let directory = target.deletingLastPathComponent()
+            let fm = FileManager.default
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            guard try fm.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType == .typeDirectory
+            else { throw JournalFailure.invalid }
+            let temp = directory.appending(path: ".\(UUID().uuidString).partial")
+            try Data().write(to: temp, options: [.withoutOverwriting, .completeFileProtection])
+            defer { try? fm.removeItem(at: temp) }
+            let output = try FileHandle(forWritingTo: temp)
+            defer { try? output.close() }
+            let frames = try start(output, derived: derived, salt: salt)
+            if derived != nil { try frames.write(word(size)) }
+            try chunks(size) { count in
+                let data = try read(count)
+                guard data.count == count else { throw JournalFailure.invalid }
+                try frames.write(data)
+                progress?.completedUnitCount += Int64(count)
+            }
+            try output.close()
+            try validate()
+            try Task.checkCancellation()
+            if replacing, fm.fileExists(atPath: target.path) {
+                _ = try regularSize(target)
+                _ = try fm.replaceItemAt(target, withItemAt: temp, options: .usingNewMetadataOnly)
+            } else {
+                try fm.moveItem(at: temp, to: target)
+            }
+        }
+    }
+
+    private static func mediaKey(_ key: SymmetricKey, salt: Data, name: String) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: key, salt: salt,
+                              info: magic + Data(name.utf8), outputByteCount: 32)
+    }
+
+    private static func start(_ file: FileHandle, derived: SymmetricKey?, salt: Data) throws -> FileFrames {
+        let header = derived == nil ? Data() : magic + salt
+        if !header.isEmpty { try file.write(contentsOf: header) }
+        return FileFrames(file: file, key: derived, header: header)
+    }
+
     static func media(_ file: FileHandle, name: String, key: SymmetricKey?, writing: Bool) throws -> FileFrames {
         guard let key else { return FileFrames(file: file, key: nil, header: Data()) }
-        let salt: Data
         if writing {
-            salt = SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
-            try file.write(contentsOf: magic + salt)
-        } else {
-            guard try exactly(magic.count, from: file) == magic else { throw invalid }
-            salt = try exactly(16, from: file)
+            let salt = SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
+            return try start(file, derived: mediaKey(key, salt: salt, name: name), salt: salt)
         }
-        let derived = HKDF<SHA256>.deriveKey(inputKeyMaterial: key, salt: salt,
-                                             info: magic + Data(name.utf8), outputByteCount: 32)
-        return FileFrames(file: file, key: derived, header: magic + salt)
+        guard try exactly(magic.count, from: file) == magic else { throw invalid }
+        let salt = try exactly(16, from: file)
+        return FileFrames(file: file, key: mediaKey(key, salt: salt, name: name), header: magic + salt)
     }
 
     func mediaSize(stored: UInt64) throws -> UInt64 {

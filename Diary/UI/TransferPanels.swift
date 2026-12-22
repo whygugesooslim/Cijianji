@@ -32,7 +32,7 @@ final class PendingExport {
 
 private enum FileRequest {
     case export(PendingExport)
-    case restore(UTType)
+    case open(UTType)
 }
 
 private enum TransferPhase {
@@ -68,10 +68,7 @@ private struct FilePicker: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> Host { Host() }
 
     func updateUIViewController(_ host: Host, context: Context) {
-        if request == nil, host.item != nil {
-            host.active?.dismiss(animated: false)
-            host.reset()
-        }
+        if request == nil, host.done != nil { host.reset(dismissing: true) }
         guard host.done == nil else { return }
         let environment = context.environment
         let style: UIUserInterfaceStyle = environment.colorScheme == .dark ? .dark : .light
@@ -96,21 +93,20 @@ private struct FilePicker: UIViewControllerRepresentable {
             host.item = file
             // Only the disposable result may be moved, never a library file.
             picker = UIDocumentPickerViewController(forExporting: [file.file], asCopy: false)
-        case let .restore(type):
-            picker = host.prepared(for: type) ?? UIDocumentPickerViewController(forOpeningContentTypes: [type])
+        case let .open(type):
+            picker = host.prepared(for: type) ?? UIDocumentPickerViewController(forOpeningContentTypes: [type], asCopy: false)
         }
         let loadedAt = host.standby === picker ? host.loadedAt : nil
         host.releasePreparation()
         host.done = { url in
             self.phase = .idle
             self.request = nil
-            if case .restore = request, let url { didOpen?(url) }
+            if case .open = request, let url { didOpen?(url) }
         }
         // The sky determines the window style, but Files belongs to Settings.
         // Supply its appearance before UIKit loads the first view.
         picker.overrideUserInterfaceStyle = style
         if case .export = request { picker.shouldShowFileExtensions = true }
-        host.active = picker
         picker.delegate = host
         picker.view.tintColor = .diaryAccent
         picker.presentationController?.delegate = host
@@ -120,7 +116,7 @@ private struct FilePicker: UIViewControllerRepresentable {
         picker.view.accessibilityElementsHidden = true
         let reduceMotion = environment.accessibilityReduceMotion
         let started = ContinuousClock.now
-        host.present(picker, animated: true) { [weak host] in
+        host.show(picker, rejected: { [weak host] in host?.finish(picker) }) { [weak host] in
             guard let host, host.active === picker else { return }
             let preparation = host.timing.preparation(started: started, loadedAt: loadedAt, reduced: reduceMotion)
             host.preparation = Task { @MainActor [weak host] in
@@ -149,11 +145,10 @@ private struct FilePicker: UIViewControllerRepresentable {
     }
 
     static func dismantleUIViewController(_ host: Host, coordinator: ()) {
-        host.reset()
+        host.reset(dismissing: true)
     }
 
-    final class Host: UIViewController, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
-        weak var active: UIDocumentPickerViewController?
+    final class Host: PickerHost, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
         var timing = FilePickerTiming()
         var preparation: Task<Void, Never>?
         var item: TransferFile?
@@ -174,7 +169,7 @@ private struct FilePicker: UIViewControllerRepresentable {
                 // Let the settings navigation settle. A tap always takes priority.
                 do { try await Task.sleep(for: FilePickerTiming.progressDelay) } catch { return }
                 guard let self, self.done == nil else { return }
-                let picker = UIDocumentPickerViewController(forOpeningContentTypes: [type])
+                let picker = UIDocumentPickerViewController(forOpeningContentTypes: [type], asCopy: false)
                 picker.overrideUserInterfaceStyle = style
                 picker.loadViewIfNeeded()
                 standby = picker
@@ -195,19 +190,20 @@ private struct FilePicker: UIViewControllerRepresentable {
             loadedAt = nil
         }
 
-        func reset() {
+        func reset(dismissing: Bool) {
             releasePreparation()
-            active = nil
+            (active as? UIDocumentPickerViewController)?.delegate = nil
+            releasePicker(dismissing: dismissing)
             done = nil
             // Cancelling an originals export can leave thousands of files.
             item?.discardInBackground()
             item = nil
         }
 
-        private func finish(_ picker: UIViewController, url: URL? = nil) {
+        func finish(_ picker: UIViewController, url: URL? = nil) {
             guard active === picker, let done else { return }
             timing.lastDismissal = .now
-            reset()
+            reset(dismissing: false)
             done(url)
         }
         func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
@@ -216,6 +212,30 @@ private struct FilePicker: UIViewControllerRepresentable {
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(controller) }
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             finish(controller, url: urls.first)
+        }
+    }
+}
+
+/// Reuse the same Files transition and appearance as backup and restore.
+struct SyncFolderButton: View {
+    let sync: FolderSync
+    @Environment(\.measuringDrawer) private var measuring
+    @State private var request: FileRequest?
+    @State private var phase = TransferPhase.idle
+
+    var body: some View {
+        Button(sync.enabled ? "重新选择原文件夹" : "选择同步文件夹") {
+            request = .open(.folder)
+        }
+        .disabled(request != nil || sync.configuring || sync.running)
+        .accessibilityIdentifier("folder.choose")
+        .background {
+            if !measuring {
+                FilePicker(request: $request, phase: $phase, anticipatedType: .folder) { url in
+                    Task { await sync.select(url) }
+                }
+                .frame(width: 0, height: 0)
+            }
         }
     }
 }
@@ -479,7 +499,7 @@ struct BackupPanel: View {
         guard request == nil else { return }
         if busy { cancel(); return }
         endEditing()
-        if !writing { request = .restore(backupType) }
+        if !writing { request = .open(backupType) }
         else if creating && card == nil { generate() }
         else if showingCard { confirming = true }
         else { transfer(from: nil) }
@@ -506,21 +526,24 @@ struct BackupPanel: View {
                 if let input {
                     var result: String
                     var fingerprint: Data?
-                    if let repaired {
-                        let report = try await book.store.restore(input, password: password,
-                                                                  progress: progress, repairOnly: true)
-                        result = "已补回 \(report.repaired) 份原件。日记和已有附件保持原样。"
-                        if let usage = try? await book.store.storageUsage() { repaired(usage) }
-                    } else if mode == .verify {
+                    if mode == .verify && repaired == nil {
                         let report = try await book.store.verifyBackup(input, password: password, progress: progress)
                         result = "验证通过。共 \(report.days) 天、\(report.attachments) 份原始附件。"
                         fingerprint = report.recoveryFingerprint
                     } else {
-                        let report = try await book.store.restore(input, password: password, progress: progress)
-                        try await book.refresh()
-                        result = report.message
-                        fingerprint = report.recoveryFingerprint
-                        Task { await book.updateCloud() }
+                        let report = try await book.sync.whileRestoring {
+                            try await book.store.restore(input, password: password, progress: progress,
+                                                         repairOnly: repaired != nil)
+                        }
+                        if let repaired {
+                            result = "已补回 \(report.repaired) 份原件。日记和已有附件保持原样。"
+                            if let usage = try? await book.store.storageUsage() { repaired(usage) }
+                        } else {
+                            try await book.refresh()
+                            result = report.message
+                            fingerprint = report.recoveryFingerprint
+                        }
+                        Task { await book.syncFolder() }
                     }
                     guard !Task.isCancelled, lock.revision == ticket else { return }
                     clear()
@@ -573,15 +596,37 @@ enum ExportRange: String, CaseIterable, Identifiable {
     case multiple = "多选"
     var id: Self { self }
 
+    // Notebook.days is newest first. Both the button and the export use the
+    // same inclusive bounds, even when neither endpoint has an entry.
+    private func span(in days: [Day], from start: Date, to end: Date) -> ArraySlice<Day> {
+        let low = Day(min(start, end)), high = Day(max(start, end))
+        func boundary(skipping: (Day) -> Bool) -> Int {
+            var left = days.startIndex, right = days.endIndex
+            while left < right {
+                let middle = left + (right - left) / 2
+                if skipping(days[middle]) { left = middle + 1 }
+                else { right = middle }
+            }
+            return left
+        }
+        let first = boundary { $0 > high }, end = boundary { $0 >= low }
+        return days[first..<end]
+    }
+
+    func hasSelection(in days: [Day], chosen: Set<Day>, from start: Date, to end: Date) -> Bool {
+        switch self {
+        case .all: !days.isEmpty
+        case .single, .multiple: !chosen.isEmpty && !days.isEmpty
+        case .span: !span(in: days, from: start, to: end).isEmpty
+        }
+    }
+
     func selection(in days: [Day], chosen: Set<Day>, from start: Date, to end: Date) -> Set<Day> {
         switch self {
         case .all: return Set(days)
         case .single: return Set(chosen.intersection(days).sorted().prefix(1))
         case .multiple: return chosen.intersection(days)
-        case .span:
-            let low = Day(min(start, end))
-            let high = Day(max(start, end))
-            return Set(days.filter { low <= $0 && $0 <= high })
+        case .span: return Set(span(in: days, from: start, to: end))
         }
     }
 }
@@ -620,7 +665,8 @@ struct ExportPanel: View {
             return
         }
         guard request == nil, lock.status == .open, !lock.inBackground else { return }
-        let selected = selection
+        let selected = range.selection(in: book.days, chosen: chosen, from: start, to: end)
+        guard !selected.isEmpty else { return }
         let ticket = lock.revision
         let tracking = Progress(totalUnitCount: -1)
         progress = tracking
@@ -642,10 +688,6 @@ struct ExportPanel: View {
         }
     }
 
-    private var selection: Set<Day> {
-        range.selection(in: book.days, chosen: chosen, from: start, to: end)
-    }
-
     @ViewBuilder private var ranges: some View {
         if typeSize.isAccessibilitySize {
             Picker("范围", selection: $range) {
@@ -664,6 +706,9 @@ struct ExportPanel: View {
         .onAppear {
             start = book.days.last?.date() ?? .now
             end = book.days.first?.date() ?? .now
+        }
+        .onChange(of: book.days) {
+            if !chosen.isEmpty { chosen.formIntersection(book.days) }
         }
         .navigationTitle("导出日记")
         .navigationBarTitleDisplayMode(.inline)
@@ -712,26 +757,39 @@ struct ExportPanel: View {
             if range == .single || range == .multiple {
                 Section {
                     ForEach(book.days, id: \.self) { day in
-                        Button {
-                            if range == .single { chosen = [day] }
-                            else if !chosen.insert(day).inserted { chosen.remove(day) }
-                        } label: {
-                            HStack {
-                                Text(day.description).foregroundStyle(.primary).font(.custom("Georgia", size: 17))
-                                Spacer()
-                                if chosen.contains(day) { Image(systemName: "checkmark") }
-                            }.contentShape(Rectangle())
-                        }
-                        .accessibilityAddTraits(chosen.contains(day) ? .isSelected : [])
+                        DayOption(day: day, multiple: range == .multiple, chosen: $chosen)
                     }
                 }
             }
         }
     }
 
+    // Read the binding in each displayed row, not while building the list.
+    private struct DayOption: View {
+        let day: Day
+        let multiple: Bool
+        @Binding var chosen: Set<Day>
+
+        var body: some View {
+            let checked = chosen.contains(day)
+            Button {
+                if !multiple { chosen = [day] }
+                else if checked { chosen.remove(day) }
+                else { chosen.insert(day) }
+            } label: {
+                HStack {
+                    Text(day.description).foregroundStyle(.primary).font(.custom("Georgia", size: 17))
+                    Spacer()
+                    if checked { Image(systemName: "checkmark") }
+                }.contentShape(Rectangle())
+            }
+            .accessibilityAddTraits(checked ? .isSelected : [])
+        }
+    }
+
     private var canExport: Bool {
         if busy { return !progress.isCancelled }
-        return range == .all ? !book.days.isEmpty : !selection.isEmpty
+        return range.hasSelection(in: book.days, chosen: chosen, from: start, to: end)
     }
 
     private var exportButton: some View {

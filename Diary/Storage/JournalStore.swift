@@ -52,7 +52,7 @@ actor JournalStore {
     private(set) var session: EditSession?
     private var lastRevision = -1
     private var writingDay: Day?
-    private var closing = false
+    private var closing: Closing?
     private var activeTransfers = 0
     private(set) var transferRevision = 0
     var synchronizing = false
@@ -72,6 +72,14 @@ actor JournalStore {
         // A process restart ends the old session, even if we have travelled
         // west and that date is again yesterday in the new time zone.
         if let prior = try db.metadata("closing", as: Closing.self) {
+            try Self.finishClosing(prior, in: db)
+        }
+    }
+
+    // Cancellation and relaunch must close the same day even after a clock
+    // change. A failed write leaves the receipt intact for the next attempt.
+    private static func finishClosing(_ prior: Closing, in db: JournalDatabase) throws {
+        try db.transaction {
             if var entry = try db.entry(prior.day), entry.sealedAt == nil, !entry.isEmpty {
                 let last = entry.passages.compactMap(\.modifiedAt).max() ?? prior.observed
                 entry.seal(at: max(prior.observed, last), automatic: true)
@@ -131,14 +139,22 @@ actor JournalStore {
     }
 
     private func noteExpiry(_ window: WritingWindow, at now: Date) throws {
-        guard !closing, let day = session?.day, day < window.yesterday else { return }
-        try db.setMetadata("closing", Closing(day: day, observed: now))
-        closing = true
+        guard closing == nil, let day = session?.day, day < window.yesterday else { return }
+        let expiry = Closing(day: day, observed: now)
+        try db.setMetadata("closing", expiry)
+        closing = expiry
+    }
+
+    private func finishAbandonedOpening() throws {
+        guard session == nil, let closing else { return }
+        try Self.finishClosing(closing, in: db)
+        self.closing = nil
     }
 
     /// Keep a durable seal once an older day has been observed. A time-zone change
     /// can move the writing window back, but cannot reopen an already closed page.
     func settle(at now: Date = .now, zone: TimeZone = .current) throws {
+        try finishAbandonedOpening()
         let window = WritingWindow(now: now, zone: zone)
         try noteExpiry(window, at: now)
         let expired = try db.pendingSeals(before: window.yesterday).filter { $0.day != session?.day }
@@ -196,13 +212,14 @@ actor JournalStore {
     func retainedDraftIfExpired(_ ticket: EditSession, at now: Date, zone: TimeZone) throws -> JournalEntry? {
         guard session?.id == ticket.id else { throw JournalFailure.expired }
         try noteExpiry(WritingWindow(now: now, zone: zone), at: now)
-        return closing ? session?.entry : nil
+        return closing?.day == ticket.day ? session?.entry : nil
     }
 
-    // Opening was cancelled before the editor was mounted. No edit or
-    // derived-index write is needed to release an untouched session.
-    func abandonOpening(_ ticket: EditSession) {
-        if session?.id == ticket.id, lastRevision == -1 { session = nil }
+    // A delayed image failure can arrive after the writing window closed.
+    func abandonOpening(_ ticket: EditSession) throws {
+        guard session?.id == ticket.id, lastRevision == -1 else { return }
+        session = nil
+        try finishAbandonedOpening()
     }
 
     // Only this live session may finish yesterday's work after midnight.
@@ -237,10 +254,11 @@ actor JournalStore {
         if mode == .seal && normalized.isEmpty { throw JournalFailure.empty }
         // The last live session can finish writing past midnight. Clearing
         // every block cannot silently delete a now read-only day.
-        if !closing || !normalized.isEmpty {
+        let expired = closing?.day == ticket.day
+        if !expired || !normalized.isEmpty {
             entry.setContent(normalized, at: now)
         }
-        if !entry.isEmpty && (mode == .seal || (mode == .finish && closing)) {
+        if !entry.isEmpty && (mode == .seal || (mode == .finish && expired)) {
             entry.seal(at: now, automatic: mode != .seal)
         }
         if let writing {
@@ -253,12 +271,12 @@ actor JournalStore {
                 return entry
             }
         }
-        if closing && mode != .draft {
+        if expired && mode != .draft {
             try db.transaction {
                 if !entry.isEmpty || !entry.removals.isEmpty { try db.put(entry) }
                 try db.clearClosing()
             }
-            closing = false
+            closing = nil
         } else if entry != previousEntry || writing != nil {
             try db.put(entry, draft: mode == .draft)
         } else if mode == .finish {
@@ -276,7 +294,7 @@ actor JournalStore {
         var entry = try db.entry(ticket.day) ?? ticket.entry
         let window = WritingWindow(now: now, zone: zone)
         try noteExpiry(window, at: now)
-        guard !closing, entry.editable(in: window) else { throw JournalFailure.sealed }
+        guard closing == nil, entry.editable(in: window) else { throw JournalFailure.sealed }
         entry.setContent([], at: now)
         try db.put(entry)
         session = nil
@@ -288,7 +306,7 @@ actor JournalStore {
         guard session?.id == ticket.id else { throw JournalFailure.expired }
         let window = WritingWindow(now: now, zone: zone)
         try noteExpiry(window, at: now)
-        guard !closing else { throw JournalFailure.sealed }
+        guard closing == nil else { throw JournalFailure.sealed }
         let other = window.other(than: ticket.day)
         let updated = try db.transaction {
             guard var from = try db.entry(ticket.day), from.editable(in: window),
@@ -358,7 +376,7 @@ actor JournalStore {
     /// Only collect when no editing, backup/restore, media write, or cloud download is active.
     func pruneMedia() async throws {
         guard canMaintainLibrary, FileManager.default.fileExists(atPath: media.directory.path),
-              let staged = try db.stagedMediaIDs(),
+              try RecordingDraft.pending(in: folder).isEmpty, let staged = try db.stagedMediaIDs(),
               let retained = try db.mediaReferences() else { return }
         let source = db, version = db.contentVersion, transfer = transferRevision
         for (index, file) in try media.storedFiles(includingPartial: true).enumerated() {

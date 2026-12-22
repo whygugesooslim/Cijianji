@@ -97,6 +97,7 @@ struct JournalEntry: Codable, Equatable, Sendable {
     // Only a deliberate seal freezes the original versions. A natural cutoff
     // closes the editor without invalidating another device's last live session.
     private(set) var fixedIDs: Set<UUID>?
+    private(set) var fixedAt: [UUID: Date]? // Only for passages sealed independently after the first seal.
     private(set) var restored: [UUID: Date]?
     var manualSeal: Date? { fixedIDs == nil ? nil : sealedAt }
     var additionalTitle: String {
@@ -163,47 +164,77 @@ struct JournalEntry: Codable, Equatable, Sendable {
         let sources = [self, other]
         let seal = sources.compactMap(\.manualSeal).min()
         result.sealedAt = seal ?? sources.compactMap(\.sealedAt).min()
-        let originals = sources.filter { seal != nil && $0.manualSeal == seal }
-        let locked = Set(originals.flatMap { $0.fixedIDs ?? [] })
-        if seal != nil { result.fixedIDs = locked }
+        // A later seal may freeze an independent passage that the first
+        // device never saw. Keep its own cutoff across replay, even when a
+        // third device supplies a conflicting seal or an old deletion.
+        var fixed = [UUID: Date]()
         var picked = [UUID: Passage]()
-        for source in originals {
-            for part in source.passages where source.fixedIDs?.contains(part.id) == true {
-                picked[part.id] = part.preferred(over: picked[part.id], before: seal)
+        if let seal {
+            for source in sources {
+                guard let date = source.manualSeal, let ids = source.fixedIDs else { continue }
+                for p in source.passages where ids.contains(p.id) {
+                    let when = source.fixedAt?[p.id] ?? date
+                    guard when == seal || p.revision <= seal else { continue }
+                    if let first = fixed[p.id], first < when { continue }
+                    let equal = fixed[p.id] == when
+                    fixed[p.id] = when
+                    picked[p.id] = equal ? p.preferred(over: picked[p.id], before: when) : p
+                }
             }
+            for source in sources {
+                guard let date = source.manualSeal, let ids = source.fixedIDs else { continue }
+                for (id, removed) in source.removals where ids.contains(id) && removed <= seal {
+                    let when = source.fixedAt?[id] ?? date
+                    if when < fixed[id] ?? .distantFuture {
+                        fixed[id] = when
+                        picked[id] = nil
+                    }
+                }
+            }
+            result.fixedIDs = Set(fixed.keys)
+            let later = fixed.filter { $0.value != seal }
+            result.fixedAt = later.isEmpty ? nil : later
         }
-        let protected = Set(picked.keys)
         var restored = [UUID: Date]()
         for source in sources {
             restored.merge(source.restored ?? [:], uniquingKeysWith: max)
-            for (id, time) in source.removals where !protected.contains(id) && time <= (seal ?? .distantFuture) {
+            for (id, time) in source.removals where picked[id] == nil && time <= (seal ?? .distantFuture) {
                 result.removals[id] = max(time, result.removals[id] ?? .distantPast)
             }
         }
         var separate = [UUID: Passage]()
+        var latest = [UUID: Passage]()
         for source in sources {
             for p in source.passages + source.late {
-                guard let started = p.beganAt else { continue }
-                let updated = p.modifiedAt ?? started
-                if locked.contains(p.id) {
-                    // A later offline edit of the same passage can be read on
-                    // the separate page, but never displaces the sealed version.
+                guard p.beganAt != nil else { continue }
+                if fixed[p.id] != nil {
                     let original = picked[p.id]
-                    let last = original?.modifiedAt ?? original?.beganAt ?? result.removals[p.id] ?? .distantFuture
-                    if updated > last && !p.sameWriting(as: original) {
-                        separate[p.id] = p.preferred(over: separate[p.id], before: nil)
+                    if let original {
+                        guard p.revision >= original.revision, !p.sameWriting(as: original) else { continue }
+                    } else {
+                        guard let removed = result.removals[p.id], p.revision > removed else { continue }
                     }
+                    separate[p.id] = p.preferred(over: separate[p.id], before: nil)
                     continue
                 }
-                if let deletion = result.removals[p.id], deletion >= max(updated, restored[p.id] ?? .distantPast) { continue }
-                if let seal, started > seal {
-                    separate[p.id] = p.preferred(over: separate[p.id], before: nil)
-                } else {
-                    picked[p.id] = p.preferred(over: picked[p.id], before: seal)
-                }
+                if let deletion = result.removals[p.id], deletion >= max(p.revision, restored[p.id] ?? .distantPast) { continue }
+                // Unsealed replicas already coalesce an edit and its draft.
+                // Choose that same winner before deciding which page owns it.
+                latest[p.id] = p.preferred(over: latest[p.id], before: nil)
             }
         }
-        restored = restored.filter { picked[$0.key] != nil }
+        // A recovered recording or a new locked visit can have a clock
+        // earlier than the seal. Replaying it must not rewrite the original.
+        let alreadySeparate = Set(sources.flatMap { $0.late.map(\.id) })
+        for (id, p) in latest {
+            let afterSeal = seal.map { p.revision > $0 || (p.beganAt ?? .distantFuture) > $0 } ?? false
+            if alreadySeparate.contains(id) || afterSeal {
+                separate[id] = p
+            } else {
+                picked[id] = p
+            }
+        }
+        restored = restored.filter { picked[$0.key] != nil || separate[$0.key] != nil }
         result.restored = restored.isEmpty ? nil : restored
         result.passages = picked.values.sorted(by: Passage.chronological)
         result.late = separate.values.sorted(by: Passage.chronological)
@@ -218,14 +249,15 @@ extension Passage {
 }
 
 private extension Passage {
+    var revision: Date { modifiedAt ?? beganAt ?? .distantPast }
+
     func sameWriting(as original: Passage?) -> Bool {
         blocks == original?.blocks && city == original?.city && place == original?.place
     }
 
     func preferred(over old: Passage?, before seal: Date?) -> Passage {
         guard let old else { return self }
-        let newTime = modifiedAt ?? beganAt ?? .distantPast
-        let oldTime = old.modifiedAt ?? old.beganAt ?? .distantPast
+        let newTime = revision, oldTime = old.revision
         if let seal, (oldTime <= seal) != (newTime <= seal) { return oldTime <= seal ? old : self }
         if oldTime != newTime { return oldTime > newTime ? old : self }
         return old == self || old.tieBreak > tieBreak ? old : self
@@ -249,6 +281,44 @@ enum JournalFailure: LocalizedError {
         case .busy: "请先完成当前书写。"
         case .storage(let detail): "本机保存遇到问题。\(detail)"
         case .unavailableMedia: "有媒体尚未下载完成，请稍后再试。"
+        }
+    }
+}
+
+extension JournalEntry {
+    /// Check record structure and identity before syncing or restoring an entry.
+    func validate() throws {
+        guard late.isEmpty || sealedAt != nil else { throw JournalFailure.invalid }
+        if let fixedAt {
+            guard let seal = manualSeal, let fixedIDs, fixedAt.allSatisfy({
+                fixedIDs.contains($0.key) && $0.value > seal && $0.value.timeIntervalSinceReferenceDate.isFinite
+            }) else { throw JournalFailure.invalid }
+        }
+        // An offline revision and the original can share identities on their
+        // separate, read-only pages. A page itself cannot contain duplicates.
+        try Self.validatePage(passages)
+        try Self.validatePage(late)
+    }
+
+    private static func validatePage(_ page: [Passage]) throws {
+        var ids = Set<UUID>()
+        for p in page {
+            guard ids.insert(p.id).inserted, !p.isEmpty, let first = p.beganAt,
+                  first.timeIntervalSinceReferenceDate.isFinite, abs(Double(p.offsetSeconds)) <= 64800 else {
+                throw JournalFailure.invalid
+            }
+            for block in p.blocks {
+                guard ids.insert(block.id).inserted, (block.kind == .text) == block.assets.isEmpty,
+                      block.styles == nil || block.validStyles != nil else {
+                    throw JournalFailure.invalid
+                }
+                for file in block.assets {
+                    guard ids.insert(file.id).inserted, file.width >= 0, file.height >= 0,
+                          file.duration.isFinite, file.duration >= 0, file.waveform.allSatisfy(\.isFinite) else {
+                        throw JournalFailure.invalid
+                    }
+                }
+            }
         }
     }
 }

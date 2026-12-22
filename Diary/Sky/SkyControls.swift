@@ -309,7 +309,7 @@ final class SkyControls: UIView {
             let day = f.timeline.entries[index]
             let (id, label) = switch f.level {
             case .home: ("sky.day." + day.key, "阅读\(day.spoken)")
-            case .month: ("sky.locate." + day.key, "定位到\(day.spoken)")
+            case .month: ("sky.locate." + day.key, "阅读\(day.spoken)")
             case .year: ("sky.period." + day.key.prefix(7), "查看\(day.month)月")
             }
             let action = shortcut(label, id: id) { [weak self] in self?.onSelect?(index) }

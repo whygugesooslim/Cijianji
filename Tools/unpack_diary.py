@@ -320,7 +320,8 @@ def render(entry, media, *, markdown=True):
     # Validate the fields a normal restore reads, even though we omit them from journal.json.
     removed = entry["removals"]
     restored = entry.get("restored")
-    for changes in (removed, [] if restored is None else restored):
+    times = entry.get("fixedAt")
+    for changes in (removed, [] if restored is None else restored, [] if times is None else times):
         require(isinstance(changes, list) and len(changes) % 2 == 0)
         for i in range(0, len(changes), 2):
             uuid_text(changes[i])
@@ -330,6 +331,10 @@ def render(entry, media, *, markdown=True):
         require(isinstance(fixed, list))
         for value in fixed:
             uuid_text(value)
+    if times is not None:
+        require(fixed is not None and type(sealed) in (int, float))
+        fixed_set = set(fixed)
+        require(all(times[i] in fixed_set and times[i + 1] > sealed for i in range(0, len(times), 2)))
     entry["manualSeal"] = fixed is not None and sealed is not None
     if sealed is not None:
         lines.append(("主动封存" if entry["manualSeal"] else "自动封存") + " · " + instant(sealed))
@@ -378,7 +383,7 @@ def render(entry, media, *, markdown=True):
             lines.append("　".join([part["localTime"]] + [literal(x) for x in
                                   (part.get("city"), part.get("place")) if x]))
     # Keep the exact reference-date numbers, style ranges and legacy RTF.
-    for key in ("fixedIDs", "removals", "restored"):
+    for key in ("fixedIDs", "fixedAt", "removals", "restored"):
         entry.pop(key, None)
     return day, "\n\n".join(lines) + "\n"
 

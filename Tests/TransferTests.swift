@@ -3,6 +3,25 @@ import SQLCipher
 import XCTest
 @testable import Diary
 
+// Present and tear down test windows on real UIKit lifecycle events.
+@MainActor
+final class PresentationProbe: UIViewController {
+    var appeared: XCTestExpectation?
+    var closed: XCTestExpectation?
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        appeared?.fulfill()
+        appeared = nil
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        closed?.fulfill()
+        closed = nil
+    }
+}
+
 @MainActor
 final class TransferTests: XCTestCase {
     func testSecureFieldHandoffKeepsDrawerAboveThePasswordBar() {
@@ -29,6 +48,61 @@ final class TransferTests: XCTestCase {
         let hardware = CGSize(width: 402, height: 754)
         keyboard.change(from: full, to: accessory, duration: 0, available: current)
         XCTAssertEqual(keyboard.fit(hardware), hardware)
+    }
+
+    func testPickerHostRejectsConflictsAndDismissesOnlyItsOwnController() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let root = PresentationProbe(), host = PickerHost()
+        let ready = expectation(description: "host is onscreen")
+        root.appeared = ready
+        window.rootViewController = root
+        root.addChild(host)
+        root.view.addSubview(host.view)
+        host.didMove(toParent: root)
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        await fulfillment(of: [ready], timeout: 2)
+        let occupied = UIViewController()
+        occupied.modalPresentationStyle = .fullScreen
+        await withCheckedContinuation { done in
+            root.present(occupied, animated: false) { done.resume() }
+        }
+        let rejected = expectation(description: "release a refused request")
+        host.show(UIViewController(), rejected: {
+            host.releasePicker(dismissing: true)
+            rejected.fulfill()
+        }, opened: { XCTFail("已有其他窗口时不能重复呈现") })
+        await fulfillment(of: [rejected], timeout: 2)
+        XCTAssertNil(host.active)
+        XCTAssertTrue(root.presentedViewController === occupied)
+        await withCheckedContinuation { done in
+            occupied.dismiss(animated: false) { done.resume() }
+        }
+        let actual = PresentationProbe()
+        actual.modalPresentationStyle = .fullScreen
+        let opened = expectation(description: "open after refusal")
+        host.show(actual, rejected: { XCTFail("冲突解除后可以重试") }, opened: { opened.fulfill() })
+        await fulfillment(of: [opened], timeout: 3)
+        XCTAssertTrue(root.presentedViewController === actual)
+        let closed = expectation(description: "dismiss picker when host is dismantled")
+        actual.closed = closed
+        host.releasePicker(dismissing: true)
+        await fulfillment(of: [closed], timeout: 2)
+        XCTAssertNil(host.active)
+        XCTAssertNil(root.presentedViewController)
+        host.releasePicker(dismissing: true)
+
+        // Tearing down during presentation must also release a picker
+        // presented on the root, without calling its normal ready handler.
+        let interrupted = PresentationProbe()
+        interrupted.modalPresentationStyle = .fullScreen
+        let removed = expectation(description: "close an interrupted presentation")
+        interrupted.closed = removed
+        host.show(interrupted, rejected: { XCTFail() }, opened: { XCTFail() })
+        host.releasePicker(dismissing: true)
+        await fulfillment(of: [removed], timeout: 3)
+        XCTAssertNil(root.presentedViewController)
     }
 
     func testFilePickerPreparationIsBoundedAndShorterOnRetry() {
@@ -414,6 +488,25 @@ final class TransferTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: parent.path))
         XCTAssertTrue(fm.fileExists(atPath: sent.file.path))
         XCTAssertTrue(fm.fileExists(atPath: store.media.url(for: asset).path))
+    }
+
+    func testExportControlsAndInclusiveSpansAcrossTenYears() {
+        let days = (0..<3650).map { Day(Sample.midday - Double($0) * 86_400, zone: .gmt) }
+        let first = days[0].date(), last = days[days.count - 1].date()
+        for range in ExportRange.allCases {
+            XCTAssertFalse(range.hasSelection(in: [], chosen: [], from: first, to: last))
+            for picked: Set<Day> in [[], [days[5]], [days[5], days[3200]]] {
+                let result = range.selection(in: days, chosen: picked, from: first, to: last)
+                XCTAssertEqual(range.hasSelection(in: days, chosen: picked, from: first, to: last), !result.isEmpty)
+            }
+        }
+        let sparse = days.enumerated().compactMap { $0.offset % 3 == 0 ? $0.element : nil }
+        for (a, b) in [(0, 0), (1, 2), (1, 3), (3040, 7), (3649, 3649), (0, 3649), (3648, 3647)] {
+            let expected = Set(sparse.filter { days[max(a, b)] <= $0 && $0 <= days[min(a, b)] })
+            let from = days[a].date(), to = days[b].date()
+            XCTAssertEqual(ExportRange.span.selection(in: sparse, chosen: [], from: from, to: to), expected)
+            XCTAssertEqual(ExportRange.span.hasSelection(in: sparse, chosen: [], from: from, to: to), !expected.isEmpty)
+        }
     }
 
     func testExportSelectionAndOriginalBytes() async throws {

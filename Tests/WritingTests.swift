@@ -282,6 +282,31 @@ final class WritingTests: XCTestCase {
         XCTAssertTrue(gate.covered)
     }
 
+    func testRecordingOnlyVisitReturnsAfterRelaunchWithoutRewritingSeal() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "Notebook")
+        let master = SymmetricKey(size: .bits256)
+        let main = try JournalStore(folder: url, access: VaultSession(master))
+        let original = try await Sample.write(main, [Sample.note("原页")], mode: .seal)
+        let writer = try WritingInbox.begin(beside: url, publicKey: WritingEnvelope.publicKey(master))
+        let pending = try RecordingDraft(store: writer, day: original.day, began: Sample.midday + 3, zone: .gmt)
+        let file = pending.file(duration: 5)
+        let bytes = Data(repeating: 93, count: 12_345)
+        try bytes.write(to: pending.input)
+        await writer.retireWriting()
+        do { try await pending.commit(file, to: writer.media); XCTFail("不能重开已锁定的落笔") } catch {}
+        XCTAssertEqual(try WritingInbox.pending(url).count, 1)
+        let received = try await main.receiveWriting()
+        let again = try await main.receiveWriting()
+        XCTAssertTrue(received && again)
+        let page = try await main.entry(original.day)
+        XCTAssertEqual(page?.passages, original.passages)
+        XCTAssertEqual(page?.late.flatMap(\.media), [file])
+        XCTAssertEqual(try main.media.load(file), bytes)
+        XCTAssertTrue(try WritingInbox.pending(url).isEmpty)
+    }
+
     func testPublicWriterCannotReadPriorSessionsAndMergesOnceAfterRelaunch() async throws {
         let fm = FileManager.default
         let root = Sample.root()

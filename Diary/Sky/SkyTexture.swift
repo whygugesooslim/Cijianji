@@ -301,8 +301,26 @@ final class SkyArt: Sendable {
 enum SkyCache {
     private static weak var visible: SkyArt?
     private static var recent: [SkyArt] = []
-    private static var loading: (theme: SkyTheme, position: CGFloat, ahead: Bool,
-                                 progress: Progress, task: Task<SkyArt?, Never>)?
+    @MainActor private final class Paint {
+        let theme: SkyTheme
+        let position: CGFloat
+        let progress: Progress
+        let task: Task<SkyArt?, Never>
+        var ahead: Bool
+        var clients = Set<UUID>()
+
+        init(theme: SkyTheme, position: CGFloat, sharing source: SkyArt?, ahead: Bool) {
+            self.theme = theme
+            self.position = position
+            self.ahead = ahead
+            let progress = Progress(totalUnitCount: 1)
+            self.progress = progress
+            task = Task.detached(priority: ahead ? .utility : .userInitiated) {
+                SkyArt(theme: theme, at: position, progress: progress, sharing: source)
+            }
+        }
+    }
+    private static var loading: Paint?
     // Use the civil day and sky seed so reordering
     // rows or switching themes cannot transfer a highlight to a different day.
     private static let highlightsKey = "riverHighlights"
@@ -341,33 +359,43 @@ enum SkyCache {
         loading = nil
     }
 
+    private static func withdraw(_ client: UUID, from paint: Paint) {
+        guard loading === paint, paint.clients.remove(client) != nil else { return }
+        if paint.clients.isEmpty { cancelPaint() }
+    }
+
     static func load(_ theme: SkyTheme, at position: CGFloat = 0, advance: Bool = false) async -> SkyArt? {
         guard !Task.isCancelled else { return nil }
         if !advance, let match = ready(theme, at: position) { return match }
-        if let pending = loading, !pending.progress.isCancelled, pending.theme == theme, abs(pending.position - position) < 0.08 {
-            if !advance || visible?.field.bounded(position) != position { loading?.ahead = false }
-            return await pending.task.value
+        let paint: Paint
+        if let pending = loading, pending.theme == theme, abs(pending.position - position) < 0.08 {
+            if !advance || visible?.field.bounded(position) != position { pending.ahead = false }
+            paint = pending
+        } else {
+            let source = ready(theme) ?? visible ?? recent.first
+            let ahead = advance && source?.theme == theme && source?.field.bounded(position) == position
+            // A speculative extra row must not evict an actual destination.
+            if ahead, loading?.ahead == false { return nil }
+            cancelPaint()
+            recent.removeAll { $0 !== source }
+            paint = Paint(theme: theme, position: position, sharing: source, ahead: ahead)
+            loading = paint
         }
-        cancelPaint()
-        let source = ready(theme) ?? visible ?? recent.first
-        // Leave space for the replacement before allocating any new pixels.
-        recent.removeAll { $0 !== source }
-        let progress = Progress(totalUnitCount: 1)
-        let ahead = advance && source?.theme == theme && source?.field.bounded(position) == position
-        let task = Task.detached(priority: ahead ? .utility : .userInitiated) {
-            SkyArt(theme: theme, at: position, progress: progress, sharing: source)
-        }
-        loading = (theme, position, ahead, progress, task)
+        // The first caller and every joiner have equal lifetimes. Closing
+        // the reading backdrop cannot cancel the home already using its work.
+        let client = UUID()
+        paint.clients.insert(client)
         let texture = await withTaskCancellationHandler {
-            await task.value
+            await paint.task.value
         } onCancel: {
-            progress.cancel()
-            task.cancel()
+            Task { @MainActor in withdraw(client, from: paint) }
         }
-        guard loading?.progress === progress else { return nil }
-        loading = nil
-        guard !progress.isCancelled else { return nil }
-        if !advance, let texture { keep(texture) }
+        guard !Task.isCancelled, !paint.progress.isCancelled else {
+            withdraw(client, from: paint)
+            return nil
+        }
+        if loading === paint { loading = nil }
+        if !advance, let texture, loading == nil { keep(texture) }
         return texture
     }
 

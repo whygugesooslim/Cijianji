@@ -226,10 +226,16 @@ private final class PlaybackOutput: @unchecked Sendable {
         engine.prepare()
     }
 
-    func silence() {
+    func silence(suspending: Bool) {
+        // The live output belongs to the main actor until we hand it off.
+        if suspending { engine.pause() }
         player.pause()
         cleanup.async { self.player.stop() }
     }
+
+    // A pause can interrupt a seek before player.stop has finished. Keep
+    // both node and engine on this queue until resumeOutput drains it.
+    func suspendAfterSeek() { cleanup.async { self.engine.pause() } }
 
     func drained() async {
         await withCheckedContinuation { done in cleanup.async { done.resume() } }
@@ -248,16 +254,17 @@ private final class PlaybackResources {
     var stream: AudioStreamDecoder?
 
     func silence(suspending: Bool = true) {
-        // Seeking reuses the running engine. Pause the device only when playback ends.
-        if suspending { (output ?? paused)?.engine.pause() }
-        guard let output else { return }
+        guard let output else {
+            if suspending { paused?.suspendAfterSeek() }
+            return
+        }
         self.output = nil
         paused = output
-        output.silence()
+        output.silence(suspending: suspending)
     }
 
     func stopOutput() {
-        silence()
+        if output != nil { silence() }
         paused?.retire()
         paused = nil
     }
@@ -808,15 +815,20 @@ struct LevelEnvelope {
 }
 
 struct RecordSheet: View {
-    let vault: MediaVault
-    let began: (Date) -> Void
-    let insert: (MediaFile, Date) -> Void
+    let book: Notebook
+    let ticket: UUID
+    let anchor: InsertionPoint
+    let inserted: (UUID) -> Void
+    private var vault: MediaVault { book.store.media }
+    @State private var clip: Notebook.Recording?
+    @State private var saving = false
+    @State private var retryOnReturn = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @Environment(PrivacyLock.self) private var lock: PrivacyLock?
     @State private var recorder: AVAudioRecorder?
     @State private var start: Date?
-    @State private var url: URL?
+    @State private var source: RecordingDraft?
     @State private var levels = LevelEnvelope()
     @State private var elapsed: TimeInterval = 0
     @State private var recording = false
@@ -875,6 +887,7 @@ struct RecordSheet: View {
         .padding(.horizontal, 28)
         .presentationDetents([.height(246)])
         .interactiveDismissDisabled(start != nil)
+        .disabled(saving)
         .task {
             guard message == nil else { return }
             let granted = await AVAudioApplication.requestRecordPermission()
@@ -896,9 +909,12 @@ struct RecordSheet: View {
             }
         }
         .onChange(of: active && pendingStart) { _, ready in if ready { resume() } }
-        .onChange(of: active) { _, available in if !available && recording { pause() } }
+        .onChange(of: active) { _, available in
+            if !available && recording { pause() }
+            if available && retryOnReturn { finish() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-            // Commit on UIKit's notification before a pending scene-phase draft save.
+            // Either the scene or the privacy gate may have gone first.
             finish()
         }
         .onChange(of: phase) { _, value in if value == .background { finish() } }
@@ -915,8 +931,10 @@ struct RecordSheet: View {
             try session.setCategory(.playAndRecord, mode: .default, options: .defaultToSpeaker)
             try session.setActive(true)
             if recorder == nil {
-                let destination = try vault.temporaryURL(extension: "m4a")
-                url = destination
+                guard let visit = book.session, visit.id == ticket else { throw JournalFailure.busy }
+                let draft = try RecordingDraft(store: book.store, day: visit.day)
+                source = draft
+                let destination = draft.input
                 let audio = try AVAudioRecorder(url: destination, settings: [
                     AVFormatIDKey: kAudioFormatMPEG4AAC,
                     AVSampleRateKey: 44100,
@@ -930,10 +948,9 @@ struct RecordSheet: View {
                 recorder = audio
             }
             guard recorder?.record() == true else { throw CocoaError(.fileWriteUnknown) }
-            if start == nil {
-                let time = Date()
+            if start == nil, let time = source?.began {
                 start = time
-                began(time)
+                book.markStart(anchor.passageID, at: time)
             }
             recording = true
         } catch {
@@ -949,26 +966,41 @@ struct RecordSheet: View {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    // Commit in bounded chunks before the scene can be suspended.
+    // Register the write before returning from the notification even if
+    // this sheet is about to disappear. Only the recorder stops here.
     private func finish(discard: Bool = false) {
-        guard let url else { return }
+        guard let source, !saving else { return }
         if recording { pause() }
         recorder?.stop()
         recorder = nil
-        if !discard, let start, elapsed >= 0.1 {
-            let file = MediaFile(name: "录音.m4a", duration: elapsed, waveform: levels.peaks)
-            do {
-                try vault.commitTemporary(url, as: file)
-                self.url = nil
-                insert(file, start)
-                dismiss()
-            } catch {
-                message = "保存未完成，请重新点按完成。"
-            }
-        } else {
-            self.url = nil
-            vault.discardTemporary(url)
+        guard !discard, start != nil, elapsed >= 0.1 else {
+            self.source = nil
+            if let clip { book.discardRecording(clip) }
+            else { source.discard() }
             if !discard { dismiss() }
+            return
+        }
+        let draft = clip ?? Notebook.Recording(source: source,
+            file: source.file(duration: elapsed, waveform: levels.peaks), anchor: anchor, ticket: ticket)
+        clip = draft
+        retryOnReturn = false
+        do {
+            let task = try book.saveRecording(draft)
+            saving = true
+            Task {
+                do {
+                    let tail = try await task.value
+                    self.source = nil
+                    inserted(tail)
+                    dismiss()
+                } catch {
+                    saving = false
+                    if !active || vault.session.locked { retryOnReturn = true }
+                    else { message = "保存未完成，请重新点按完成。" }
+                }
+            }
+        } catch {
+            message = "保存未完成，请重新点按完成。"
         }
     }
 }

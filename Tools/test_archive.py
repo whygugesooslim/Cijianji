@@ -2,7 +2,6 @@
 import base64
 import json
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 import unittest
@@ -11,7 +10,7 @@ from unpack_diary import InvalidTag, block_text, extension as media_extension, l
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ("Domain/Journal", "Domain/Content", "Privacy/DiaryBackup", "Privacy/DiaryCipher",
-           "Storage/MediaVault", "Storage/MediaCipher", "Storage/VaultSession")
+           "Storage/MediaVault", "Storage/MediaCipher", "Storage/VaultSession", "Transfer/TransferFile")
 
 WRITER = r"""
 import Foundation
@@ -29,6 +28,9 @@ import CryptoKit
         let first=Passage(beganAt:t,offsetSeconds:28800,city:"样本城市",place:"书桌",blocks:[DiaryBlock(text:"大字与小字",legacyRTF:Data(repeating:61,count:820000)),photoBlock,DiaryBlock(kind:.drawing,assets:[sketch])])
         var a=JournalEntry(day:Day("2026-12-01")!,passages:[first],removals:[UUID():t])
         a.seal(at:t.addingTimeInterval(200))
+        var secondary=JournalEntry(day:a.day,removals:[UUID():t])
+        secondary.seal(at:t.addingTimeInterval(220))
+        a=a.merging(secondary)
         a.late=[Passage(beganAt:t.addingTimeInterval(300),blocks:[DiaryBlock(kind:.audio,assets:[clip])])]
         let rich=DiaryBlock(text:"窗外",legacyRTF:Data(#"{\rtf1\ansi\pard\fs38\b\uc0\u31383 \u22806 }"#.utf8))
         let styled=DiaryBlock(text:"晨光\n🌙雨 e\u{301} 晚风",styles:[
@@ -50,12 +52,6 @@ import CryptoKit
 """
 
 
-def extension(path, name):
-    # Include the real shared methods without linking the iOS UI, SQLCipher or CloudKit.
-    text = (ROOT / "Diary" / path).read_text(encoding="utf-8")
-    return re.search(r"(?ms)^extension " + name + r" \{.*?^\}", text)[0]
-
-
 class Interop(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -63,8 +59,7 @@ class Interop(unittest.TestCase):
         cls.addClassCleanup(scratch.cleanup)
         cls.root = Path(scratch.name)
         writer = cls.root / "Writer.swift"
-        writer.write_text(WRITER + extension("Transfer/Transfers.swift", "Progress") + "\n"
-                          + extension("Storage/Synchronization.swift", "JournalEntry"), encoding="utf-8")
+        writer.write_text(WRITER, encoding="utf-8")
         exe = cls.root / "write"
         files = [ROOT / "Diary" / (name + ".swift") for name in SOURCES]
         sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
@@ -83,7 +78,7 @@ class Interop(unittest.TestCase):
         self.assertEqual(b["passages"][0]["localTime"], "2026-12-02")
         self.assertTrue(a["manualSeal"])
         self.assertFalse(b["manualSeal"])
-        self.assertTrue({"fixedIDs", "removals", "restored"}.isdisjoint(a))
+        self.assertTrue({"fixedIDs", "fixedAt", "removals", "restored"}.isdisjoint(a))
         self.assertEqual(base64.b64decode(p["blocks"][0]["rtf"]), b"=" * 820000)
         self.assertEqual(p["blocks"][1], b["passages"][0]["blocks"][0])
         md = (out / "2026-12-01.md").read_text(encoding="utf-8")
@@ -172,8 +167,12 @@ class Interop(unittest.TestCase):
 
     def test_invalid_entry_metadata(self):
         entry = dict(day="2026-12-01", passages=[], late=[], removals=[])
+        item = "0D2F2344-A2C4-41D1-89FD-9FB2187526D7"
         for change in [dict(day="2026-02-30"), dict(day="../../other"), dict(removals=[1]),
-                       dict(restored=["invalid", 1]), dict(fixedIDs=["bad"]), dict(late=[{}])]:
+                       dict(restored=["invalid", 1]), dict(fixedIDs=["bad"]), dict(fixedAt=[1]),
+                       dict(fixedAt=[], sealedAt=10), dict(late=[{}]),
+                       dict(fixedIDs=[], fixedAt=[item, 20], sealedAt=10),
+                       dict(fixedIDs=[item], fixedAt=[item, 9], sealedAt=10)]:
             with self.assertRaises(ValueError):
                 render({**entry, **change}, {})
 

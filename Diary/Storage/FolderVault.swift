@@ -1,0 +1,224 @@
+import Foundation
+import CryptoKit
+
+enum FolderFailure: LocalizedError {
+    case access, occupied, changedFolder, invalidObject, invalidSecret, exists, waiting, unavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .access: "暂时无法访问同步文件夹。请检查文件服务，或重新选择原文件夹。"
+        case .occupied: "请选择新建的空文件夹，或已由此间集设置好的同步文件夹。"
+        case .changedFolder: "文件夹标识已变更，已暂停同步。请重新选择原文件夹。"
+        case .invalidObject: "文件未通过校验，已暂停同步。本机原文仍保留。"
+        case .invalidSecret: "同步恢复密钥与此文件夹不符，请核对后重试。"
+        case .exists: "文件夹已由另一台设备设置，请重新选择。"
+        case .waiting: "文件还没到齐。待文件服务更新后会再同步。"
+        case .unavailable: "暂时无法完成同步，待传内容仍保留在本机。"
+        }
+    }
+}
+
+typealias SyncResults<Value> = [String: Result<Value, Error>]
+
+struct SyncInventory: Sendable {
+    let pages: Set<String>
+    let originals: Set<String>
+}
+
+/// Each immutable page is the unit of publication and restart. Media is addressed separately.
+protocol SyncRepository: Actor {
+    func verify(_ cipher: SyncCipher) async throws
+    func inventory() async throws -> SyncInventory
+    func readPage(_ id: String) async throws -> [String: Data]
+    func writePage(_ records: [String: Data]) async throws -> String
+    func saveMedia(_ files: [String: SyncAsset]) async throws -> SyncResults<Void>
+    func fetchMedia(_ ids: [String: UInt64]) async throws -> SyncResults<SyncAsset>
+}
+
+struct FolderSelection: Sendable {
+    let link: FolderLink
+    let folderID: String
+    let verifier: Data?
+}
+
+/// Only opaque, encrypted snapshots and encrypted originals cross the folder boundary.
+/// No shared database, mutable global manifest, timestamps, or per-device paths.
+actor FolderVault: SyncRepository {
+    private struct Marker: Codable {
+        let version: Int
+        let id: String
+        let verifier: Data
+    }
+
+    private static let marker = "Cijian.sync"
+    private static let pageLimit = 64 << 20
+    private let access: FolderAccess
+    private let markerData: Data
+    private let identity: Marker
+    nonisolated let link: FolderLink
+
+    private init(_ access: FolderAccess) throws {
+        self.access = access
+        link = access.link
+        let (data, marker) = try Self.readMarker(access)
+        markerData = data
+        identity = marker
+    }
+
+    @concurrent static func inspect(_ url: URL) async throws -> FolderSelection {
+        let access = try FolderAccess(url)
+        let names = try access.names()
+        if names.isEmpty {
+            return FolderSelection(link: access.link, folderID: UUID().uuidString, verifier: nil)
+        }
+        guard names.contains(marker) else { throw FolderFailure.occupied }
+        let (_, identity) = try readMarker(access)
+        return FolderSelection(link: access.link, folderID: identity.id, verifier: identity.verifier)
+    }
+
+    @concurrent static func connect(_ choice: FolderSelection, cipher: SyncCipher) async throws -> FolderLink {
+        guard choice.folderID == cipher.folderID else { throw FolderFailure.changedFolder }
+        let access = try FolderAccess(resolving: choice.link)
+        if choice.verifier == nil {
+            let header = Marker(version: 1, id: choice.folderID, verifier: try cipher.verifier())
+            let data = try JSONEncoder().encode(header)
+            do {
+                try access.publish(marker, marker: marker, expected: nil) { url in
+                    try data.write(to: url, options: .withoutOverwriting)
+                }
+            } catch FolderFailure.occupied {
+                // Our previous attempt may have published the marker just before
+                // suspension. Never replace it or accept a different folder.
+                guard let (_, current) = try? readMarker(access), current.id == choice.folderID
+                else { throw FolderFailure.occupied }
+                try cipher.confirm(current.verifier)
+                return access.link
+            }
+        }
+        let (_, current) = try readMarker(access)
+        guard current.id == choice.folderID, choice.verifier == nil || choice.verifier == current.verifier else {
+            throw FolderFailure.changedFolder
+        }
+        try cipher.confirm(current.verifier)
+        return access.link
+    }
+
+    @concurrent static func open(_ link: FolderLink) async throws -> FolderVault {
+        try FolderVault(FolderAccess(resolving: link))
+    }
+
+    private static func readMarker(_ access: FolderAccess) throws -> (Data, Marker) {
+        do {
+            let data = try access.read(marker, limit: 4096) { try Data(contentsOf: $0) }
+            guard let item = try? JSONDecoder().decode(Marker.self, from: data),
+                  item.version == 1, UUID(uuidString: item.id)?.uuidString == item.id, !item.verifier.isEmpty
+            else { throw FolderFailure.invalidObject }
+            return (data, item)
+        } catch CocoaError.fileReadNoSuchFile { throw FolderFailure.changedFolder }
+    }
+
+    func verify(_ cipher: SyncCipher) throws {
+        guard identity.id == cipher.folderID, try Self.readMarker(access).0 == markerData else {
+            throw FolderFailure.changedFolder
+        }
+        try cipher.confirm(identity.verifier)
+    }
+
+    private static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func hex(_ id: String) -> Bool {
+        id.utf8.count == 64 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    private static func validate(_ entries: [String: Data]) throws {
+        guard (1...32).contains(entries.count), entries.keys.allSatisfy({
+            $0.hasPrefix("entry-") && hex(String($0.dropFirst(6)))
+        }) else { throw FolderFailure.invalidObject }
+    }
+
+    func inventory() throws -> SyncInventory {
+        let names = try access.names()
+        guard names.contains(Self.marker) else { throw FolderFailure.changedFolder }
+        var pages = Set<String>()
+        var originals = Set<String>()
+        for name in names {
+            if name.hasPrefix("media-"), name.hasSuffix(".cij") {
+                originals.insert(String(name.dropLast(4)))
+            }
+            guard name.hasPrefix("page-") else { continue }
+            let id = String(name.dropFirst(5).dropLast(4))
+            guard name.hasSuffix(".cij"), Self.hex(id) else { throw FolderFailure.invalidObject }
+            pages.insert(id)
+        }
+        return SyncInventory(pages: pages, originals: originals)
+    }
+
+    func readPage(_ id: String) throws -> [String: Data] {
+        guard Self.hex(id) else { throw FolderFailure.invalidObject }
+        return try access.read("page-\(id).cij", limit: UInt64(Self.pageLimit)) { url in
+            let data = try Data(contentsOf: url)
+            guard Self.digest(data) == id else { throw FolderFailure.invalidObject }
+            let entries = try PropertyListDecoder().decode([String: Data].self, from: data)
+            try Self.validate(entries)
+            return entries
+        }
+    }
+
+    func writePage(_ records: [String: Data]) throws -> String {
+        try Self.validate(records)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let data = try encoder.encode(records)
+        guard data.count <= Self.pageLimit else { throw FolderFailure.invalidObject }
+        let id = Self.digest(data)
+        do {
+            try access.publish("page-\(id).cij", marker: Self.marker, expected: markerData) { url in
+                try data.write(to: url, options: .withoutOverwriting)
+            }
+        } catch FolderFailure.exists {
+            guard try readPage(id) == records else { throw FolderFailure.invalidObject }
+        }
+        return id
+    }
+
+    private static func mediaName(_ id: String) throws -> String {
+        let value = String(id.dropFirst(6))
+        guard id.hasPrefix("media-"), UUID(uuidString: value)?.uuidString == value else {
+            throw FolderFailure.invalidObject
+        }
+        return id + ".cij"
+    }
+
+    func saveMedia(_ files: [String: SyncAsset]) throws -> SyncResults<Void> {
+        var results = SyncResults<Void>()
+        for (id, asset) in files {
+            try Task.checkCancellation()
+            let name = try Self.mediaName(id)
+            results[id] = Result {
+                try access.publish(name, marker: Self.marker, expected: markerData) { temp in
+                    try FileManager.default.copyItem(at: asset.url, to: temp)
+                }
+            }
+        }
+        return results
+    }
+
+    func fetchMedia(_ ids: [String: UInt64]) throws -> SyncResults<SyncAsset> {
+        var results = SyncResults<SyncAsset>()
+        for (id, bytes) in ids {
+            try Task.checkCancellation()
+            let name = try Self.mediaName(id)
+            results[id] = Result {
+                do {
+                    return try access.read(name, limit: bytes) { url in
+                        guard try FileFrames.regularSize(url) == bytes else { throw FolderFailure.invalidObject }
+                        return try SyncAsset(copying: url)
+                    }
+                } catch CocoaError.fileReadNoSuchFile { throw FolderFailure.waiting }
+            }
+        }
+        return results
+    }
+}

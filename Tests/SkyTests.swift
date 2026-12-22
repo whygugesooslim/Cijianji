@@ -136,7 +136,7 @@ final class SkyTests: XCTestCase {
             XCTAssertEqual(labels.compactMap(\.text), level == .home ? [] : level == .month ? ["2026", "十二月"] : ["2026"])
             let (id, spoken) = switch level {
             case .home: ("sky.day.2026-12-31", "阅读" + book.entries[0].spoken)
-            case .month: ("sky.locate.2026-12-31", "定位到" + book.entries[0].spoken)
+            case .month: ("sky.locate.2026-12-31", "阅读" + book.entries[0].spoken)
             case .year: ("sky.period.2026-12", "查看12月")
             }
             let action = controls.accessibilityElements?.compactMap { $0 as? UIAccessibilityElement }
@@ -494,6 +494,41 @@ final class SkyTests: XCTestCase {
         XCTAssertLessThan(writing.scale, 1.43)
     }
 
+    func testDistantLandingCanFinishWhenAPanOutrunsTheNewWindow() throws {
+        let timeline = SkyTimeline([])
+        let old = try XCTUnwrap(SkyTexture(width: 120, height: 413, span: 100, firstRow: -103) { _ in })
+        for motion in [true, false] {
+            var arrival: (time: CGFloat, origin: CGFloat)?
+            func frame(_ time: CGFloat, scroll: CGFloat, arrived: Bool) -> SkyFrame {
+                var frame = SkyFrame(size: CGSize(width: 402, height: 874), time: time,
+                                     timeline: timeline, scroll: scroll, level: .home,
+                                     zoom: 2, focus: nil, touched: nil, swipe: 0)
+                frame.motion = motion
+                frame.calendarField = arrived ? old : nil
+                return frame
+            }
+            var waiting = frame(1, scroll: 40, arrived: false)
+            XCTAssertFalse(waiting.approachHome(from: 0, bounded: 0.385, arrival: &arrival))
+            XCTAssertEqual(waiting.zoom, 1)
+            XCTAssertEqual(arrival?.origin, 0)
+            var previous: CGFloat = 1
+            for tick in 1...16 {
+                var visible = frame(1 + CGFloat(tick) / 60, scroll: 40.45, arrived: true)
+                XCTAssertTrue(visible.approachHome(from: 40.45, bounded: 40.385, arrival: &arrival))
+                XCTAssertEqual(visible.scroll, 40.385, accuracy: 0.0001)
+                XCTAssertGreaterThanOrEqual(visible.zoom, previous)
+                previous = visible.zoom
+                if !motion { XCTAssertNil(arrival) }
+                if arrival == nil { break }
+            }
+            XCTAssertNil(arrival)
+            XCTAssertEqual(previous, 2)
+            var next = frame(2, scroll: 40.45, arrived: false)
+            XCTAssertTrue(next.approachHome(from: 40.45, bounded: 40.45, arrival: &arrival))
+            XCTAssertEqual(next.zoom, 2)
+        }
+    }
+
     func testZoomCoversAllEdgesWhileWaitingForMoreRows() throws {
         let timeline = SkyTimeline([])
         let field = try XCTUnwrap(SkyTexture(width: 120, height: 413, span: 100, firstRow: -103) { _ in })
@@ -707,6 +742,64 @@ final class SkyTests: XCTestCase {
         let stopped = Progress(totalUnitCount: 1)
         stopped.cancel()
         XCTAssertNil(SkyArt(theme: .nebula, progress: stopped))
+    }
+
+    @MainActor func testSkyHandlesBackgroundPowerNotificationsAndPausesLayouts() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let camera = SkyCache.camera
+        let art = try XCTUnwrap(SkyArt(theme: .whiteNebula))
+        SkyCache.keep(art)
+        defer { SkyCache.camera = camera; SkyCache.trim(background: true) }
+        let content = DiarySky(days: [], focus: nil, theme: .whiteNebula, cloudHours: nil,
+                              limited: false, previewing: true, fingerGlow: false, visit: 0,
+                              painted: { _ in }, onCompose: {}, bookmark: nil, onVisible: { _ in },
+                              onRead: { _, _ in }, cancelRead: {}, onPanel: { _ in }, onRandom: {},
+                              onRevisit: nil, restoreMenu: false)
+        let sky = SkySurface(content)
+        sky.frame = CGRect(x: 0, y: 0, width: 320, height: 640)
+        window.addSubview(sky)
+        defer { sky.stop(); sky.removeFromSuperview() }
+        sky.apply(content, enabled: true, foreground: true, motion: false)
+        await Task.detached {
+            NotificationCenter.default.post(name: .NSProcessInfoPowerStateDidChange, object: nil)
+            NotificationCenter.default.post(name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
+        }.value
+        await Task.yield()
+        SkyCache.camera.scroll = -100
+        sky.apply(content, enabled: true, foreground: false, motion: true)
+        sky.setNeedsLayout()
+        sky.layoutIfNeeded()
+        sky.advance(1)
+        XCTAssertEqual(SkyCache.camera.scroll, -100)
+        XCTAssertFalse(sky.isUserInteractionEnabled)
+        sky.apply(content, enabled: false, foreground: true, motion: false)
+        XCTAssertEqual(SkyCache.camera.scroll, 0)
+        XCTAssertFalse(sky.isUserInteractionEnabled)
+        sky.apply(content, enabled: true, foreground: true, motion: false)
+        XCTAssertTrue(sky.isUserInteractionEnabled)
+    }
+
+    @MainActor func testLeavingBackdropDoesNotCancelSharedSky() async throws {
+        SkyCache.trim(background: true)
+        defer { SkyCache.trim(background: true) }
+        let position: CGFloat = -13
+        let backdrop = Task.immediate { await SkyCache.load(.whiteNebula, at: position) }
+        let home = Task.immediate { await SkyCache.load(.whiteNebula, at: position) }
+        backdrop.cancel()
+        let value = await home.value
+        let selected = try XCTUnwrap(value)
+        let abandoned = await backdrop.value
+        XCTAssertNil(abandoned)
+        XCTAssertTrue(SkyCache.ready(.whiteNebula, at: position) === selected)
+        let first = Task.immediate { await SkyCache.load(.whiteNebula, at: -18, advance: true) }
+        let join = Task.immediate { await SkyCache.load(.whiteNebula, at: -18) }
+        join.cancel()
+        SkyCache.trim(background: false)
+        let other = await first.value
+        let cancelled = await join.value
+        XCTAssertEqual(other?.field.bounded(-18), -18)
+        XCTAssertNil(cancelled)
     }
 
     @MainActor func testPressureKeepsSelectedSkyAndDistantLanding() async throws {

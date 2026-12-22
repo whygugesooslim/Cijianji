@@ -31,6 +31,7 @@ final class SkyRenderer {
     private let overview = CALayer()
     private let lettering: SkyCalendarInk
     private var globes: [CALayer] = []
+    private weak var lifted: CALayer?
     private var count = 0
     private var beacons: [Int: Beacon] = [:]
     private var prepared: [Int: SkyBeaconPaint] = [:]
@@ -84,6 +85,68 @@ final class SkyRenderer {
                               tx: (layer.bounds.midX - x) * (scale - 1),
                               ty: (layer.bounds.midY - y) * (scale - 1)))
         CATransaction.commit()
+    }
+
+    // The selected light stays at its painted centre. Clear the old lettering
+    // first so it never competes with the incoming reader's date or body.
+    static let dayOpening: TimeInterval = 0.96
+    static let quietOpening: TimeInterval = 0.16
+    static let pageReturn: TimeInterval = 0.38
+    static let labelExit = 0.24
+    static let inkExit = 0.44
+
+    // Start with the tap. This animates just the existing sprite while a cold
+    // reader lays out. A cancelled or failed read settles naturally in place.
+    func liftDay(_ spot: SkySpot) {
+        guard let tile = globes.prefix(count).first(where: { spot.distance(to: $0.position) < 1 }) else { return }
+        cancelLift()
+        lifted = tile
+        let size = tile.bounds.size
+        let lift = CAKeyframeAnimation(keyPath: "bounds.size")
+        lift.values = [size, CGSize(width: size.width * 1.25, height: size.height * 1.25), size]
+        lift.keyTimes = [0, 0.52, 1]
+        lift.duration = Self.dayOpening
+        lift.timingFunctions = [CAMediaTimingFunction(controlPoints: 0.25, 0.2, 0.48, 1),
+                                CAMediaTimingFunction(name: .easeInEaseOut)]
+        tile.add(lift, forKey: "liftDay")
+    }
+
+    func cancelLift() {
+        lifted?.removeAnimation(forKey: "liftDay")
+        lifted = nil
+    }
+
+    func openDay(_ spot: SkySpot, controls: CALayer, motion: Bool) {
+        guard layer.bounds.width > 0, layer.bounds.height > 0 else { return }
+        if motion {
+            let pivot = CGPoint(x: spot.center.x / layer.bounds.width, y: spot.center.y / layer.bounds.height)
+            approachPage(at: pivot, motion: true)
+        }
+
+        func dissolve(_ tile: CALayer, by fraction: Double) {
+            let fade = CAKeyframeAnimation(keyPath: "opacity")
+            fade.duration = motion ? Self.dayOpening : Self.quietOpening
+            fade.values = [tile.opacity, 0, 0]
+            fade.keyTimes = [0, NSNumber(value: fraction), 1]
+            fade.timingFunctions = [CAMediaTimingFunction(name: .easeInEaseOut), CAMediaTimingFunction(name: .linear)]
+            tile.add(fade, forKey: "openDay")
+        }
+        dissolve(controls, by: Self.labelExit)
+        dissolve(lettering.layer, by: Self.labelExit)
+        for tile in globes.prefix(count) {
+            dissolve(tile, by: motion && spot.distance(to: tile.position) < 1 ? 0.64 : 0.30)
+        }
+    }
+
+    func returnToMonth(controls: CALayer) {
+        // Paper and sky dissolve together. Let the two headers and close
+        // buttons take turns within that same transition.
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        fade.duration = Self.pageReturn
+        fade.values = [0, 0, 1]
+        fade.keyTimes = [0, NSNumber(value: Self.inkExit), 1]
+        controls.add(fade, forKey: "returnToMonth")
+        lettering.layer.add(fade, forKey: "returnToMonth")
     }
 
     deinit { preparation?.cancel() }

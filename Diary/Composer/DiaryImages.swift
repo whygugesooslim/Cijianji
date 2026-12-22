@@ -488,6 +488,21 @@ enum DiaryImages {
         }
     }
 
+    // A floating-point extended space cannot back our 8-bit tile. Keep
+    // the source primaries and transfer curve (including linear P3) while
+    // converting only the requested pixels into a standard-range surface.
+    static func regionContext(width: Int, height: Int, source: CGColorSpace?) -> CGContext? {
+        func context(_ space: CGColorSpace) -> CGContext? {
+            CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        }
+        if let source, source.model == .rgb {
+            let output = CGColorSpaceUsesExtendedRange(source) ? CGColorSpaceCreateCopyWithStandardRange(source) : source
+            if let tile = context(output) { return tile }
+        }
+        return CGColorSpace(name: CGColorSpace.sRGB).flatMap(context)
+    }
+
     @concurrent static func loadRegion(_ file: MediaFile, in vault: MediaVault,
                            normalizedRect: CGRect, maxPixels: Int) async throws -> CGImage {
         let clamped = normalizedRect.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
@@ -530,12 +545,7 @@ enum DiaryImages {
                 let scale = min(1, CGFloat(max(1, maxPixels)) / max(orientedW, orientedH))
                 let outW = max(1, Int((orientedW * scale).rounded()))
                 let outH = max(1, Int((orientedH * scale).rounded()))
-                let rgb = slice.colorSpace?.model == .rgb ? slice.colorSpace : nil
-                guard let space = rgb ?? CGColorSpace(name: CGColorSpace.sRGB),
-                      let ctx = CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8,
-                                          bytesPerRow: 0, space: space,
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-                else { return nil }
+                guard let ctx = regionContext(width: outW, height: outH, source: slice.colorSpace) else { return nil }
                 ctx.interpolationQuality = .high
                 applyOrientationTransform(orientation, width: CGFloat(outW), height: CGFloat(outH), in: ctx)
                 let sx = CGFloat(orientation >= 5 ? outH : outW) / rawRect.width

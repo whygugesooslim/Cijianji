@@ -3,7 +3,7 @@ import SwiftUI
 enum HomePanel { case themes(ScenePortraits), settings, search(SkyBookmark?, returningTo: Day? = nil) }
 
 private enum Destination: Hashable {
-    case settings, fonts, lock, backup, repair, export, storage(LibraryUsage)
+    case settings, fonts, lock, folder, backup, repair, export, storage(LibraryUsage)
 }
 
 extension EnvironmentValues {
@@ -257,7 +257,7 @@ private struct ThemePanel: View {
     private var measurement: Destination? {
         guard path.isEmpty, !lock.covered || (book.store.writing != nil && !lock.concealed) else { return nil }
         guard !limited else { return nil }
-        let candidates: [Destination] = inSettings ? (book.store.writing == nil ? [.lock, .fonts, .backup, .export, .storage(LibraryUsage())] : [.fonts]) : [.settings]
+        let candidates: [Destination] = inSettings ? (book.store.writing == nil ? [.lock, .fonts, .folder, .backup, .export, .storage(LibraryUsage())] : [.fonts]) : [.settings]
         return candidates.first { initialSizes[$0] == nil }
     }
 
@@ -322,6 +322,7 @@ private struct ThemePanel: View {
         .onChange(of: typeSize) { initialSizes.removeAll() }
         .onChange(of: lock.enabled) { initialSizes[.lock] = nil; initialSizes[.backup] = nil }
         .onChange(of: lock.hasRecoveryKey) { initialSizes[.backup] = nil }
+        .onChange(of: book.sync.link) { initialSizes[.folder] = nil }
         .onChange(of: book.days.isEmpty) { initialSizes[.export] = nil }
     }
 
@@ -380,6 +381,7 @@ private struct ThemePanel: View {
             case .repair: BackupPanel(book: book, repaired: { repairedUsage = $0 })
             case .fonts: FontPanel()
             case .lock: LockSettingsView()
+            case .folder: FolderSyncPanel(book: book)
             case .backup: BackupPanel(book: book)
             case .export: ExportPanel(book: book)
             }
@@ -477,34 +479,14 @@ private struct SettingsPanel: View {
                     Button("解锁日记设置") { lock.requestReview(.settings) }
                         .accessibilityIdentifier("settings.unlock")
                 } footer: {
-                    Text("解锁后可管理应用锁、备份与本机储存空间。")
+                    Text("解锁后可管理应用锁、同步、备份与本机储存空间。")
                 }
             } else {
                 Section {
-                    Toggle("iCloud 加密同步", isOn: Binding(get: { book.sync.enabled }, set: { state in
-                        guard let id = book.sync.account else { return }
-                        Task {
-                            await book.sync.choose(state, for: id)
-                            if state { await book.updateCloud(manual: true) }
-                        }
-                    }))
-                    .disabled(book.sync.account == nil || book.sync.running || book.sync.invitation != nil)
-                    if book.sync.enabled {
-                        Button { Task { await book.updateCloud(manual: true) } } label: {
-                            HStack {
-                                Text("现在同步")
-                                Spacer()
-                                if book.sync.running { ProgressView() }
-                            }
-                        }
-                        .disabled(book.sync.running)
+                    NavigationLink(value: Destination.folder) {
+                        LabeledContent("文件夹同步", value: book.sync.enabled ? "已开启" : "关闭")
                     }
-                } footer: {
-                    if book.sync.invitation != nil { Text("请先回到首页确认当前 iCloud 账号。") }
-                    else if let message = book.sync.message { Text(message) }
-                    if book.sync.limited && book.sync.enabled { Text("已暂停自动同步，仍可点按“现在同步”。") }
-                }
-                Section {
+                    .accessibilityIdentifier("settings.folder")
                     NavigationLink("加密备份与恢复", value: Destination.backup)
                         .accessibilityIdentifier("settings.backup")
                     NavigationLink("导出日记", value: Destination.export)

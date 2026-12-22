@@ -1,3 +1,4 @@
+import CryptoKit
 import SQLCipher
 import XCTest
 @testable import Diary
@@ -403,6 +404,59 @@ final class JournalTests: XCTestCase {
         XCTAssertEqual(original, sealed)
     }
 
+    func testAbandonedOpeningAfterMidnightCannotSealNextDay() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let last = Sample.time("2026-05-02T23:59:50Z")
+        let later = last + 15
+        let previous = Day(last - 86400, zone: .gmt)
+        let today = Day(later, zone: .gmt)
+        let original = Sample.note("昨天", at: last - 86400)
+        let note = Sample.note("今天", at: later)
+        do {
+            let store = try JournalStore(folder: root)
+            try await Sample.write(store, [original], at: last - 86400)
+            let opening = try await store.begin(previous, at: last, zone: .gmt)
+            try await store.settle(at: later, zone: .gmt)
+            try await store.abandonOpening(opening)
+            let old = try await store.entry(previous)
+            XCTAssertEqual(old?.passages, [original])
+            XCTAssertNotNil(old?.sealedAt)
+            let next = try await store.begin(today, at: later, zone: .gmt)
+            try await store.abandonOpening(opening) // A late cancellation must not affect the new ticket.
+            let draft = try await store.save([note], in: next, revision: 1, mode: .draft, at: later, zone: .gmt)
+            XCTAssertNil(draft.sealedAt)
+            let saved = try await store.save([note], in: next, revision: 2, mode: .finish, at: later, zone: .gmt)
+            XCTAssertNil(saved.sealedAt)
+        }
+        let reopened = try JournalStore(folder: root)
+        let editable = try await reopened.begin(today, at: later, zone: .gmt)
+        XCTAssertEqual(editable.entry.passages, [note])
+        _ = try await reopened.move(note.id, in: editable, at: later, zone: .gmt)
+        try await reopened.remove(editable, at: later, zone: .gmt)
+    }
+
+    func testInterruptedClosingRetriesOnlyOriginalDayAfterUnlock() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let access = VaultSession()
+        let store = try JournalStore(folder: root, access: access)
+        let last = Sample.time("2026-05-02T23:59:50Z")
+        let old = try await Sample.write(store, [Sample.note("原稿", at: last - 86400)], at: last - 86400)
+        let ticket = try await store.begin(old.day, at: last, zone: .gmt)
+        try await store.settle(at: last + 15, zone: .gmt)
+        access.lock()
+        do { try await store.abandonOpening(ticket); XCTFail() } catch JournalFailure.storage { }
+        access.activate(nil)
+        let west = try XCTUnwrap(TimeZone(secondsFromGMT: -3600))
+        do { _ = try await store.begin(old.day, at: last + 15, zone: west); XCTFail() } catch JournalFailure.sealed {}
+        let entry = try await store.entry(old.day)
+        XCTAssertEqual(entry?.passages, old.passages)
+        XCTAssertEqual(entry?.sealedAt, last + 15)
+        let new = try await Sample.write(store, [Sample.note("稍后", at: last)], at: last)
+        XCTAssertNil(new.sealedAt)
+    }
+
     func testYesterdayAcrossMidnightOnlyLiveSessionMayFinish() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -592,19 +646,29 @@ final class JournalTests: XCTestCase {
         book.replace(parts)
         book.preserveDraft()
         await Task.yield()
-        let audio = MediaFile(name: "声音.m4a", duration: 3)
+        let source = try RecordingDraft(store: store, day: day)
+        let audio = source.file(duration: 3)
+        let input = source.input
+        let bytes = Data(repeating: 42, count: 4137)
+        try bytes.write(to: input, options: .completeFileProtection)
+        let point = InsertionPoint(passageID: parts[0].id, blockID: parts[0].blocks[0].id, offset: 2)
+        let clip = Notebook.Recording(source: source, file: audio, anchor: point,
+                                      ticket: try XCTUnwrap(book.session?.id))
+        let write = try book.saveRecording(clip)
+        let duplicate = try book.saveRecording(clip)
+        book.preserveDraft()
+        book.preserveDraft()
+        await book.flush()
+        let first = try await write.value, second = try await duplicate.value
+        XCTAssertEqual(first, second)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: input.path))
+        XCTAssertEqual(try store.media.load(audio), bytes)
         parts = book.passages
-        parts[0].blocks.append(DiaryBlock(kind: .audio, assets: [audio]))
-        book.replace(parts)
-        book.preserveDraft()
-        book.preserveDraft()
-        for _ in 0..<20 {
-            if try await store.entry(day)?.media == [audio] { break }
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        XCTAssertEqual(parts[0].blocks.last?.id, first)
         let draft = try await store.entry(day)
         XCTAssertEqual(draft?.passages.first?.plainText, "街边")
         XCTAssertEqual(draft?.media, [audio])
+        XCTAssertTrue(try RecordingDraft.pending(in: root).isEmpty)
         XCTAssertTrue(book.writing)
         XCTAssertNil(book.notice)
         parts[0].blocks[0].text += "的风"
@@ -612,6 +676,120 @@ final class JournalTests: XCTestCase {
         try await book.finish()
         XCTAssertEqual(book.page?.passages.first?.plainText, "街边的风")
         XCTAssertEqual(book.page?.media, [audio])
+    }
+
+    func testLockedRecordingRetainsProtectedInputAndCommitsOnceBeforeReview() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = SymmetricKey(size: .bits256)
+        let access = VaultSession(key)
+        let store = try JournalStore(folder: root, access: access)
+        let book = Notebook(store: store, locate: false)
+        try await book.start()
+        let ticket = try XCTUnwrap(book.session)
+        let part = try XCTUnwrap(book.passages.first)
+        let anchor = InsertionPoint(passageID: part.id, blockID: part.blocks[0].id, offset: 0)
+        let began = Date().addingTimeInterval(-1_800)
+        let source = try RecordingDraft(store: store, day: ticket.day, began: began, zone: .gmt)
+        let input = source.input
+        let audio = source.file(duration: 1_800)
+        let bytes = Data(repeating: 143, count: 2 * FileFrames.chunk + 157)
+        try bytes.write(to: input, options: .completeFileProtection)
+        book.markStart(part.id, at: began, zone: .gmt)
+        let clip = Notebook.Recording(source: source, file: audio, anchor: anchor, ticket: ticket.id)
+        let other = try RecordingDraft(store: store, day: ticket.day)
+        let cancelled = Notebook.Recording(source: other, file: other.file(duration: 1), anchor: anchor, ticket: ticket.id)
+        try bytes.write(to: other.input, options: .completeFileProtection)
+        let abandoned = try book.saveRecording(cancelled)
+        abandoned.cancel()
+        do { _ = try await abandoned.value; XCTFail("取消后不应发布录音") } catch is CancellationError {}
+        book.discardRecording(cancelled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: other.folder.path))
+        XCTAssertFalse(book.hasContent)
+        let operation = try book.saveRecording(clip)
+        access.lock()
+        await store.closeIfLocked()
+        do { _ = try await operation.value; XCTFail("锁定期间不能发布录音") } catch {}
+        await book.flush()
+        XCTAssertFalse(book.hasContent)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: input.path))
+        let staged = source.folder.appending(path: audio.fileName)
+        XCTAssertEqual(try FileFrames.regularSize(staged), try FileFrames.encryptedSize(UInt64(bytes.count)))
+        XCTAssertFalse(store.media.hasActiveWrites)
+        XCTAssertEqual(try store.media.storedFiles(includingPartial: true), [])
+        access.activate(key)
+        try await store.resume()
+        try await book.commitBeforeReview()
+        let entry = try await store.entry(ticket.day)
+        XCTAssertEqual(entry?.media, [audio])
+        XCTAssertEqual(entry?.passages.first?.beganAt, began)
+        XCTAssertEqual(entry?.passages.first?.offsetSeconds, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: input.path))
+        XCTAssertEqual(try store.media.load(audio), bytes)
+        XCTAssertEqual(try store.media.storedFiles(includingPartial: true).count, 1)
+        XCTAssertFalse(book.writing)
+        XCTAssertThrowsError(try book.saveRecording(clip))
+    }
+
+    func testRecordingRecoveryAfterLockRelaunchAndPublicationBeforeDraft() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let day = Day(Sample.midday, zone: .gmt)
+        let key = SymmetricKey(size: .bits256)
+        let bytes = Data(repeating: 173, count: FileFrames.chunk + 91)
+        let files: [MediaFile]
+        do {
+            let store = try JournalStore(folder: root, access: VaultSession(key))
+            let source = try RecordingDraft(store: store, day: day, began: Sample.midday, zone: .gmt)
+            let next = try RecordingDraft(store: store, day: day, began: Sample.midday + 10, zone: .gmt)
+            files = [source.file(duration: 8), next.file(duration: 15, waveform: [0.1, 0.5])]
+            try bytes.write(to: source.input)
+            try bytes.write(to: next.input)
+            try await source.commit(files[0], to: store.media)
+            try await store.pruneMedia()
+            store.media.session.lock()
+            await store.closeIfLocked()
+            do { try await next.commit(files[1], to: store.media); XCTFail("锁定时不应发布") } catch {}
+            XCTAssertEqual(try RecordingDraft.pending(in: root).count, 2)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: next.input.path))
+        }
+        let store = try JournalStore(folder: root, access: VaultSession(key))
+        let received = try await store.receiveWriting()
+        let again = try await store.receiveWriting()
+        XCTAssertTrue(received && again)
+        let restored = try await store.entry(day)
+        XCTAssertEqual(restored?.media, files)
+        XCTAssertEqual(restored?.passages.first?.beganAt, Sample.midday)
+        for file in files { XCTAssertEqual(try store.media.load(file), bytes) }
+        XCTAssertTrue(try RecordingDraft.pending(in: root).isEmpty)
+    }
+
+    func testPendingClipKeepsSavedPositionAndIsolatesDamagedReceipts() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root, access: VaultSession(SymmetricKey(size: .bits256)))
+        let day = Day(Sample.midday, zone: .gmt)
+        let staged = try RecordingDraft(store: store, day: day)
+        let audio = staged.file(duration: 2)
+        let bytes = Data(repeating: 76, count: 700)
+        try bytes.write(to: staged.input)
+        try await staged.commit(audio, to: store.media)
+        var note = Sample.note("原处")
+        note.blocks.append(DiaryBlock(kind: .audio, assets: [audio]))
+        let saved = try await Sample.write(store, [note], mode: .seal)
+
+        let other = try RecordingDraft(store: store, day: day)
+        try bytes.write(to: other.input)
+        let info = other.folder.appending(path: other.file(duration: 2).id.uuidString + ".info")
+        try Data([0]).write(to: info)
+        let received = try await store.receiveWriting()
+        XCTAssertFalse(received)
+        let actual = try await store.entry(day)
+        XCTAssertEqual(actual, saved)
+        XCTAssertEqual(try store.media.load(audio), bytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.folder.path))
+        XCTAssertEqual(try Data(contentsOf: other.input), bytes)
+        do { try await store.removeProtection { XCTFail() }; XCTFail() } catch {}
     }
 
     func testLongMediaKeepsStartingOffsetAndCancelledStrokeLeavesNoStamp() async throws {

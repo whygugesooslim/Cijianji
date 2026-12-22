@@ -57,6 +57,29 @@ struct SkyFrame {
         return CGPoint(x: center.x - width * scale * SkyArt.coverage / 2, y: y)
     }
 
+    /// Keep the original month until its new sky arrives. A pan during
+    /// the fade may outrun that sky too. In that case finish on its last
+    /// covered row so the old window can be released for the next paint.
+    mutating func approachHome(from origin: CGFloat, bounded: CGFloat,
+                               arrival: inout (time: CGFloat, origin: CGFloat)?) -> Bool {
+        calendarScroll = arrival?.origin ?? origin
+        guard home > 0 else { return false }
+        if bounded != worldScroll {
+            if calendarField == nil, scroll != origin || arrival != nil {
+                arrival = (time, arrival?.origin ?? origin)
+                zoom = 1
+                return false
+            }
+            scroll = timeline.last + bounded
+        }
+        if let start = arrival {
+            let progress = motion ? max(0, (time - start.time) / 0.21) : 1
+            if progress >= 1 || zoom <= 1 + progress { arrival = nil }
+            else { zoom = 1 + progress }
+        }
+        return true
+    }
+
     /// Share one month anchor across lettering, day lights and their hit regions.
     struct Overview {
         let frame: SkyFrame

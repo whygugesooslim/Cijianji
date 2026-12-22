@@ -12,7 +12,7 @@ final class Notebook {
 
     let store: JournalStore
     let places = Places()
-    let sync: CloudSync
+    let sync: FolderSync
     private(set) var days = [Day]() {
         didSet { updatePastYears() }
     }
@@ -45,6 +45,9 @@ final class Notebook {
     @ObservationIgnored private var saved = 0
     @ObservationIgnored private var autosave: Task<Void, Never>?
     @ObservationIgnored private var savingDraft: Task<Void, Never>?
+    @ObservationIgnored private var pendingRecording: Recording?
+    @ObservationIgnored private var recordingReceipts: [Int: URL] = [:]
+    @ObservationIgnored private var savingRecording: Task<UUID, Error>?
     @ObservationIgnored private var preparingExit = false
     @ObservationIgnored private var protection = UIBackgroundTaskIdentifier.invalid
     @ObservationIgnored private var manuallySet = Set<UUID>()
@@ -59,7 +62,7 @@ final class Notebook {
     init(store: JournalStore, locate: Bool = true) {
         self.store = store
         self.locate = locate
-        sync = CloudSync(store: store)
+        sync = FolderSync(store: store)
     }
 
     var writing: Bool { session != nil }
@@ -385,7 +388,7 @@ final class Notebook {
         do {
             firstScreen = try await preheatFirstScreen(ticket.entry, late: false, priority: 3, editing: true)
         } catch {
-            await store.abandonOpening(ticket)
+            try await store.abandonOpening(ticket)
             if !predictionsPaused {
                 if let page { scheduleNeighborPreload(around: page.day) }
                 else { scheduleHomePreload() }
@@ -488,15 +491,80 @@ final class Notebook {
         replace(next)
     }
 
+    // Keep the original insertion point and protected file across a lock. A
+    // draft flush and a review request can both join the same write.
+    @MainActor final class Recording {
+        let source: RecordingDraft
+        let file: MediaFile
+        let anchor: InsertionPoint
+        let ticket: UUID
+        fileprivate var published = false
+        fileprivate var tail: UUID?
+
+        init(source: RecordingDraft, file: MediaFile, anchor: InsertionPoint, ticket: UUID) {
+            self.source = source
+            self.file = file
+            self.anchor = anchor
+            self.ticket = ticket
+        }
+    }
+
+    func saveRecording(_ clip: Recording) throws -> Task<UUID, Error> {
+        guard session?.id == clip.ticket, !busy,
+              pendingRecording == nil || pendingRecording === clip else { throw JournalFailure.busy }
+        if let savingRecording { return savingRecording }
+        if let tail = clip.tail { return Task { tail } }
+        guard let target = passages.first(where: { $0.id == clip.anchor.passageID }),
+              target.blocks.contains(where: { $0.id == clip.anchor.blockID && $0.kind == .text })
+        else { throw JournalFailure.busy }
+        pendingRecording = clip
+        let task = Task {
+            defer { savingRecording = nil }
+            if !clip.published {
+                try await clip.source.commit(clip.file, to: store.media)
+                clip.published = true
+            }
+            var next = passages
+            let block = DiaryBlock(kind: .audio, assets: [clip.file])
+            guard session?.id == clip.ticket, !busy,
+                  let index = next.firstIndex(where: { $0.id == clip.anchor.passageID }),
+                  let tail = next[index].insert(block, at: clip.anchor, began: clip.source.began)
+            else { throw JournalFailure.busy }
+            replace(next)
+            recordingReceipts[revision] = clip.source.folder
+            clip.tail = tail
+            pendingRecording = nil
+            return tail
+        }
+        savingRecording = task
+        preserveDraft()
+        return task
+    }
+
+    func discardRecording(_ clip: Recording) {
+        guard clip.tail == nil, pendingRecording !== clip || savingRecording == nil else { return }
+        if clip.published { try? FileManager.default.removeItem(at: store.media.url(for: clip.file)) }
+        clip.source.discard()
+        if pendingRecording === clip { pendingRecording = nil }
+    }
+
+    private func confirmRecordings(through number: Int) {
+        for (revision, folder) in recordingReceipts where revision <= number {
+            try? FileManager.default.removeItem(at: folder)
+            recordingReceipts[revision] = nil
+        }
+    }
+
     // The editor stops accepting changes while the next screen is prepared.
     // Its ticket can still persist the latest revision if we leave the app.
     private var canSaveDraft: Bool { !busy || preparingExit }
 
     func preserveDraft() {
-        guard writing, canSaveDraft, saved < revision else { return }
+        guard writing, canSaveDraft, saved < revision || savingRecording != nil else { return }
         autosave?.cancel()
         guard protection == .invalid else { return }
         protection = UIApplication.shared.beginBackgroundTask(withName: "保存落笔") { [weak self] in
+            self?.savingRecording?.cancel()
             self?.endProtection()
         }
         Task { await flush() }
@@ -519,12 +587,18 @@ final class Notebook {
 
     private func flushDraft() async {
         defer { savingDraft = nil; endProtection() }
-        while let ticket = session, saved < revision, canSaveDraft {
+        while let ticket = session, canSaveDraft {
+            if let savingRecording {
+                _ = await savingRecording.result
+                continue
+            }
+            guard saved < revision, !store.media.session.locked else { return }
             let number = revision
             do {
                 _ = try await store.save(passages, in: ticket, revision: number, mode: .draft)
                 guard session?.id == ticket.id else { return }
                 saved = max(saved, number)
+                confirmRecordings(through: saved)
             } catch {
                 guard session?.id == ticket.id, !busy else { return }
                 if number != revision { continue }
@@ -537,6 +611,7 @@ final class Notebook {
     // Commit under the cover before switching libraries. A failed final write
     // must leave the live editor in place, even when its autosave was pending.
     func commitBeforeReview() async throws {
+        if let clip = pendingRecording { _ = try await saveRecording(clip).value }
         await savingDraft?.value
         guard !busy, !store.media.hasActiveWrites else { throw JournalFailure.busy }
         cancelRead()
@@ -599,6 +674,7 @@ final class Notebook {
         revision += 1
         _ = try await store.save(passages, in: ticket, revision: revision, mode: .draft)
         saved = revision
+        confirmRecordings(through: saved)
         entryCache.removeAll()
         let result = try await store.move(id, in: ticket)
         page = result
@@ -616,6 +692,7 @@ final class Notebook {
     }
 
     private func leaveEditor(afterSaving entry: JournalEntry? = nil) {
+        confirmRecordings(through: revision)
         if let entry, !hasContent && !entry.isEmpty {
             notice = "已过可删除的日期，保留并封存了最后一次保存的内容。"
         }
@@ -627,7 +704,7 @@ final class Notebook {
     }
 
     func perform(_ operation: @MainActor @escaping () async throws -> Void) {
-        guard !busy else { return }
+        guard !busy, pendingRecording == nil else { return }
         if writing {
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
@@ -640,12 +717,27 @@ final class Notebook {
             busy = false
             if wasWriting {
                 if writing { await flush() }
-                else { await updateCloud() }
+                else { await syncFolder() }
             }
         }
     }
 
-    func updateCloud(manual: Bool = false) async {
+    func watchFolder(_ link: FolderLink) async {
+        do {
+            try await FolderAccess.observe(link) { [weak self] in
+                await self?.folderChanged(link)
+            }
+        } catch {
+            if !Task.isCancelled, sync.link == link { await syncFolder() }
+        }
+    }
+
+    private func folderChanged(_ link: FolderLink) {
+        guard link == sync.link, sync.active, !sync.limited else { return }
+        Task { await syncFolder() }
+    }
+
+    func syncFolder(manual: Bool = false) async {
         guard store.writing == nil, !writing, !busy else { return }
         await sync.update(manual: manual) { [weak self] in
             guard let self, self.sync.active, !self.writing else { return }

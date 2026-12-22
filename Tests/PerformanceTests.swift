@@ -94,7 +94,7 @@ final class PerformanceTests: XCTestCase {
         let emphasis = [TextRun(start: 4, length: 8, tone: .gold, bold: true)]
         let block = DiaryBlock(text: text, styles: emphasis)
         let editor = InkEditor(block: block, passageID: UUID(), editing: true,
-                               requested: false, cursor: InkCursor()) { _ in }
+                               requested: false, cursor: InkCursor()) { _, _ in }
         let coordinator = editor.makeCoordinator()
         let view = InkTextView()
         coordinator.update(editor, view: view)

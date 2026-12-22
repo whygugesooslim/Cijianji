@@ -18,7 +18,7 @@ struct SketchSheet: View {
     @State private var tone = InkTone.ivory
     @State private var erasing = false
     @State private var width: CGFloat = 3
-    @State private var saving = false
+    @State private var saving: Task<Void, Never>?
     @State private var failed = false
 
     var body: some View {
@@ -62,7 +62,8 @@ struct SketchSheet: View {
         .padding(.horizontal, 14).padding(.bottom, 8)
         .background(WritingInk.paper.ignoresSafeArea())
         .onChange(of: beganAt) { _, start in if let start { began(start) } }
-        .disabled(saving)
+        .disabled(saving != nil)
+        .onDisappear { saving?.cancel() }
         .alert("手绘保存未完成，请重试", isPresented: $failed) { Button("好") {} }
     }
 
@@ -77,23 +78,34 @@ struct SketchSheet: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func save() {
-        guard !canvas.drawing.strokes.isEmpty, !canvas.bounds.isEmpty else { return }
-        let time = beganAt ?? Date()
-        // Preserve intentional white space by rendering the entire sheet, not the stroke bounds.
-        let scale = min(3, 2400 / max(canvas.bounds.width, canvas.bounds.height))
-        var bytes: Data?
-        canvas.traitCollection.performAsCurrent {
-            bytes = canvas.drawing.image(from: canvas.bounds, scale: scale).pngData()
+    @concurrent static func png(_ drawing: PKDrawing, bounds: CGRect, traits: UITraitCollection) async throws -> Data {
+        try Task.checkCancellation()
+        return try autoreleasepool {
+            // Use the entire sheet, including its transparent margin and the
+            // canvas's light ink appearance, regardless of the current theme.
+            let scale = min(3, 2400 / max(bounds.width, bounds.height))
+            var bytes: Data?
+            traits.performAsCurrent {
+                bytes = drawing.image(from: bounds, scale: scale).pngData()
+            }
+            guard let bytes else { throw CocoaError(.fileWriteUnknown) }
+            return bytes
         }
-        guard let bytes else { failed = true; return }
-        saving = true
+    }
+
+    private func save() {
+        guard saving == nil, !canvas.bounds.isEmpty else { return }
+        let drawing = canvas.drawing
+        guard !drawing.strokes.isEmpty else { return }
+        let time = beganAt ?? Date(), bounds = canvas.bounds, traits = canvas.traitCollection
         vault.beginWriteActivity()
-        Task {
+        saving = Task {
             defer { vault.endWriteActivity() }
             do {
+                let bytes = try await Self.png(drawing, bounds: bounds, traits: traits)
                 let file = try await DiaryImages.store(bytes, in: vault, drawing: true)
                 do {
+                    try Task.checkCancellation()
                     try await insert(file, time)
                 } catch {
                     // The canvas still owns the original strokes. This attempt
@@ -103,8 +115,8 @@ struct SketchSheet: View {
                 }
                 dismiss()
             } catch {
-                failed = true
-                saving = false
+                if !Task.isCancelled { failed = true }
+                saving = nil
             }
         }
     }

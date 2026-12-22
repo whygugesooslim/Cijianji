@@ -1,4 +1,3 @@
-import CloudKit
 import CryptoKit
 import LocalAuthentication
 import Security
@@ -246,6 +245,7 @@ final class PrivacyTests: XCTestCase {
     func testPasswordBackoffSurvivesRestartAndExcludesFaceCancellation() async throws {
         final class Clock {
             var time = Sample.midday
+            var ticks = 41_000.0
             var calls = 0
             var cancel = true
         }
@@ -255,7 +255,7 @@ final class PrivacyTests: XCTestCase {
         let old = try LockCredential(password: "012345", kind: .sixDigits, recovery: recovery)
         await storage.set(old)
         func makeLock() -> PrivacyLock {
-            PrivacyLock(now: { clock.time }, storage: storage) {
+            PrivacyLock(now: { clock.time }, elapsed: { clock.ticks }, storage: storage) {
                 clock.calls += 1
                 if clock.cancel { throw CancellationError() }
                 return true
@@ -269,16 +269,21 @@ final class PrivacyTests: XCTestCase {
             do { try await gate.unlock(password: "654321"); XCTFail() } catch LockIssue.invalidPassword {}
             XCTAssertEqual(gate.waitSeconds, attempt == 3 ? 5 : 0)
         }
+        clock.time += 86400
+        XCTAssertEqual(gate.waitSeconds, 5)
         let next = makeLock()
         await next.start()
         XCTAssertEqual(next.waitSeconds, 5)
         let calls = clock.calls
         do { try await next.unlock(password: "012345"); XCTFail() } catch LockIssue.waiting(5) {}
         XCTAssertEqual(clock.calls, calls)
-        clock.time += 5
+        clock.time -= 172800
+        clock.ticks += 4.9
+        XCTAssertEqual(next.waitSeconds, 1)
+        clock.ticks += 0.1
         do { try await next.unlock(password: "654321"); XCTFail() } catch LockIssue.invalidPassword {}
         XCTAssertEqual(next.waitSeconds, 10)
-        clock.time += 10
+        clock.ticks += 10
         try await next.unlock(password: "012345")
         let saved = try await storage.load()
         XCTAssertNil(saved?.attempts)
@@ -286,6 +291,42 @@ final class PrivacyTests: XCTestCase {
         next.lockNow()
         do { try await next.unlock(password: "654321"); XCTFail() } catch LockIssue.invalidPassword {}
         XCTAssertEqual(next.waitSeconds, 0)
+    }
+
+    @MainActor
+    func testRetryDeadlineMigrationAndBootResetAreBounded() async throws {
+        final class Clock {
+            var wall = Sample.midday
+            var ticks = 10_000.0
+        }
+        let clock = Clock()
+        let storage = TestCredentials()
+        func restart() async -> PrivacyLock {
+            let gate = PrivacyLock(now: { clock.wall }, elapsed: { clock.ticks }, storage: storage)
+            await gate.start()
+            XCTAssertEqual(gate.status, .locked)
+            return gate
+        }
+        var old = try LockCredential(password: "012345", kind: .sixDigits, recovery: RecoveryCode())
+        old.attempts = .init(failures: 4, until: clock.wall + 6)
+        let data = try JSONEncoder().encode(old)
+        await storage.set(try JSONDecoder().decode(LockCredential.self, from: data))
+        let migrated = await restart()
+        XCTAssertEqual(migrated.waitSeconds, 6)
+        clock.wall += 86400
+        clock.ticks += 2
+        let fresh = await restart()
+        XCTAssertEqual(fresh.waitSeconds, 4)
+        old.attempts = .init(failures: 10, until: clock.wall, deadline: clock.ticks + 300)
+        await storage.set(old)
+        clock.ticks = 80
+        let reboot = await restart()
+        XCTAssertEqual(reboot.waitSeconds, 220)
+        clock.ticks += 219.5
+        let reopened = await restart()
+        XCTAssertEqual(reopened.waitSeconds, 1)
+        clock.ticks += 0.5
+        XCTAssertEqual(reopened.waitSeconds, 0)
     }
 
     @MainActor
@@ -456,28 +497,40 @@ final class PrivacyTests: XCTestCase {
         XCTAssertEqual(gate.status, .locked)
     }
 
-    func testUnconfiguredCloudIsOffline() async throws {
-        let cloud = CloudVault(containerID: nil)
-        let available = await cloud.available()
-        XCTAssertFalse(available)
-        do {
-            _ = try await cloud.changes(since: nil)
-            XCTFail("未签名时不应声称同步成功")
-        } catch CloudVault.Failure.unavailable {}
-        do {
-            _ = try await cloud.fetch(["media-../../bad"])
-            XCTFail("拒绝异常对象标识")
-        } catch CloudVault.Failure.invalidObject {}
-        do {
-            _ = try await cloud.save(["media-" + UUID().uuidString: .asset(try CloudAsset())])
-            XCTFail("未配置账号时禁止上传")
-        } catch CloudVault.Failure.unavailable {}
-        let record = CKRecord(recordType: "DiaryObject")
-        XCTAssertThrowsError(try CloudVault.payload(record))
-        record.encryptedValues["payload"] = Data([0, 1, 2, 3]) as NSData
-        XCTAssertThrowsError(try CloudVault.payload(record))
-        XCTAssertEqual(try CloudVault.payload(record, legacy: true).body(), Data([1, 2, 3]))
-        record.encryptedValues["payload"] = Data([1]) as NSData
-        XCTAssertThrowsError(try CloudVault.payload(record, legacy: true))
+    @MainActor
+    func testUpgradeDoesNotAdoptAnOldSyncGrantOrChangeLocalEntries() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let file = MediaFile(name: "本机原件.png")
+        let bytes = Data([8, 7, 6])
+        try store.media.save(bytes, as: file)
+        var note = Sample.note("原文保留")
+        note.blocks.append(DiaryBlock(kind: .photo, text: "图注", assets: [file]))
+        let entry = try await Sample.write(store, [note], mode: .seal)
+        let db = try JournalDatabase(folder: root)
+        struct PriorGrant: Codable, Equatable {
+            let account: String
+            let installation: UUID
+            let enabled: Bool
+            let format: Int
+        }
+        let grant = PriorGrant(account: "former", installation: UUID(), enabled: true, format: 2)
+        try db.setMetadata("sync.v2", grant)
+        try db.setMetadata("sync", grant)
+        let reopened = try JournalStore(folder: root)
+        let sync = FolderSync(store: reopened)
+        sync.active = true
+        await sync.update(manual: false) { XCTFail("升级不应发起合并") }
+        let plan = try await reopened.agreement()
+        XCTAssertNil(plan)
+        XCTAssertFalse(sync.enabled)
+        XCTAssertNil(sync.pairing)
+        XCTAssertNil(sync.lastCheck)
+        XCTAssertEqual(try db.metadata("sync.v2", as: PriorGrant.self), grant)
+        XCTAssertEqual(try db.query("SELECT 1 FROM sqlite_master WHERE name='folder_pages'"), 0)
+        let original = try await reopened.entry(entry.day)
+        XCTAssertEqual(original, entry)
+        XCTAssertEqual(try reopened.media.load(file), bytes)
     }
 }

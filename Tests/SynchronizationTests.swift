@@ -1,131 +1,85 @@
-import CloudKit
 import CryptoKit
 import XCTest
 @testable import Diary
 
-private actor MemorySecrets: CloudSecrets {
-    private var keys = [String: CloudCipher]()
-    func load(_ account: String) -> CloudCipher? { keys[account] }
-    func save(_ cipher: CloudCipher) { keys[cipher.account] = cipher }
-}
-
-private actor MemoryCloud: JournalCloud {
-    nonisolated let cipher = CloudCipher(account: "A")
+/// Fault injection on the same immutable page boundary as the filesystem transport.
+private actor MemoryFolder: SyncRepository {
+    nonisolated let cipher = SyncCipher(folderID: "A")
     private var id = "A"
-    private var entries = [String]()
-    private var old = [String]()
-    private var objects = [String: CloudPayload]()
-    private var originals = [String: CloudPayload]()
-    private var pageSize: Int
+    private var batches = [[String: Data]]()
+    private var media = [String: SyncAsset]()
     private var failOne = false
-    private var interruptVerification = false
-    private var expire = false
     private var pauseAt: Int?
+    private var afterSave: (@Sendable () async throws -> Void)?
     private(set) var puts = 0
     private(set) var fetches = 0
     private(set) var saves = [Int]()
     private(set) var mediaFetchSizes = [Int]()
     private(set) var offsets = [Int]()
 
-    private var registered: CloudCipher?
-    private var beforeID: (@Sendable () async -> Void)?
-    private var afterSave: (@Sendable () async -> Void)?
-    private(set) var probes = [Int]()
-    init(pageSize: Int = 32, enrolled: Bool = true) {
-        self.pageSize = pageSize
-        registered = enrolled ? cipher : nil
+    func verify(_ key: SyncCipher) throws {
+        guard id == key.folderID else { throw FolderFailure.changedFolder }
+        try key.confirm(cipher.verifier())
     }
-
-    func available() -> Bool { true }
-    func invalidate() {}
-    func onIdentity(_ body: @escaping @Sendable () async -> Void) { beforeID = body }
-    func accountID() async -> String {
-        let answer = id
-        let action = beforeID
-        beforeID = nil
-        await action?()
-        return answer
-    }
-    func switchAccount(_ account: String = "B") { id = account }
-    func reset() { registered = nil }
-    func verifier() throws -> Data? { try registered?.verifier() }
-    func enroll(_ cipher: CloudCipher) throws {
-        guard registered == nil else { throw CloudVault.Failure.exists }
-        registered = cipher
-    }
-    func removeMedia(_ file: MediaFile) { objects["media-" + file.id.uuidString] = nil }
-    func missingMedia(_ ids: [String]) -> Set<String> {
-        probes.append(ids.count)
-        return Set(ids.filter { objects[$0] == nil })
-    }
-    func expireNextToken() { expire = true }
+    func replaceFolder() { id = "B" }
+    func removeMedia(_ file: MediaFile) { media["media-" + file.id.uuidString] = nil }
     func failFirstItem() { failOne = true }
-    func failNextEntryReadback() { interruptVerification = true }
     func interrupt(after count: Int) { pauseAt = count }
-    func changes(since token: Data?, legacy: Bool) throws -> CloudBatch {
-        let offset = token.flatMap { Int(String(decoding: $0, as: UTF8.self)) } ?? 0
-        let list = legacy ? old : entries
-        if !legacy {
-            offsets.append(offset)
-            if expire, token != nil { expire = false; throw CloudVault.Failure.expiredToken }
-            if offset == pauseAt { pauseAt = nil; throw CloudVault.Failure.unavailable }
-        }
-        let stop = min(offset + pageSize, list.count)
-        var changes = [String: CloudPayload]()
-        for key in list[offset..<stop] { changes[key] = legacy ? originals[key] : objects[key] }
-        return CloudBatch(records: changes, token: list.isEmpty ? nil : Data(String(stop).utf8), more: stop < list.count)
+    private func name(_ index: Int) -> String { String(format: "%08d", index) }
+    func inventory() -> SyncInventory {
+        SyncInventory(pages: Set(batches.indices.map(name)), originals: Set(media.keys))
     }
 
-    func seed(_ entry: JournalEntry, id: String, legacy: Bool = false, proofs: [String: AttachmentProof] = [:]) throws {
-        if legacy {
-            originals[id] = .inline(try JSONEncoder().encode(entry))
-            old.append(id)
-        } else {
-            let data = try JSONEncoder().encode(CloudSnapshot(entry: entry, proofs: proofs))
-            objects[id] = .inline(try cipher.seal(data, id: id))
-            entries.append(id)
-        }
+    func readPage(_ id: String) throws -> [String: Data] {
+        guard let index = Int(id), batches.indices.contains(index) else { throw FolderFailure.invalidObject }
+        offsets.append(index)
+        if index == pauseAt { pauseAt = nil; throw FolderFailure.unavailable }
+        return batches[index]
     }
 
-    func seedMedia(_ file: MediaFile, payload: CloudPayload, legacy: Bool = false) {
-        if legacy { originals["media-" + file.id.uuidString] = payload }
-        else { objects["media-" + file.id.uuidString] = payload }
+    func seed(_ entry: JournalEntry, id: String, proofs: [String: AttachmentProof] = [:]) throws {
+        let item = SyncSnapshot(entry: entry, proofs: proofs, revision: Int64(batches.count + 1))
+        batches.append([id: try cipher.seal(JSONEncoder().encode(item), id: id)])
     }
 
-    func onNextSave(_ body: @escaping @Sendable () async -> Void) { afterSave = body }
-    func save(_ batch: [String: CloudPayload]) async -> CloudResults<Void> {
-        saves.append(batch.count)
-        var results = CloudResults<Void>()
-        for (id, value) in batch {
-            if failOne {
-                failOne = false
-                results[id] = .failure(CloudVault.Failure.unavailable)
-                continue
-            }
-            if id.hasPrefix("media-"), objects[id] != nil {
-                results[id] = .failure(CloudVault.Failure.exists)
-                continue
-            }
-            puts += 1
-            objects[id] = value
-            if id.hasPrefix("entry-") { entries.append(id) }
-            results[id] = .success(())
-        }
+    func onNextSave(_ body: @escaping @Sendable () async throws -> Void) { afterSave = body }
+
+    func writePage(_ records: [String: Data]) async throws -> String {
+        saves.append(records.count)
+        if failOne { failOne = false; throw FolderFailure.unavailable }
+        let id = name(batches.count)
+        batches.append(records)
+        puts += records.count
         let action = afterSave
         afterSave = nil
-        await action?()
+        try await action?()
+        return id
+    }
+
+    func saveMedia(_ files: [String: SyncAsset]) -> SyncResults<Void> {
+        saves.append(files.count)
+        var results = SyncResults<Void>()
+        for (id, value) in files {
+            if failOne {
+                failOne = false
+                results[id] = .failure(FolderFailure.unavailable)
+            } else if media[id] != nil {
+                results[id] = .failure(FolderFailure.exists)
+            } else {
+                puts += 1
+                media[id] = value
+                results[id] = .success(())
+            }
+        }
         return results
     }
 
-    func fetch(_ ids: [String], legacy: Bool) -> CloudResults<CloudPayload> {
+    func fetchMedia(_ ids: [String: UInt64]) -> SyncResults<SyncAsset> {
         fetches += 1
-        if ids.first?.hasPrefix("media-") == true { mediaFetchSizes.append(ids.count) }
-        var results = CloudResults<CloudPayload>()
-        for id in ids {
-            if interruptVerification && !legacy && id.hasPrefix("entry-") {
-                interruptVerification = false
-                results[id] = .failure(CloudVault.Failure.unavailable)
-            } else if let payload = legacy ? originals[id] : objects[id] { results[id] = .success(payload) }
+        mediaFetchSizes.append(ids.count)
+        var results = SyncResults<SyncAsset>()
+        for id in ids.keys {
+            if let payload = media[id] { results[id] = .success(payload) }
             else { results[id] = .failure(JournalFailure.unavailableMedia) }
         }
         return results
@@ -133,142 +87,68 @@ private actor MemoryCloud: JournalCloud {
 }
 
 private extension JournalStore {
-    func synchronize(with cloud: MemoryCloud) async throws {
-        try await synchronize(with: cloud, cipher: cloud.cipher)
+    func enableTestFolder() throws {
+        try chooseSync(folderID: "A", link: FolderLink(bookmark: Data([1]), name: "隔离目录"))
+    }
+
+    func synchronize(with folder: MemoryFolder) async throws {
+        try await synchronize(with: folder, cipher: folder.cipher)
     }
 }
 
 @MainActor
 final class SynchronizationTests: XCTestCase {
-    func testPairingRecoveryResetAndAccountChangeDuringConfirmation() async throws {
-        let root = Sample.root()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let cloud = MemoryCloud(enrolled: false)
-        let a = try JournalStore(folder: root.appending(path: "a"))
-        let b = try JournalStore(folder: root.appending(path: "b"))
-        let first = CloudSync(store: a, remote: cloud, keys: MemorySecrets())
-        let second = CloudSync(store: b, remote: cloud, keys: MemorySecrets())
-        first.active = true
-        second.active = true
-        await first.update(manual: false) {}
-        XCTAssertEqual(first.invitation?.id, "A")
-        await first.choose(true, for: "A")
-        let request = try XCTUnwrap(first.pairing)
-        let key = try XCTUnwrap(request.creating)
-        do { try await first.confirm(request, input: "INVALID"); XCTFail() } catch LockIssue.wrongGroup {}
-        XCTAssertFalse(first.enabled)
-        try await first.confirm(request, input: key.groups[request.challenge])
-        XCTAssertTrue(first.enabled)
-        XCTAssertNil(first.pairing)
-        await second.update(manual: false) {}
-        await second.choose(true, for: "A")
-        let join = try XCTUnwrap(second.pairing)
-        XCTAssertNil(join.creating)
-        do { try await second.confirm(join, input: CloudCipher(account: "A").groups.joined()); XCTFail() }
-        catch CloudVault.Failure.invalidSecret {}
-        XCTAssertFalse(second.enabled)
-        try await second.confirm(join, input: key.groups.joined(separator: " "))
-        XCTAssertTrue(second.enabled)
-        await second.update(manual: true) {}
-        XCTAssertTrue(second.enabled)
-
-        let lost = CloudSync(store: b, remote: cloud, keys: MemorySecrets())
-        lost.active = true
-        await lost.update(manual: false) {}
-        XCTAssertFalse(lost.enabled)
-        await lost.choose(true, for: "A")
-        let pending = try XCTUnwrap(lost.pairing)
-        await cloud.onIdentity {
-            await cloud.switchAccount()
-            await lost.accountChanged()
-            await lost.update(manual: false) {}
-        }
-        do { try await lost.confirm(pending, input: key.groups.joined()); XCTFail() }
-        catch CloudVault.Failure.changedAccount {}
-        XCTAssertEqual(lost.invitation?.id, "B")
-        XCTAssertEqual(lost.invitation?.changed, true)
-        XCTAssertFalse(lost.running)
-        XCTAssertNil(lost.pairing)
-        XCTAssertFalse(lost.enabled)
-
-        await cloud.switchAccount("A")
-        await cloud.reset()
-        await first.update(manual: true) {}
-        XCTAssertFalse(first.enabled)
-        await first.choose(true, for: "A")
-        XCTAssertNil(first.pairing)
-        XCTAssertEqual(first.message, CloudVault.Failure.resetKeys.localizedDescription)
-        await cloud.switchAccount()
-        await first.accountChanged()
-        await first.update(manual: false) {}
-        XCTAssertEqual(first.invitation?.id, "B")
-        XCTAssertEqual(first.invitation?.changed, true)
-        let before = try await a.agreement()
-        XCTAssertEqual(before?.account, "A")
-        let cancelled = Task {
-            withUnsafeCurrentTask { $0?.cancel() }
-            try await a.chooseSync(enabled: true, account: "B")
-        }
-        do { try await cancelled.value; XCTFail() } catch is CancellationError {}
-        let after = try await a.agreement()
-        XCTAssertEqual(before, after)
-    }
-
-    func testRecoveryKeyBindsAccountRecordAndInlineBoundary() throws {
-        let cipher = CloudCipher(account: "A")
+    func testRecoveryKeyBindsFolderAndLargeRecord() throws {
+        let cipher = SyncCipher(folderID: "A")
         let code = cipher.groups.joined(separator: "-").lowercased()
-        let joined = try CloudCipher(account: "A", recovery: code)
-        let foreign = try CloudCipher(account: "B", recovery: code)
+        let joined = try SyncCipher(folderID: "A", recovery: code)
+        let foreign = try SyncCipher(folderID: "B", recovery: code)
         let verifier = try cipher.verifier()
         XCTAssertNoThrow(try joined.confirm(verifier))
         XCTAssertThrowsError(try foreign.confirm(verifier))
-        XCTAssertThrowsError(try CloudCipher(account: "A").confirm(verifier))
-        XCTAssertThrowsError(try CloudCipher(account: "A", recovery: "123456"))
+        XCTAssertThrowsError(try SyncCipher(folderID: "A").confirm(verifier))
+        XCTAssertThrowsError(try SyncCipher(folderID: "A", recovery: "123456"))
         let id = "entry-" + String(repeating: "7", count: 64)
-        let name = CKRecord.ID(recordName: id)
         for delta in [-1, 0, 1] {
             var entry = JournalEntry(day: Day(Sample.midday), passages: [Sample.note("绝不会传到服务器的原文")])
             entry.removals[UUID()] = Sample.midday
-            let overhead = try JSONEncoder().encode(CloudSnapshot(entry: entry, proofs: [:])).count
-            entry.passages[0].blocks[0].text += String(repeating: "x", count: CloudPayload.inlineLimit + delta - overhead)
-            let snapshot = CloudSnapshot(entry: entry, proofs: [:])
-            let payload = try cipher.snapshot(snapshot, id: id)
-            let record = CloudVault.record(payload, key: name)
-            XCTAssertEqual(record["file"] != nil, delta > 0)
-            let bytes = try CloudVault.payload(record).body()
+            let overhead = try JSONEncoder().encode(SyncSnapshot(entry: entry, proofs: [:], revision: 1)).count
+            entry.passages[0].blocks[0].text += String(repeating: "x", count: (128 << 10) + delta - overhead)
+            let snapshot = SyncSnapshot(entry: entry, proofs: [:], revision: 1)
+            let bytes = try cipher.snapshot(snapshot, id: id)
             XCTAssertNil(bytes.range(of: Data("绝不会传到服务器的原文".utf8)))
             XCTAssertThrowsError(try cipher.open(bytes, id: id + "b"))
             XCTAssertThrowsError(try foreign.open(bytes, id: id))
             var corrupt = bytes
             corrupt[corrupt.count - 1] ^= 1
             XCTAssertThrowsError(try joined.open(corrupt, id: id))
-            let read = try JSONDecoder().decode(CloudSnapshot.self, from: joined.open(bytes, id: id))
+            let read = try JSONDecoder().decode(SyncSnapshot.self, from: joined.open(bytes, id: id))
             XCTAssertEqual(read, snapshot)
         }
     }
 
-    func testCloudAssetsStreamBetweenDifferentLocalKeysAndRejectDamage() async throws {
+    func testSyncAssetsStreamBetweenDifferentLocalKeysAndRejectDamage() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
         let a = MediaVault(directory: root.appending(path: "a"), session: VaultSession(.init(size: .bits256)))
         let b = MediaVault(directory: root.appending(path: "b"), session: VaultSession(.init(size: .bits256)))
-        let cipher = CloudCipher(account: "A")
+        let cipher = SyncCipher(folderID: "A")
         let file = MediaFile(name: "录音.m4a")
         let bytes = Data(repeating: 0x59, count: 3 * FileFrames.chunk + 71)
         try a.save(bytes, as: file)
         let (payload, proof) = try await cipher.encrypt(file, from: a)
-        guard case let .asset(asset) = payload else { return XCTFail("附件必须是密文文件") }
+        let asset = payload
         let stored = try Data(contentsOf: asset.url)
         XCTAssertEqual(stored.count, bytes.count + FileFrames.headerLength + 4 * FileFrames.overhead)
         XCTAssertNil(stored.range(of: bytes.prefix(512)))
         let other = MediaFile(name: file.name)
         do {
-            try await cipher.receive(payload, file: other, proof: proof, legacy: false, into: b)
+            try await cipher.receive(payload, file: other, proof: proof, into: b)
             XCTFail("记录身份不一致")
         } catch {}
         let wrong = AttachmentProof(fileName: file.fileName, size: proof.size, digest: Data(repeating: 0, count: 32))
         do {
-            try await cipher.receive(payload, file: file, proof: wrong, legacy: false, into: b)
+            try await cipher.receive(payload, file: file, proof: wrong, into: b)
             XCTFail("最终摘要不一致")
         } catch {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: b.url(for: file).path))
@@ -276,12 +156,12 @@ final class SynchronizationTests: XCTestCase {
         corrupt[corrupt.count - 2] ^= 1
         try corrupt.write(to: asset.url)
         do {
-            try await cipher.receive(payload, file: file, proof: proof, legacy: false, into: b)
+            try await cipher.receive(payload, file: file, proof: proof, into: b)
             XCTFail("末块损坏")
         } catch {}
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: b.directory.path).isEmpty)
         try stored.write(to: asset.url)
-        try await cipher.receive(payload, file: file, proof: proof, legacy: false, into: b)
+        try await cipher.receive(payload, file: file, proof: proof, into: b)
         XCTAssertEqual(try b.load(file), bytes)
         XCTAssertNotEqual(try Data(contentsOf: b.url(for: file)), stored)
     }
@@ -294,7 +174,7 @@ final class SynchronizationTests: XCTestCase {
         XCTAssertThrowsError(try FileFrames.encryptedSize(UInt64.max))
         for constrained in [false, true] {
             let base = root.appending(path: constrained ? "limited" : "regular")
-            let cloud = MemoryCloud()
+            let folder = MemoryFolder()
             let a = try JournalStore(folder: base.appending(path: "a"))
             let b = try JournalStore(folder: base.appending(path: "b"), access: VaultSession(.init(size: .bits256)))
             let sizes = constrained ? [256, 512] : [half, half, half, half - 2 * overhead, 1, 2]
@@ -307,15 +187,15 @@ final class SynchronizationTests: XCTestCase {
             try await Sample.write(a, [note])
             let next = Sample.midday + 86_400
             try await Sample.write(a, [Sample.note(String(repeating: "b", count: 1 << 20), at: next)], at: next)
-            for store in [a, b] { try await store.chooseSync(enabled: true, account: "A") }
-            try await a.synchronize(with: cloud, cipher: cloud.cipher, constrained: constrained)
-            let saved = await cloud.saves
+            for store in [a, b] { try await store.enableTestFolder() }
+            try await a.synchronize(with: folder, cipher: folder.cipher, constrained: constrained)
+            let saved = await folder.saves
             // Two 4 MiB originals are over budget once framed. The next
             // pair fits exactly. Two 1 MiB text bodies must travel separately.
             let groups = constrained || DiaryImages.powerLimited ? Array(repeating: 1, count: files.count) : [1, 1, 2, 2]
             XCTAssertEqual(saved, groups + [1, 1])
-            try await b.synchronize(with: cloud, cipher: cloud.cipher, constrained: constrained)
-            let fetched = await cloud.mediaFetchSizes
+            try await b.synchronize(with: folder, cipher: folder.cipher, constrained: constrained)
+            let fetched = await folder.mediaFetchSizes
             XCTAssertEqual(fetched, groups)
             for (item, size) in zip(files, sizes) {
                 XCTAssertEqual(try b.media.load(item), Data(repeating: 71, count: size))
@@ -323,35 +203,35 @@ final class SynchronizationTests: XCTestCase {
         }
     }
 
-    func testPartialBatchResumesAndCursorExpiryDoesNotDuplicateEntries() async throws {
+    func testInterruptedPagesResumeWithoutRepeatingValidatedWork() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
-        let cloud = MemoryCloud(pageSize: 7)
+        let folder = MemoryFolder()
         let a = try JournalStore(folder: root.appending(path: "a"))
         let b = try JournalStore(folder: root.appending(path: "b"))
         for index in 0..<43 {
             let stamp = Sample.midday - Double(index * 86_400)
             try await Sample.write(a, [Sample.note("样本 \(index)", at: stamp)], at: stamp)
         }
-        for store in [a, b] { try await store.chooseSync(enabled: true, account: "A") }
-        await cloud.failFirstItem()
-        do { try await a.synchronize(with: cloud); XCTFail() } catch CloudVault.Failure.unavailable {}
-        let first = await cloud.saves
+        for store in [a, b] { try await store.enableTestFolder() }
+        await folder.failFirstItem()
+        do { try await a.synchronize(with: folder); XCTFail() } catch FolderFailure.unavailable {}
+        let first = await folder.saves
         XCTAssertEqual(first, [32])
-        try await a.synchronize(with: cloud)
-        let saved = await cloud.saves
-        XCTAssertEqual(saved, [32, 12])
-        let count = await cloud.puts
+        try await a.synchronize(with: folder)
+        let saved = await folder.saves
+        XCTAssertEqual(saved, [32, 32, 11])
+        let count = await folder.puts
         XCTAssertEqual(count, 43)
         let initial = try await b.agreement()
-        await cloud.interrupt(after: 7)
-        do { try await b.synchronize(with: cloud); XCTFail() } catch CloudVault.Failure.unavailable {}
+        await folder.interrupt(after: 1)
+        do { try await b.synchronize(with: folder); XCTFail() } catch FolderFailure.unavailable {}
         let partial = try await b.agreement()
         XCTAssertEqual(initial, partial)
         let old = try await b.days()
         XCTAssertTrue(old.isEmpty)
         let reopened = try JournalStore(folder: root.appending(path: "b"))
-        async let download: Void = reopened.synchronize(with: cloud)
+        async let download: Void = reopened.synchronize(with: folder)
         // A foreground read sees the prior library or the whole committed
         // batch. It must not cause another fetch of a validated page.
         for _ in 0..<32 {
@@ -363,17 +243,16 @@ final class SynchronizationTests: XCTestCase {
             await Task.yield()
         }
         try await download
-        let offsets = await cloud.offsets
-        XCTAssertEqual(Array(offsets.suffix(8).prefix(3)), [0, 7, 7])
-        await cloud.expireNextToken()
-        try await reopened.synchronize(with: cloud)
+        let offsets = await folder.offsets
+        XCTAssertEqual(offsets, [0, 1, 1])
+        try await reopened.synchronize(with: folder)
         let days = try await reopened.days()
         XCTAssertEqual(days.count, 43)
         for day in days {
             let entry = try await reopened.entry(day)
             XCTAssertEqual(entry?.passages.count, 1)
         }
-        let after = await cloud.puts
+        let after = await folder.puts
         XCTAssertEqual(after, count)
     }
 
@@ -382,38 +261,29 @@ final class SynchronizationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let local = try JournalStore(folder: root.appending(path: "a"))
         let peer = try JournalStore(folder: root.appending(path: "b"))
-        let cloud = MemoryCloud()
-        let keys = MemorySecrets()
-        await keys.save(cloud.cipher)
-        for store in [local, peer] { try await store.chooseSync(enabled: true, account: "A") }
-        let sync = CloudSync(store: local, remote: cloud, keys: keys)
-        sync.active = true
+        let folder = MemoryFolder()
+        for store in [local, peer] { try await store.enableTestFolder() }
         var note = Sample.note("首稿")
         let day = try await Sample.write(local, [note]).day
         note.blocks[0].text = "回来又写了一句"
         note.modifiedAt = Sample.midday + 2
         let latest = note
-        // The server accepted the old revision, but its reply is still in flight.
-        await cloud.onNextSave {
-            await Task { @MainActor in
-                sync.interrupt()
-                do { try await Sample.write(local, [latest], at: Sample.midday + 2) }
-                catch { XCTFail(String(describing: error)) }
-                await sync.update(manual: false) {}
-            }.value
+        // A writing session interrupts the gap between publication and local acknowledgement.
+        await folder.onNextSave {
+            try await Sample.write(local, [latest], at: Sample.midday + 2)
         }
-        await sync.update(manual: false) {}
-        XCTAssertFalse(sync.running)
-        let writes = await cloud.puts
+        do { try await local.synchronize(with: folder); XCTFail() } catch JournalFailure.busy {}
+        try await local.synchronize(with: folder)
+        let writes = await folder.puts
         XCTAssertEqual(writes, 2)
-        try await peer.synchronize(with: cloud)
-        await sync.update(manual: false) {}
+        try await peer.synchronize(with: folder)
+        try await local.synchronize(with: folder)
         for store in [local, peer] {
             let result = try await store.entry(day)
             XCTAssertEqual(result?.passages, [latest])
             XCTAssertEqual(result?.late, [])
         }
-        let settled = await cloud.puts
+        let settled = await folder.puts
         XCTAssertEqual(settled, writes)
     }
 
@@ -421,7 +291,7 @@ final class SynchronizationTests: XCTestCase {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try JournalStore(folder: root)
-        let cloud = MemoryCloud()
+        let folder = MemoryFolder()
         let old = Sample.note("本机原文")
         let other = Sample.note("异机先写", at: Sample.midday - 3)
         let entry = try await Sample.write(store, [old], at: Sample.midday + 10, mode: .seal)
@@ -429,62 +299,48 @@ final class SynchronizationTests: XCTestCase {
         try await book.load()
         try await book.read(entry.day)
         XCTAssertEqual(book.visible, [old])
-        try await store.chooseSync(enabled: true, account: "A")
-        try await cloud.seed(JournalEntry(day: entry.day, passages: [other]), id: "entry-other")
-        await cloud.failFirstItem()
+        try await store.enableTestFolder()
+        try await folder.seed(JournalEntry(day: entry.day, passages: [other]), id: "entry-other")
+        await folder.failFirstItem()
         do {
-            try await store.synchronize(with: cloud, cipher: cloud.cipher) {
+            try await store.synchronize(with: folder, cipher: folder.cipher) {
                 do { try await book.refresh() }
                 catch { XCTFail(String(describing: error)) }
             }
             XCTFail("应模拟上传失败")
-        } catch CloudVault.Failure.unavailable {}
+        } catch FolderFailure.unavailable {}
         XCTAssertEqual(book.visible, [other, old])
-        try await store.synchronize(with: cloud, cipher: cloud.cipher) {
+        try await store.synchronize(with: folder, cipher: folder.cipher) {
             XCTFail("只续传上传失败的记录时不应重建阅读页")
         }
         XCTAssertEqual(book.visible, [other, old])
     }
 
-    func testLegacyReadbackAndOrphanGraceRespectEachSnapshot() async throws {
+    func testOrphanGraceRespectsEachSnapshotAndStagedReferences() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
-        let cloud = MemoryCloud()
+        let folder = MemoryFolder()
         let store = try JournalStore(folder: root)
         let file = MediaFile(name: "图.png")
         let raw = Data(repeating: 5, count: 3000)
-        let asset = try CloudAsset()
-        try raw.write(to: asset.url)
-        var note = Sample.note("旧稿")
+        try store.media.save(raw, as: file)
+        var note = Sample.note("原稿")
         note.blocks.append(DiaryBlock(kind: .photo, assets: [file]))
-        let entry = JournalEntry(day: Day(Sample.midday, zone: .gmt), passages: [note])
-        try await cloud.seed(entry, id: "entry-original", legacy: true)
-        await cloud.seedMedia(file, payload: .asset(asset), legacy: true)
-        try await store.chooseSync(enabled: true, account: "A")
-        await cloud.failNextEntryReadback()
-        do { try await store.synchronize(with: cloud); XCTFail() } catch CloudVault.Failure.unavailable {}
-        let pending = try await store.agreement()
-        XCTAssertNil(pending?.legacyCursor)
-        XCTAssertNotNil(pending?.pendingLegacyCursor)
-        XCTAssertEqual(pending?.verifyingLegacy, true)
-        try await store.synchronize(with: cloud)
-        let completed = try await store.agreement()
-        XCTAssertEqual(completed?.legacyCursor, pending?.pendingLegacyCursor)
-        XCTAssertNil(completed?.pendingLegacyCursor)
-        let checks = await cloud.fetches
-        XCTAssertEqual(checks, 4) // read V1 media, verify V2 media once, verify the snapshot twice
-        XCTAssertEqual(try store.media.load(file), raw)
+        let entry = try await Sample.write(store, [note])
+        try await store.enableTestFolder()
+        try await store.synchronize(with: folder)
         let ticket = try await store.begin(entry.day, at: Sample.midday, zone: .gmt)
         try await store.remove(ticket, at: Sample.midday + 30, zone: .gmt)
-        try await store.synchronize(with: cloud)
+        try await store.synchronize(with: folder)
         let db = try JournalDatabase(folder: root)
         let later = Sample.midday + 40 * 86_400
-        XCTAssertTrue(try db.orphanCandidates(at: later).isEmpty) // the V1 device still refers to it
-        try db.track(JournalEntry(day: entry.day), owner: "v1-entry-original")
+        try db.track(entry, owner: "entry-peer")
+        XCTAssertTrue(try db.orphanCandidates(at: later).isEmpty)
+        try db.track(JournalEntry(day: entry.day), owner: "entry-peer")
         XCTAssertTrue(try db.orphanCandidates(at: later).isEmpty)
         XCTAssertTrue(try db.orphanCandidates(at: later + 29 * 86_400).isEmpty)
         XCTAssertEqual(try db.orphanCandidates(at: later + 31 * 86_400), [file.id])
-        try db.setMetadata("sync.staged", CloudStaging(cursor: nil, legacy: nil))
+        try db.query("INSERT INTO folder_refs VALUES('staging',?)", key: file.id.uuidString)
         XCTAssertTrue(try db.orphanCandidates(at: later + 32 * 86_400).isEmpty)
         try db.clearStage()
         try db.put(entry, dirty: false)
@@ -498,42 +354,92 @@ final class SynchronizationTests: XCTestCase {
         XCTAssertEqual(try store.media.load(file), raw)
     }
 
-    func testBatchRetriesOnlyRateLimitedItem() async throws {
-        actor Attempts {
-            var requests = [[String]]()
-            func run(_ ids: [String]) -> CloudResults<Int> {
-                requests.append(ids)
-                if requests.count == 1 {
-                    let rate = CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 0.0])
-                    return ["a": .success(1), "b": .failure(rate), "c": .failure(CKError(.permissionFailure))]
-                }
-                return ["b": .success(2)]
-            }
-        }
-        let service = CloudVault(containerID: nil)
-        let mock = Attempts()
-        let result = try await service.batch(["a", "b", "c"]) { @Sendable ids in await mock.run(ids) }
-        let history = await mock.requests
-        XCTAssertEqual(history, [["a", "b", "c"], ["b"]])
-        XCTAssertEqual(try result["a"]?.get(), 1)
-        XCTAssertEqual(try result["b"]?.get(), 2)
-        XCTAssertThrowsError(try result["c"]?.get())
-        XCTAssertEqual(CloudVault.delay(for: CKError(.serviceUnavailable), attempt: 2), 4)
-        XCTAssertEqual(CloudVault.delay(for: CKError(.networkUnavailable), attempt: 1), 2)
-        XCTAssertNil(CloudVault.delay(for: CKError(.networkFailure), attempt: 3))
+    func testOfflineRevisionAndIndependentSealsSurviveAllOrders() throws {
+        let t = Sample.midday
+        let day = Day(t, zone: .gmt)
+        let original = Sample.note("原文", at: t + 5)
+        let draft = Sample.note("初稿", at: t + 8)
+        var final = draft
+        final.modifiedAt = t + 25
+        final.blocks[0].text = "终稿"
+        var a = JournalEntry(day: day, passages: [original])
+        a.seal(at: t + 10)
+        let b = JournalEntry(day: day, passages: [draft])
+        let c = JournalEntry(day: day, passages: [final])
 
-        let ordinary: CloudResults<Int> = try await service.batch(["zone"]) { @Sendable _ in
-            ["zone": .failure(CKError(.zoneNotFound, userInfo: [CKErrorUserDidResetEncryptedDataKey: false]))]
-        }
-        XCTAssertThrowsError(try ordinary["zone"]?.get()) {
-            XCTAssertEqual(($0 as? CKError)?.code, .zoneNotFound)
-        }
-        do {
-            let _: CloudResults<Int> = try await service.batch(["zone"]) { @Sendable _ in
-                ["zone": .failure(CKError(.zoneNotFound, userInfo: [CKErrorUserDidResetEncryptedDataKey: true]))]
+        func check(_ entries: [JournalEntry], body: [Passage], late: [Passage], fixed: Set<UUID>) throws {
+            let first = entries[0].merging(entries[1]).merging(entries[2])
+            XCTAssertEqual(first.passages, body)
+            XCTAssertEqual(first.late, late)
+            XCTAssertEqual(first.fixedIDs, fixed)
+            try first.validate()
+            for i in entries.indices {
+                for j in entries.indices where i != j {
+                    let x = entries[i], y = entries[j], z = entries[3 - i - j]
+                    let left = x.merging(y).merging(z)
+                    let right = x.merging(y.merging(z))
+                    XCTAssertEqual(left, first)
+                    XCTAssertEqual(right, first)
+                    let decoded = try JSONDecoder().decode(JournalEntry.self, from: JSONEncoder().encode(left))
+                    XCTAssertEqual(decoded.merging(z).merging(y).merging(x), first)
+                }
             }
-            XCTFail("重置后的分区不得继续同步")
-        } catch CloudVault.Failure.resetKeys {}
+        }
+        try check([a, b, c], body: [original], late: [final], fixed: [original.id])
+        var fixed = b
+        fixed.seal(at: t + 20)
+        let deletion = JournalEntry(day: day, removals: [draft.id: t + 9])
+        try check([a, fixed, deletion], body: [original, draft], late: [], fixed: [original.id, draft.id])
+        try check([a, fixed, c], body: [original, draft], late: [final], fixed: [original.id, draft.id])
+        var third = final
+        third.modifiedAt = t + 9
+        var anotherSeal = JournalEntry(day: day, passages: [third])
+        anotherSeal.seal(at: t + 30)
+        try check([a, fixed, anotherSeal], body: [original, draft], late: [third], fixed: [original.id, draft.id])
+    }
+
+    func testReplayedLatePassageStaysSeparateAcrossClockChanges() throws {
+        let time = Sample.midday
+        let day = Day(time, zone: .gmt)
+        let body = Sample.note("原页", at: time)
+        let additional = Sample.note("校时后补回的录音", at: time - 60)
+        for automatic in [true, false] {
+            var old = JournalEntry(day: day, passages: [body])
+            old.seal(at: time + 30, automatic: automatic)
+            var restored = old
+            restored.late = [additional]
+            XCTAssertEqual(restored.merging(old), restored)
+            XCTAssertEqual(old.merging(restored).merging(old), restored)
+        }
+        var deleted = JournalEntry(day: day, passages: [body], removals: [additional.id: time - 60])
+        deleted.seal(at: time)
+        let stale = JournalEntry(day: day, passages: [additional])
+        XCTAssertEqual(deleted.merging(stale), deleted)
+    }
+
+    func testRestoreCannotRaceAnInFlightTransfer() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = try JournalStore(folder: root.appending(path: "a"))
+        let b = try JournalStore(folder: root.appending(path: "b"))
+        let saved = try await Sample.write(a, [Sample.note("单独恢复")], at: Sample.midday - 86400)
+        let archive = try await a.backup(password: "样本")
+        defer { archive.discard() }
+        let folder = MemoryFolder()
+        try await Sample.write(b, [Sample.note("同步中")])
+        try await b.enableTestFolder()
+        let url = archive.file
+        await folder.onNextSave {
+            for repair in [false, true] {
+                do { _ = try await b.restore(url, password: "样本", repairOnly: repair); XCTFail() }
+                catch JournalFailure.busy {}
+            }
+        }
+        try await b.synchronize(with: folder)
+        let before = try await b.entry(saved.day)
+        XCTAssertNil(before)
+        let result = try await b.restore(url, password: "样本")
+        XCTAssertEqual(result.added, 1)
     }
 
     func testSealedTextWinsAcrossOrdersAndRetries() throws {
@@ -580,15 +486,15 @@ final class SynchronizationTests: XCTestCase {
     func testAutomaticExpiryCannotEraseAnOfflineMidnightRevision() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
-        let cloud = MemoryCloud()
+        let folder = MemoryFolder()
         let a = try JournalStore(folder: root.appending(path: "a"))
         let b = try JournalStore(folder: root.appending(path: "b"))
         let time = Sample.time("2026-12-13T20:20:00Z")
         let note = Sample.note("旧副本", at: time)
         let source = try await Sample.write(a, [note], at: time)
         for store in [a, b] {
-            try await store.chooseSync(enabled: true, account: "A")
-            try await store.synchronize(with: cloud)
+            try await store.enableTestFolder()
+            try await store.synchronize(with: folder)
         }
         let midnight = Sample.time("2026-12-15T00:00:00Z")
         let edit = try await a.begin(source.day, at: midnight - 100, zone: .gmt)
@@ -596,9 +502,9 @@ final class SynchronizationTests: XCTestCase {
         revised.blocks[0].text = "跨夜写完的内容"
         revised.modifiedAt = midnight + 580
         try await b.settle(at: midnight, zone: .gmt)
-        try await b.synchronize(with: cloud)
+        try await b.synchronize(with: folder)
         _ = try await a.save([revised], in: edit, revision: 1, mode: .finish, at: midnight + 600, zone: .gmt)
-        for store in [a, b, a, b] { try await store.synchronize(with: cloud) }
+        for store in [a, b, a, b] { try await store.synchronize(with: folder) }
         for store in [a, b] {
             let result = try await store.entry(source.day)
             XCTAssertEqual(result?.passages, [revised])
@@ -611,7 +517,7 @@ final class SynchronizationTests: XCTestCase {
     func testDeliberateRestoreSurvivesDeletionEchoWithoutChangingStamps() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
-        let cloud = MemoryCloud()
+        let folder = MemoryFolder()
         let a = try JournalStore(folder: root.appending(path: "a"))
         let b = try JournalStore(folder: root.appending(path: "b"))
         var note = Sample.note("留在备份里的那段话")
@@ -622,31 +528,29 @@ final class SynchronizationTests: XCTestCase {
         let archive = try await a.backup(password: "恢复")
         defer { archive.discard() }
         for store in [a, b] {
-            try await store.chooseSync(enabled: true, account: "A")
-            try await store.synchronize(with: cloud)
+            try await store.enableTestFolder()
+            try await store.synchronize(with: folder)
         }
         let ticket = try await a.begin(source.day, at: Sample.midday, zone: .gmt)
         try await a.remove(ticket, at: Sample.midday + 2, zone: .gmt)
-        try await a.synchronize(with: cloud)
-        try await b.synchronize(with: cloud)
+        try await a.synchronize(with: folder)
+        try await b.synchronize(with: folder)
         let missing = try await b.days()
         XCTAssertTrue(missing.isEmpty)
-        await cloud.removeMedia(files[0])
+        await folder.removeMedia(files[0])
         let report = try await a.restore(archive.file, password: "恢复")
         XCTAssertEqual(report.added, 1)
-        let writes = await cloud.puts
-        await cloud.failFirstItem()
-        do { try await a.synchronize(with: cloud); XCTFail("缺件未补齐不能发布正文") }
-        catch CloudVault.Failure.unavailable {}
-        let interrupted = await cloud.puts
+        let writes = await folder.puts
+        await folder.failFirstItem()
+        do { try await a.synchronize(with: folder); XCTFail("缺件未补齐不能发布正文") }
+        catch FolderFailure.unavailable {}
+        let interrupted = await folder.puts
         XCTAssertEqual(writes, interrupted)
-        try await a.synchronize(with: cloud)
-        let probes = await cloud.probes
-        XCTAssertEqual(probes, [2, 2])
-        let repaired = await cloud.puts
+        try await a.synchronize(with: folder)
+        let repaired = await folder.puts
         XCTAssertEqual(repaired - writes, 2) // one missing original, then its snapshot
         try await b.pruneMedia()
-        for store in [b, a, b, a] { try await store.synchronize(with: cloud) }
+        for store in [b, a, b, a] { try await store.synchronize(with: folder) }
         for file in files { XCTAssertEqual(try b.media.load(file), Data(file.fileName.utf8)) }
         for store in [a, b] {
             let result = try await store.entry(source.day)
@@ -664,16 +568,16 @@ final class SynchronizationTests: XCTestCase {
         for order in [0, 1] {
             let store = try JournalStore(folder: root.appending(path: String(order)))
             let base = try await Sample.write(store, [first])
-            let cloud = MemoryCloud(pageSize: 1)
+            let folder = MemoryFolder()
             var fixed = JournalEntry(day: base.day, passages: [second])
             fixed.seal(at: Sample.midday + 10)
             let removed = JournalEntry(day: base.day, removals: [first.id: Sample.midday + 20])
-            try await store.chooseSync(enabled: true, account: "A")
+            try await store.enableTestFolder()
             let items = order == 0 ? [fixed, removed] : [removed, fixed]
             for (index, item) in items.enumerated() {
-                try await cloud.seed(item, id: "entry-\(index)")
+                try await folder.seed(item, id: "entry-\(index)")
             }
-            try await store.synchronize(with: cloud)
+            try await store.synchronize(with: folder)
             let result = try await store.entry(base.day)
             XCTAssertEqual(result?.passages, [first, second])
             XCTAssertEqual(result?.manualSeal, fixed.sealedAt)
@@ -685,7 +589,7 @@ final class SynchronizationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let a = try JournalStore(folder: root.appending(path: "a"))
         let b = try JournalStore(folder: root.appending(path: "b"))
-        let cloud = MemoryCloud()
+        let folder = MemoryFolder()
         let time = Sample.midday
         let day = Day(time, zone: .gmt)
         let original = Sample.note("原文", at: time)
@@ -694,12 +598,12 @@ final class SynchronizationTests: XCTestCase {
         let after = Sample.note("另存", at: time + 18)
         try await Sample.write(a, [original], at: time + 12, mode: .seal)
         try await Sample.write(b, [offline, after], at: time + 25)
-        try await a.synchronize(with: cloud)
-        var count = await cloud.puts
+        try await a.synchronize(with: folder)
+        var count = await folder.puts
         XCTAssertEqual(count, 0)
-        try await a.chooseSync(enabled: true, account: "A")
-        try await b.chooseSync(enabled: true, account: "A")
-        for store in [a, b, a, b, a] { try await store.synchronize(with: cloud) }
+        try await a.enableTestFolder()
+        try await b.enableTestFolder()
+        for store in [a, b, a, b, a] { try await store.synchronize(with: folder) }
         let first = try await a.entry(day)
         let second = try await b.entry(day)
         XCTAssertEqual(first, second)
@@ -708,46 +612,52 @@ final class SynchronizationTests: XCTestCase {
         XCTAssertEqual(first?.sealedAt, time + 12)
         let hits = try await a.matches("另存")
         XCTAssertEqual(hits.first?.late, true)
-        count = await cloud.puts
-        for store in [a, b] { try await store.synchronize(with: cloud) }
-        let repeated = await cloud.puts
+        count = await folder.puts
+        for store in [a, b] { try await store.synchronize(with: folder) }
+        let repeated = await folder.puts
         XCTAssertEqual(count, repeated)
     }
 
-    func testAttachmentAndAccountBoundaries() async throws {
+    func testAttachmentAndFolderBoundaries() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
         let a = try JournalStore(folder: root.appending(path: "a"))
         let b = try JournalStore(folder: root.appending(path: "b"))
-        let cloud = MemoryCloud()
+        let folder = MemoryFolder()
         let asset = MediaFile(name: "../../image.heic")
         let payload = Data(repeating: 3, count: 84_000)
         try a.media.save(payload, as: asset)
         var photo = Sample.note("图")
         photo.blocks.append(DiaryBlock(kind: .photo, assets: [asset]))
         try await Sample.write(a, [photo])
-        try await a.chooseSync(enabled: true, account: "A")
-        try await b.chooseSync(enabled: true, account: "A")
-        try await a.synchronize(with: cloud)
+        try await a.enableTestFolder()
+        try await b.enableTestFolder()
+        try await a.synchronize(with: folder)
         let session = try await b.begin(at: Sample.midday, zone: .gmt)
-        do { try await b.synchronize(with: cloud); XCTFail() } catch JournalFailure.busy {}
+        do { try await b.synchronize(with: folder); XCTFail() } catch JournalFailure.busy {}
         _ = try await b.save([], in: session, revision: 1, mode: .finish, at: Sample.midday, zone: .gmt)
-        try await b.synchronize(with: cloud)
+        try await b.synchronize(with: folder)
         XCTAssertEqual(try b.media.load(asset), payload)
-        try await b.synchronize(with: cloud)
-        let fetches = await cloud.fetches
+        try await b.synchronize(with: folder)
+        let fetches = await folder.fetches
         XCTAssertEqual(fetches, 1)
-        let writes = await cloud.puts
+        let writes = await folder.puts
         let before = try await a.agreement()
+        // Publishing a real edit must revalidate the original even when the UUID and size match.
+        photo.blocks[1].text = "补图注"
+        photo.modifiedAt = Sample.midday + 1
+        try await Sample.write(a, [photo], at: Sample.midday + 1)
         try a.media.save(Data(repeating: 4, count: payload.count), as: asset)
-        do { try await a.synchronize(with: cloud); XCTFail("同名等长的替换件沿用了旧确认") }
+        do { try await a.synchronize(with: folder); XCTFail("同名等长的替换件沿用了旧确认") }
         catch JournalFailure.invalid {}
         let interrupted = try await a.agreement()
-        XCTAssertEqual(interrupted?.cursor, before?.cursor)
+        XCTAssertEqual(interrupted, before)
+        let afterFailure = await folder.puts
+        XCTAssertEqual(afterFailure, writes)
         try a.media.save(payload, as: asset)
-        try await a.synchronize(with: cloud)
-        let unchanged = await cloud.puts
-        XCTAssertEqual(writes, unchanged)
+        try await a.synchronize(with: folder)
+        let unchanged = await folder.puts
+        XCTAssertEqual(writes + 1, unchanged)
 
         // The latest day already tracks the original. A new reference on an
         // older day still needs a presence check, even in a multi-page upload.
@@ -760,32 +670,30 @@ final class SynchronizationTests: XCTestCase {
             if index == 32 { older.blocks.append(DiaryBlock(kind: .photo, assets: [asset])) }
             try await Sample.write(a, [older], at: time, mode: .seal)
         }
-        await cloud.removeMedia(asset)
-        try await a.synchronize(with: cloud)
-        let probes = await cloud.probes
-        let restored = await cloud.puts
-        XCTAssertEqual(probes, [1])
+        await folder.removeMedia(asset)
+        try await a.synchronize(with: folder)
+        let restored = await folder.puts
         XCTAssertEqual(restored, unchanged + 34)
         let fresh = try JournalStore(folder: root.appending(path: "fresh"))
-        try await fresh.chooseSync(enabled: true, account: "A")
-        try await fresh.synchronize(with: cloud)
+        try await fresh.enableTestFolder()
+        try await fresh.synchronize(with: folder)
         let all = try await fresh.days()
         XCTAssertEqual(all.count, 33)
         XCTAssertEqual(try fresh.media.load(asset), payload)
 
-        await cloud.switchAccount()
-        do { try await b.synchronize(with: cloud); XCTFail() } catch CloudVault.Failure.changedAccount {}
-        let after = await cloud.puts
+        await folder.replaceFolder()
+        do { try await b.synchronize(with: folder); XCTFail() } catch FolderFailure.changedFolder {}
+        let after = await folder.puts
         XCTAssertEqual(restored, after)
         let retained = try await b.days()
         XCTAssertEqual(retained.count, 1)
     }
 
-    func testOnlyMergedAttachmentsDownloadAndV1CannotReplaceALocalOriginal() async throws {
+    func testOnlyMergedAttachmentsDownloadAndCollisionsPreserveOriginal() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try JournalStore(folder: root)
-        let cloud = MemoryCloud(pageSize: 1)
+        let folder = MemoryFolder()
         let file = MediaFile(name: "照片.jpg")
         let day = Day(Sample.midday, zone: .gmt)
         var note = Sample.note("跨页")
@@ -793,51 +701,48 @@ final class SynchronizationTests: XCTestCase {
         let entry = JournalEntry(day: day, passages: [note])
         let deleted = JournalEntry(day: day, removals: [note.id: Sample.midday + 5])
         let proof = AttachmentProof(fileName: file.fileName, size: 1, digest: Data(repeating: 0, count: 32))
-        try await cloud.seed(entry, id: "entry-photo", proofs: [file.id.uuidString: proof])
-        try await cloud.seed(deleted, id: "entry-removed")
-        try await store.chooseSync(enabled: true, account: "A")
-        try await store.synchronize(with: cloud)
-        let calls = await cloud.fetches
+        try await folder.seed(entry, id: "entry-photo", proofs: [file.id.uuidString: proof])
+        try await folder.seed(deleted, id: "entry-removed")
+        try await store.enableTestFolder()
+        try await store.synchronize(with: folder)
+        let calls = await folder.fetches
         let visible = try await store.days()
         XCTAssertTrue(visible.isEmpty)
         XCTAssertEqual(calls, 0)
 
         let importing = try JournalStore(folder: root.appending(path: "import"))
-        let old = MemoryCloud()
-        let legacy = try CloudAsset()
-        try Data([1, 2, 3]).write(to: legacy.url)
+        let old = MemoryFolder()
         try importing.media.save(Data([9, 8, 7]), as: file)
-        try await old.seed(entry, id: "entry-before", legacy: true)
-        await old.seedMedia(file, payload: .asset(legacy), legacy: true)
-        try await importing.chooseSync(enabled: true, account: "A")
+        try await old.seed(entry, id: "entry-before", proofs: [file.id.uuidString: proof])
+        try await importing.enableTestFolder()
         do { try await importing.synchronize(with: old); XCTFail("冲突附件不能自动覆盖") }
-        catch CloudVault.Failure.invalidObject {}
-        let cursor = try await importing.agreement()
-        XCTAssertNil(cursor?.legacyCursor)
+        catch JournalFailure.invalid {}
+        let retained = try await importing.days()
+        XCTAssertTrue(retained.isEmpty)
         XCTAssertEqual(try importing.media.load(file), Data([9, 8, 7]))
     }
 
-    func testCorruptOrIncompleteBatchNeverAdvancesCursor() async throws {
+    func testCorruptOrIncompletePageNeverChangesVisibleDays() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try JournalStore(folder: root)
-        let cloud = MemoryCloud()
-        try await store.chooseSync(enabled: true, account: "A")
+        let folder = MemoryFolder()
+        try await store.enableTestFolder()
         let original = try await store.agreement()
         let missing = MediaFile(name: "sound.m4a")
         var audio = Sample.note("声音")
         audio.blocks.append(DiaryBlock(kind: .audio, assets: [missing]))
         let entry = JournalEntry(day: Day(Sample.midday), passages: [audio])
         let proofs = [missing.id.uuidString: AttachmentProof(fileName: missing.fileName, size: 1, digest: Data(repeating: 1, count: 32))]
-        try await cloud.seed(entry, id: "entry-missing", proofs: proofs)
-        do { try await store.synchronize(with: cloud); XCTFail() } catch JournalFailure.unavailableMedia {}
+        try await folder.seed(entry, id: "entry-missing", proofs: proofs)
+        do { try await store.synchronize(with: folder); XCTFail() } catch JournalFailure.unavailableMedia {}
         let pending = try await store.agreement()
         XCTAssertEqual(pending, original)
         let absent = try await store.days()
         XCTAssertTrue(absent.isEmpty)
         let invalid = JournalEntry(day: entry.day, passages: [audio, audio])
-        try await cloud.seed(invalid, id: "entry-missing", proofs: proofs)
-        do { try await store.synchronize(with: cloud); XCTFail() } catch JournalFailure.invalid {}
+        try await folder.seed(invalid, id: "entry-missing", proofs: proofs)
+        do { try await store.synchronize(with: folder); XCTFail() } catch JournalFailure.invalid {}
         let retry = try await store.agreement()
         XCTAssertEqual(retry, original)
     }
@@ -863,20 +768,20 @@ final class SynchronizationTests: XCTestCase {
 
         // A failed second page still protects the first page's download
         // across a restart, without keeping unrelated local leftovers.
-        let cloud = MemoryCloud(pageSize: 1)
-        let (_, proof) = try await cloud.cipher.encrypt(pendingTransfer, from: store.media)
+        let folder = MemoryFolder()
+        let (_, proof) = try await folder.cipher.encrypt(pendingTransfer, from: store.media)
         let part = Passage(beganAt: Sample.midday, blocks: [DiaryBlock(kind: .photo, assets: [pendingTransfer])])
         let entry = JournalEntry(day: Day(Sample.midday), passages: [part])
-        try await cloud.seed(entry, id: "entry-a", proofs: [pendingTransfer.id.uuidString: proof])
-        try await cloud.seed(JournalEntry(day: Day(Sample.midday + 86_400)), id: "entry-b")
-        try await store.chooseSync(enabled: true, account: "A")
-        await cloud.interrupt(after: 1)
-        do { try await store.synchronize(with: cloud); XCTFail() } catch CloudVault.Failure.unavailable {}
+        try await folder.seed(entry, id: "entry-a", proofs: [pendingTransfer.id.uuidString: proof])
+        try await folder.seed(JournalEntry(day: Day(Sample.midday + 86_400)), id: "entry-b")
+        try await store.enableTestFolder()
+        await folder.interrupt(after: 1)
+        do { try await store.synchronize(with: folder); XCTFail() } catch FolderFailure.unavailable {}
         let reopened = try JournalStore(folder: root)
         try await reopened.pruneMedia()
         XCTAssertEqual(try reopened.media.load(pendingTransfer), Data([1, 2, 3]))
         XCTAssertFalse(FileManager.default.fileExists(atPath: reopened.media.url(for: pendingWrite).path))
-        try await reopened.synchronize(with: cloud)
+        try await reopened.synchronize(with: folder)
         try await reopened.pruneMedia()
         XCTAssertEqual(try reopened.media.load(pendingTransfer), Data([1, 2, 3]))
     }
