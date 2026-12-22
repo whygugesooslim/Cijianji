@@ -1,0 +1,309 @@
+[中文](README.md) · English
+
+# Cijianji (此间集)
+
+> Of all the vastness of heaven and earth, I claim this small corner. Never intending a book, the days gather into a volume.
+
+**Cijianji** is a local-first personal journal app for iPhone (iOS 26+) supporting text, photos, voice recordings, and hand-drawn sketches. Six procedurally rendered skies and landscapes hold your days in place. Everything stays on your device by default, syncs across devices through an end-to-end encrypted folder you control, and exports to an open `.diary` archive format that can be verified and unpacked offline on any computer—forever.
+
+[Core Experience](#core-experience) · [Privacy, Sync & Backup](#privacy-sync--backup) · [Build from Source](#build-from-source) · [Performance Baseline](#performance-baseline) · [License](#license) · [Developer's Note](#developers-note) · [Releases](https://github.com/whygugesooslim/Cijianji/releases)
+
+![Overview of Cijianji's home screen, theme picker, writing, reading, month and year views, and six themes](Screenshots/overview.webp)
+
+---
+
+## Core Experience
+
+### Six Worlds & Intuitive Gestures
+
+The home screen has no persistent buttons—left alone, it reads like a living wallpaper. Days you have written about rest as quiet points of light inside clouds, nebulae, and water. Tap to open an entry, or press and hold empty space to watch fine motes of light drift toward your recorded days; slide slowly to illuminate one, and lift to read.
+
+- **Spread to write**: Spread two fingers outward on the home screen to start writing, with automatic saving. Tap **Done** to read, swipe horizontally to move between days, and tap the quill icon to add more.
+- **Pinch to zoom out**: Pinch once for the **Month** overview (tap any date to read directly; close to return to that month), and pinch again for the **Year** overview.
+- **Tap empty space**: Reveal themes, search, and a random memory. Long-pressing the app icon on the Home Screen also offers quick actions for writing, searching, and revisiting a random day.
+
+<p align="center">
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp" width="32%" alt="Swiping along the arc to preview all six themes"></a>
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp" width="32%" alt="Spreading two fingers on the home screen to open the writing page"></a>
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp" width="32%" alt="Pinching from the home screen into month view and year view"></a>
+  <br>
+  <sub>Arc theme picker · Spread to write · Pinch for month & year views</sub>
+</p>
+
+<details>
+<summary>Month & year view screenshots</summary>
+
+<p align="center">
+  <a href="Screenshots/month.webp"><img src="Screenshots/month.webp" width="40%" alt="Dates arranged in month view"></a>
+  <a href="Screenshots/year.webp"><img src="Screenshots/year.webp" width="40%" alt="Months arranged in year view"></a>
+  <br>
+  <sub>Month view · Year view</sub>
+</p>
+
+</details>
+
+### Writing, Time & Sealing
+
+Multiple notes written on the same day flow together chronologically, each closing with its own quiet timestamp and optional city or place name.
+
+- **Before 5:00 AM still belongs to yesterday**: Writing between midnight and 4:59 AM defaults to yesterday's page (unless yesterday is already sealed), while the passage stamp faithfully records the actual local time. Tap the header date while editing to switch between today and yesterday or delete an unsealed day; tap a stamp to move a passage across unsealed days while keeping its original timestamp.
+- **No regrets (sealing)**: Today and yesterday remain editable; older days seal automatically into read-only pages. Press and hold **Done** until the ring completes to seal an entry early. Any passages added later after sealing are kept alongside the original for comparison.
+- **Text, photos, voice & sketches**: Tap `+` to weave in—or post standalone—photos, voice notes, and drawings.
+  - **Text**: Tap `Aa` for headings, ink tones, font sizes, and inline styles. Short text-only notes automatically scale up with generous breathing room when read.
+  - **Photos**: Adjacent uncaptioned photos in the same passage automatically tile in their original order and aspect ratios. Long-press to caption, reorder, split, or merge groups; tap for full-screen high-resolution zoom.
+  - **Voice**: Scrub horizontally along the waveform to seek and scroll vertically through the entry; playback pauses automatically on calls or headphone disconnects.
+  - **Sketches**: Dedicated canvas with color, stroke width, eraser, and undo; long-press to add or edit captions.
+
+<p align="center">
+  <a href="Screenshots/writing.webp"><img src="Screenshots/writing.webp" width="32%" alt="Writing interface with keyboard, body text, and passage stamp"></a>
+  <a href="Screenshots/reading.webp"><img src="Screenshots/reading.webp" width="32%" alt="Reading layout of the completed entry"></a>
+  <a href="Screenshots/photos-audio.webp"><img src="Screenshots/photos-audio.webp" width="32%" alt="Automatically tiled photos with caption and audio waveform"></a>
+  <br>
+  <sub>Writing · Reading · Photos & voice</sub>
+</p>
+
+<details>
+<summary>More typography & media layouts</summary>
+
+<p align="center">
+  <a href="Screenshots/short-note.webp"><img src="Screenshots/short-note.webp" width="32%" alt="Type scale and whitespace for a single sentence"></a>
+  <a href="Screenshots/voice-note.webp"><img src="Screenshots/voice-note.webp" width="32%" alt="Inline voice player between paragraphs"></a>
+  <a href="Screenshots/long-note.webp"><img src="Screenshots/long-note.webp" width="32%" alt="Long-form entry with headings"></a>
+  <br>
+  <sub>Short note · Text & voice · Long form</sub>
+</p>
+
+</details>
+
+### On This Day & Combined Search
+
+Two ways back into your past—serendipity and precision:
+
+- **On This Day**: Whenever past years hold entries for today's date, tapping empty space reveals an **On This Day** prompt starting with the most recent year. Swipe across years or jump from the footer; once read for the day it quietly tucks away and remains accessible from an empty search panel.
+- **Combined Search**: Searches body text, photo/sketch captions, cities, places, and post-seal additions, with filters for a full year, custom date range, and media type (**All / Photos / Audio / Sketches**).
+
+| Query | Matches |
+| --- | --- |
+| `杭州 雨` | Space-separated terms that must all appear on the same day (even across different passages or location stamps) |
+| `杭州 雨 -西湖` | Matches above while excluding days containing `西湖` |
+| `下雨` | Exact phrase matches first, followed by ordered Chinese character matches separated by up to three characters |
+| `“下雨”` | Exact contiguous phrase match using straight or curly quotes |
+
+<details>
+<summary>More filtering details</summary>
+
+- Tap the calendar icon to pick a full year or an inclusive start–end date range.
+- Leave the search field empty and pick **Photos** or **Sketches** to browse each day's first caption without decoding full images.
+- Results are ordered newest-first by day with subtle inline hit highlights.
+
+</details>
+
+### Themes & Typography
+
+Three light scenes (*Daybreak Nebula*, *River of Dreams*, *Clouds at Dawn & Dusk*) and three dark scenes (*Starlight*, *Silent Milky Way*, *Fleeting Fragments*) sit along a subtle bottom arc. On *River of Dreams*, tap the water or title again to toggle between **Ripples** and **Glass** finishes; *Clouds at Dawn & Dusk* tints its light gap according to the local time of that day's first entry.
+
+Long-press **Themes** from the home menu—or tap the gear icon in the theme picker—to open Settings, preview body fonts (default handwritten Kai, Classic, Song, and thin PingFang), and configure automatic light/dark switching or per-switch randomization.
+
+<p align="center">
+  <a href="Screenshots/theme-arc.webp"><img src="Screenshots/theme-arc.webp" width="32%" alt="Daybreak Nebula centered on the bottom arc"></a>
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp" width="32%" alt="River of Dreams transitioning between ripples and glass facets"></a>
+  <a href="Screenshots/theme-fragments.webp"><img src="Screenshots/theme-fragments.webp" width="32%" alt="Fleeting Fragments dark theme preview"></a>
+  <br>
+  <sub>Daybreak Nebula · River of Dreams (Ripples & Glass) · Fleeting Fragments</sub>
+</p>
+
+<details>
+<summary>All six home screen themes</summary>
+
+<p align="center">
+  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="Daybreak Nebula light nebula and fine stars"></a>
+  <a href="Screenshots/clouds.webp"><img src="Screenshots/clouds.webp" width="32%" alt="Clouds at Dawn & Dusk"></a>
+  <a href="Screenshots/river.webp"><img src="Screenshots/river.webp" width="32%" alt="River of Dreams water surface"></a>
+  <br>
+  <sub>Daybreak Nebula · Clouds at Dawn & Dusk · River of Dreams</sub>
+</p>
+
+<p align="center">
+  <a href="Screenshots/starlight.webp"><img src="Screenshots/starlight.webp" width="32%" alt="Starlight dark nebula"></a>
+  <a href="Screenshots/milky-way.webp"><img src="Screenshots/milky-way.webp" width="32%" alt="Silent Milky Way"></a>
+  <a href="Screenshots/fragments.webp"><img src="Screenshots/fragments.webp" width="32%" alt="Fleeting Fragments"></a>
+  <br>
+  <sub>Starlight · Silent Milky Way · Fleeting Fragments</sub>
+</p>
+
+</details>
+
+---
+
+## Privacy, Sync & Backup
+
+Cijianji requires no account and no proprietary cloud service. Local storage, cross-device sync, and long-term archival keep clean security boundaries:
+
+| Layer | Storage / Transport | Encryption & Credentials | Highlights |
+| --- | --- | --- | --- |
+| **App Lock** | Local SQLCipher DB + chunk-encrypted media | Passcode / Face ID / Dual-factor + **App Lock Recovery Key** | Hides past entries while allowing **locked isolated writing** that merges upon next unlock |
+| **Folder Sync** | User-chosen dedicated empty folder (e.g., iCloud Drive) | Client-side encrypted batches + **Dedicated Sync Recovery Key** | Never uploads local DB or keys; merges offline edits & preserves sealed conflicts side by side |
+| **Encrypted Backup** | Single `.diary` archive file | Shares the **App Lock Recovery Key** (32 hex chars) | Full-stream integrity verification, non-destructive missing-day restore, and missing-asset repair |
+| **Offline Unpack & Export** | In-app plaintext export / Desktop CLI | Open format + [`Tools/unpack_diary.py`](Tools/unpack_diary.py) | Unpacks to daily Markdown + `media/` + JSON with only Python—no app, Apple ID, or network needed |
+
+> **Important**: The App Lock/Backup Recovery Key (8 groups × 4 chars) and the Folder Sync Recovery Key (8 groups × 8 chars) are completely independent and **shown only once upon creation**. Store them safely apart from your backups.
+
+<details>
+<summary>App Lock, unlock modes & writing while locked</summary>
+
+- **Unlock modes**: Choose a journal passcode (6-digit, custom numeric, or alphanumeric), Face ID quick unlock (with passcode fallback), or Face ID + passcode dual verification. The screen masks immediately on backgrounding and locks after 1 minute by default (configurable in Settings).
+- **Writing while locked**: When locked, past entries disappear from the home screen, yet anyone holding the unlocked iPhone can still spread two fingers to write a new entry. Tapping **Done** lets you review and edit only the current session; leaving hides it until unlock, when the separately encrypted inbox merges into the proper day (or saves alongside if that day is sealed).
+- **Emergency access & reset**: After re-enrolling Face ID, unlock once with your journal passcode and re-authorize Face ID. If biometrics fail or you forget your passcode, iOS device authentication paired with your full recovery key grants access or resets the passcode.
+
+<p align="center">
+  <a href="Screenshots/theme-settings.webp"><img src="Screenshots/theme-settings.webp" width="32%" alt="Gear icon in the theme picker opens Settings"></a>
+  <a href="Screenshots/settings.webp"><img src="Screenshots/settings.webp" width="32%" alt="Settings screen reference"></a>
+  <a href="Screenshots/app-lock.webp"><img src="Screenshots/app-lock.webp" width="32%" alt="Passcode type options for App Lock"></a>
+  <br>
+  <sub>Settings entry · Settings & storage reference · Passcode types</sub>
+</p>
+
+</details>
+
+<details>
+<summary>Folder Sync setup & merge behavior</summary>
+
+To read and write the same journal across multiple devices, place the dedicated sync folder in iCloud Drive (choosing "On My iPhone" keeps files local to that device):
+
+1. On your first device, open **Settings → Folder Sync → Choose Sync Folder**, and create/select a **dedicated empty folder**.
+2. Record the Sync Recovery Key (8 groups × 8 characters) in order, complete the confirmation check, and enable sync.
+3. Once your cloud drive syncs the folder to another device, select the same folder there and enter the same Sync Recovery Key.
+
+**How merging works**:
+- Text, captions, tombstones, and attachments are encrypted locally before writing; each device maintains its own local database and search index.
+- Sync checks run automatically on launch, foregrounding, unlock, and finishing an entry, or manually via **Sync Now**. Delivery latency between devices depends on your cloud drive provider.
+- Offline passages written on the same day merge chronologically by timestamp. If one device sealed that day early, subsequent edits from another device are preserved separately for comparison.
+- Turning sync off keeps all data both locally and in the folder. To switch folders, turn sync off first.
+
+</details>
+
+<details>
+<summary>Encrypted backups, exports & desktop offline unpacker</summary>
+
+In **Settings → Encrypted Backup & Restore**, every `.diary` archive opens with the recovery key (or legacy password) used when it was created:
+
+| Action | Behavior |
+| --- | --- |
+| Export Encrypted Backup | Packs all entries and original media into a single AES-256-GCM authenticated `.diary` file |
+| Verify Backup | Authenticates every chunk to EOF and reports day/asset counts without touching local data |
+| Restore Backup | Fills in missing days only; if a day differs locally, keeps the local copy and lists the date without overwriting sealed days |
+
+Under **Local Storage**, **Check Integrity** verifies local records and attachments, and **Repair Missing Attachments** restores verified original files from a backup without altering journal text. **Export Journal** supports single, multiple, date-range, or full exports to **Plain Text**, **Text & Original Media**, or **Journal PDF**.
+
+**Unpack offline on any computer (no app, Apple ID, or internet required)**
+
+With Python 3.9+, run from `Tools/` (use `py` instead of `python3` on Windows):
+
+```sh
+python3 -m pip install cryptography
+python3 unpack_diary.py journal.diary --verify
+python3 unpack_diary.py journal.diary --output my-journal --json
+```
+
+Enter your recovery key at the hidden prompt. Output includes daily `YYYY-MM-DD.md` files (with headings, inline styles, embedded photos/sketches, and audio links into `media/`) plus an optional `journal.json`. See [Tools/FORMAT.md](Tools/FORMAT.md) for the full binary specification.
+
+</details>
+
+---
+
+## Build from Source
+
+- **Requirements**: iPhone running iOS 26+, Xcode 26.3+, Swift 6.
+- **Clone & run**:
+
+```sh
+git clone https://github.com/whygugesooslim/Cijianji.git
+cd Cijianji
+```
+
+Open [Diary.xcodeproj](Diary.xcodeproj) in Xcode, choose the `Diary` scheme and an iPhone Simulator, and press `⌘R`. The first build fetches [SQLCipher.swift 4.22.0](https://github.com/sqlcipher/SQLCipher.swift/tree/4.22.0) and runs [Tools/Scenery/bake.sh](Tools/Scenery/bake.sh) to pre-render scenery assets locally with Metal.
+
+- **Running on a physical iPhone**: Change `DIARY_BUNDLE_ID` in project build settings to your own identifier and pick your Development Team under `Diary → Signing & Capabilities` (free Personal Team profiles require re-signing every 7 days).
+
+### Project Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `Diary/App/` | App entry point, state coordination, and Folder Sync wiring |
+| `Diary/Domain/` | Journal domain models, 5:00 AM day boundary, stamps, and sealing rules |
+| `Diary/Storage/` | SQLCipher persistence, search index, sync merge engine, and locked writing inbox |
+| `Diary/Sky/` | Procedural composition, light-dust physics, and Metal/offscreen rendering for all six themes |
+| `Diary/Composer/` | Span-based rich text, photo tiling, audio recording/playback, and drawing canvas |
+| `Diary/Privacy/` | App Lock, recovery keys, and 1 MiB chunk-authenticated media encryption |
+| `Diary/Transfer/` | `.diary` encrypted backup/restore and PDF/plaintext export |
+| `Diary/UI/` | Home screen, month/year overviews, reading/writing transitions, and settings sheets |
+| `Tools/` | Offline unpacker [`unpack_diary.py`](Tools/unpack_diary.py), [archive spec](Tools/FORMAT.md), and scenery baker |
+
+<details>
+<summary>Running automated tests</summary>
+
+- Press `⌘U` in Xcode to run unit and UI tests. For Photos and Files integration tests, use a simulator whose name starts with `DiaryIntegration-` containing at least two sample photos.
+- With Python 3.9+ and `cryptography` installed, run `python3 -B Tools/test_archive.py` from the repository root to cross-verify Swift-generated `.diary` archives against the Python unpacker.
+
+</details>
+
+---
+
+## Performance Baseline
+
+Measured on a 10-year encrypted dataset (3,650 days) across Simulator and macOS:
+
+| Scenario | Dataset & Setup | Measured Result | Test Reference |
+| --- | --- | --- | --- |
+| **Mixed CJK / Latin / numeric search** | 3,650 days × 2,048 chars (locked), 7 queries × 3 runs | Median `62–74 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
+| **First-batch search latency** | 3,650 days × 2,048 chars (locked), 24 runs (incl. debounce) | Single term p95 `~154 ms`, combined `~187 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
+| **Folder Sync** | Two locked Mac libraries, 3,650 days + 730 assets (115 batches) | Entry- & byte-identical; 0 extra files on repeat sync | [FolderSyncTests.swift](Tests/FolderSyncTests.swift) · [SynchronizationTests.swift](Tests/SynchronizationTests.swift) |
+| **High-res photo zoom peak RAM** | 48 MP encrypted photo / 16,384 × 3,800 panorama (serial decode) | `98 MiB` / `111 MiB` | — |
+| **Home screen glow draw** | All 6 themes, 7 visible entries, pre-rendered cache hit | Main-thread median `0.09–0.28 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
+| **Backup verify & integrity check** | 64 MiB encrypted assets (1 MiB chunks) / 3,650-day archive | `123–129 ms` / `~275 ms`, RAM delta `< 3 MiB` | [test_archive.py](Tools/test_archive.py) |
+
+<details>
+<summary>Historical before/after optimization benchmarks (1.8.3 – 1.12.x)</summary>
+
+- **Photo detail zoom (1.12.4)**: Switching dual detail requests to serial decoding lowered peak memory from `141 → 98 MiB` (48 MP encrypted) and `163 → 111 MiB` (unencrypted panorama), trading a modest increase in total dual-tile completion time.
+- **Mixed-script search (1.12.2)**: Median DB query time across 7 mixed queries in a 3,650-day locked library dropped from `1.76–1.86 s` to `62–74 ms`.
+- **Span-based rich text (1.12.1)**: On a 1,950-character sample with 20 styled spans, JSON size dropped from `28,172 → 6,910` bytes and average style extraction dropped from `2.2 → 0.31 ms`.
+- **Location + photo filter (1.10.0)**: Filtering by media before text search cut query time on 3,650 locked days from `~67 ms` to `~2 ms`.
+- **First-frame readiness & memory (1.8.3 vs 1.8.2, iPhone 17 Simulator)**: First launch theme picker `410 → 285 ms` (-30.5%), light home `571 → 403 ms` (-29.4%), dark home `683 → 633 ms` (-7.3%); memory after closing theme picker `142.1 → 106.2 MiB` (-25.3%).
+
+</details>
+
+---
+
+## License
+
+Original Project: **此间集 (Cijianji)**  
+Original Repository: [https://github.com/whygugesooslim/Cijianji](https://github.com/whygugesooslim/Cijianji)
+
+Licensed under the [Cijianji Non-Commercial License 1.0](LICENSE). Non-commercial use, modification, and redistribution must preserve the original project name, repository link, and license notice, state major changes, and provide the corresponding complete source code free of charge under the same license. Commercial use requires prior written permission—please reach out via [Issues](https://github.com/whygugesooslim/Cijianji/issues).
+
+Usage terms for theme artwork, icons, and overview images are defined in Section 5 of the license. Embedded fonts are licensed under [SIL Open Font License 1.1](Diary/Resources/Font-Licenses.txt); SQLCipher licensing is in [Diary/SQLCipher-LICENSE.txt](Diary/SQLCipher-LICENSE.txt).
+
+---
+
+## Developer's Note
+
+Honestly, the first reason I wanted to keep a journal on my phone was simply that I suddenly felt my handwriting had turned terrible.
+
+I used to keep paper diaries, yet picking up a pen today no longer feels the way it did back in school. If I was going to move onto a phone, I figured it at least had to be a place I enjoyed looking at and felt comfortable using. Unfortunately for me, I love reinventing the wheel—out of the tiniest personal whim, I can end up building something unexpectedly intricate. So, just to persuade myself to jot down a few lines on my phone, I built **Cijianji** on my own with the help of AI.
+
+I keep calling it a diary, though *idle thoughts and stray notes* (*闲思杂记*) fits better: a passing feeling, a mood that needs letting out, or a small detail from an ordinary day—sometimes no more than a single sentence. Handing years of those fragments to a cloud service always left me uneasy: what if it shuts down one day? I wanted a quiet place where my words stay firmly on my own phone. In an era overflowing with AI-generated writing—ironically, I even leaned on AI to build this app and organize its documentation—it feels increasingly rare when someone still chooses to write something of their own. Even a single line is worth keeping.
+
+For a journal to invite you in, it has to feel effortless and look good. I obsess over small things: if all I write today is *"The boat is almost at the shore,"* setting it like a long essay leaves the whole page feeling hollow. So when you come back to read a short note, the type gently grows larger and settles lower on the page; add a photograph beneath it, and the text steps back to its normal size while multiple photos arrange themselves in their original order and proportions. Even a single sentence should make a page you want to linger on.
+
+The home screen follows the same instinct. I wanted it to stand on its own as a wallpaper, with entries tucked quietly inside clouds, starlight, and water—no prominent buttons in sight. Spread two fingers to write; pinch to step out to the month or year. Hold empty space and fine motes of light (*light dust*) drift in from every direction to reveal where your days are resting. Once you start writing, earlier paragraphs and toolbar icons gently recede so only the sentence under your cursor stays bright. Nothing should interrupt the thought of that moment.
+
+Most of my own writing happens after midnight. By the time the day settles down and I lie in bed, the clock has usually crossed zero—yet in my head, I am still writing about the day that just ended. That is why starting a note before 5:00 AM defaults to yesterday's page: lines written at 00:43 on the 15th stay on the 14th, while the small stamp underneath honestly reads `15 · 00:43`. I love that tiny line. Flipping back years from now, glancing at the stamps across a run of entries, I will probably laugh: *midnight again? I really did love brooding late at night.*
+
+As for why only today and yesterday remain editable while older days automatically seal into read-only pages, that comes from a small fear of my own. Re-reading something from a few days ago often feels embarrassing enough to delete on impulse; yet read those exact same words years later, and they turn out to be precious. Let what was written stay written, and leave unwritten days empty—respect who you were then, with no regrets.
+
+While crafting the six themes, I kept returning to the feeling that time moves like a river, and sometimes like a dream—from the pale daylight scenes of *Daybreak Nebula*, *Clouds at Dawn & Dusk*, and *River of Dreams*, to the night skies of starlight and fleeting fragments. After years of writing here, scrolling backward might feel like drifting upstream along that river, picking up a single glimmering piece and meeting yourself from another year.
+
+And why the name **Cijianji** (*此间集*)? *Cijian* means both *right here, right now* and a small world belonging solely to yourself—*of all the vastness of heaven and earth, I claim this small corner*. Write a little today, a little tomorrow; over time, without ever setting out to write a book, the days naturally gather into a volume (*ji*).
+
+Of course, there is one more reason: I just think the three characters **此间集** sound lovely together.
