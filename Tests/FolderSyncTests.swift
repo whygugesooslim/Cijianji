@@ -1,4 +1,5 @@
 import CryptoKit
+import SQLCipher
 import XCTest
 @testable import Diary
 
@@ -41,6 +42,355 @@ final class FolderSyncTests: XCTestCase {
         await sync.update(manual: manual) {}
         XCTAssertNil(sync.message, line: line)
         XCTAssertNotNil(sync.lastCheck, line: line)
+    }
+
+    func testNoEchoSupersededGapAndExplicitReseedOfMissingHead() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let a = try JournalStore(folder: root.appending(path: "a"))
+        let b = try JournalStore(folder: root.appending(path: "b"))
+        let source = FolderSync(store: a, keys: MemorySecrets())
+        let other = FolderSync(store: b, keys: MemorySecrets())
+        let key = try await create(dir, using: source)
+        try await join(dir, using: other, secret: key)
+        func pages() throws -> [URL] {
+            try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent.hasPrefix("page-") }
+        }
+        var part = Sample.note("第一版")
+        try await Sample.write(a, [part])
+        try await run(source)
+        try await run(other)
+        let old = try XCTUnwrap(pages().first)
+        part.blocks[0].text = "后来补的一句"
+        let updated = try await Sample.write(a, [part], at: Sample.midday + 4)
+        try await run(source)
+        try await run(other)
+        XCTAssertEqual(try pages().count, 2)
+        let current = try XCTUnwrap(pages().first { $0 != old })
+
+        // A pre-upgrade reader has digests but no per-head page locations.
+        try JournalDatabase(folder: root.appending(path: "b")).execute("DROP TABLE folder_sources")
+        try fm.removeItem(at: old)
+        try await run(other)
+        try await run(source)
+        XCTAssertEqual(try pages(), [current])
+        try fm.removeItem(at: current)
+        try JournalDatabase(folder: root.appending(path: "b")).execute("DELETE FROM folder_sources")
+        await other.update(manual: false) { XCTFail() }
+        XCTAssertEqual(other.message, FolderFailure.missingPage.localizedDescription)
+        XCTAssertTrue(try pages().isEmpty)
+        try await join(dir, using: other, secret: key)
+        try await run(other)
+        XCTAssertEqual(try pages().count, 1)
+        let c = try JournalStore(folder: root.appending(path: "c"))
+        let newcomer = FolderSync(store: c, keys: MemorySecrets())
+        try await join(dir, using: newcomer, secret: key)
+        try await run(newcomer)
+        let restored = try await c.entry(updated.day)
+        XCTAssertEqual(restored, updated)
+        let reseeded = try XCTUnwrap(pages().first)
+        part.blocks[0].text = "重新接入后又写了一句"
+        let changed = try await Sample.write(b, [part], at: Sample.midday + 8)
+        try await run(other)
+        try fm.removeItem(at: reseeded)
+        try await run(other)
+        try await run(newcomer)
+        let final = try await c.entry(updated.day)
+        XCTAssertEqual(final, changed)
+    }
+
+    func testManualCleanupResumesAndOfflineReplicaKeepsItsEdits() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let writer = try JournalStore(folder: root.appending(path: "a"))
+        let reader = try JournalStore(folder: root.appending(path: "b"))
+        let source = FolderSync(store: writer, keys: MemorySecrets())
+        let other = FolderSync(store: reader, keys: MemorySecrets())
+        let key = try await create(dir, using: source)
+        let vault = try await FolderVault.open(XCTUnwrap(source.link))
+        var first = Sample.note("初稿")
+        let day = try await Sample.write(writer, [first]).day
+        try await run(source)
+        try await join(dir, using: other, secret: key)
+        try await run(other)
+        try await Sample.write(reader, [first, Sample.note("离线补写", at: Sample.midday + 2)], at: Sample.midday + 3)
+        first.blocks[0].text = "定稿"
+        try await Sample.write(writer, [first], at: Sample.midday + 4)
+        try await run(source)
+        let later = Sample.midday + 86_400
+        let sealed = try await Sample.write(writer, [Sample.note("封存", at: later)], at: later, mode: .seal)
+        try await run(source)
+        let before = try await vault.inventory().pages
+        XCTAssertGreaterThanOrEqual(before.count, 3)
+        do {
+            _ = try await vault.tidy(known: before, candidates: [:], cipher: key,
+                                     request: FolderCleanup(archive: nil)) { throw CancellationError() }
+            XCTFail()
+        } catch is CancellationError {}
+        let interrupted = try await vault.inventory().pages
+        XCTAssertTrue(before.isSubset(of: interrupted))
+        XCTAssertGreaterThan(interrupted.count, before.count)
+        await source.update(manual: true, cleanup: FolderCleanup(archive: nil)) {}
+        XCTAssertTrue(source.message?.contains("减少") == true, source.message ?? "")
+        let compact = try await vault.inventory().pages
+        XCTAssertEqual(compact.count, 1)
+        try await run(other)
+        // The folder picker can finish during an automatic merge.
+        await source.update(manual: false) {
+            await source.update(manual: true, cleanup: FolderCleanup(archive: nil)) {}
+        }
+        XCTAssertTrue(source.message?.contains("减少") == true, source.message ?? "")
+        let merged = try await writer.entry(day)
+        let fromReader = try await reader.entry(day)
+        XCTAssertEqual(merged, fromReader)
+        XCTAssertEqual(merged?.passages.map { $0.blocks[0].text }, ["定稿", "离线补写"])
+        let fresh = try JournalStore(folder: root.appending(path: "c"))
+        let joining = FolderSync(store: fresh, keys: MemorySecrets())
+        try await join(dir, using: joining, secret: key)
+        try await run(joining)
+        let restored = try await fresh.entry(day)
+        let received = try await fresh.entry(sealed.day)
+        XCTAssertEqual(restored, merged)
+        XCTAssertEqual(received, sealed)
+    }
+
+    func testLatePageAfterReseedRestoresMediaProtectionWithoutRevivingDeletedDay() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let a = try JournalStore(folder: root.appending(path: "a"))
+        let b = try JournalStore(folder: root.appending(path: "b"))
+        let source = FolderSync(store: a, keys: MemorySecrets())
+        let peer = FolderSync(store: b, keys: MemorySecrets())
+        let key = try await create(dir, using: source)
+        let file = MediaFile(name: "曾有一张照片.jpg")
+        try a.media.save(Data([4, 7]), as: file)
+        var note = Sample.note("后来删除的记录")
+        note.blocks.append(DiaryBlock(kind: .photo, assets: [file]))
+        let original = try await Sample.write(a, [note])
+        try await run(source)
+        let historical = try XCTUnwrap(fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent.hasPrefix("page-") })
+        try await join(dir, using: peer, secret: key)
+        try await run(peer)
+        let ticket = try await b.begin(original.day, at: Sample.midday + 1, zone: .gmt)
+        try await b.remove(ticket, at: Sample.midday + 2, zone: .gmt)
+        try await run(peer)
+
+        let later = Date.now + 31 * 86_400
+        let db = try JournalDatabase(folder: root.appending(path: "b"))
+        let aside = root.appending(path: "迟到的批次")
+        try fm.moveItem(at: historical, to: aside)
+        try await join(dir, using: peer, secret: key)
+        try await run(peer)
+        XCTAssertEqual(try db.orphanCandidates(at: later), [file.id])
+        try fm.moveItem(at: aside, to: historical)
+        try await run(peer)
+        let visible = try await b.days()
+        XCTAssertTrue(visible.isEmpty)
+        XCTAssertTrue(try db.orphanCandidates(at: later).isEmpty)
+        let newcomer = try JournalStore(folder: root.appending(path: "c"))
+        let joining = FolderSync(store: newcomer, keys: MemorySecrets())
+        try await join(dir, using: joining, secret: key)
+        try await run(joining)
+        let fresh = try await newcomer.days()
+        XCTAssertTrue(fresh.isEmpty)
+    }
+
+    func testPeerRemovalRetiresOnlyThePublishersObsoleteReferenceDuringCleanup() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let archive = try makeFolder(root, name: "留存")
+        let a = try JournalStore(folder: root.appending(path: "a"))
+        let b = try JournalStore(folder: root.appending(path: "b"))
+        let source = FolderSync(store: a, keys: MemorySecrets())
+        let peer = FolderSync(store: b, keys: MemorySecrets())
+        let key = try await create(dir, using: source)
+        let vault = try await FolderVault.open(XCTUnwrap(source.link))
+        let removed = MediaFile(name: "移除.jpg"), kept = MediaFile(name: "保留.jpg")
+        try a.media.save(Data([1, 2]), as: removed)
+        try a.media.save(Data([3, 4]), as: kept)
+        var note = Sample.note("原图")
+        note.blocks.append(DiaryBlock(kind: .photo, assets: [removed, kept]))
+        let first = try await Sample.write(a, [note])
+        try await run(source)
+        try await join(dir, using: peer, secret: key)
+        try await run(peer)
+        note.blocks[1].assets = [kept]
+        try await Sample.write(b, [note], at: Sample.midday + 1)
+        try await run(peer)
+        let before = try await vault.inventory().pages
+        try await run(source)
+        let received = try await vault.inventory().pages
+        XCTAssertEqual(received, before)
+        // A peer must never publish under the original writer's identity.
+        await peer.update(manual: true, cleanup: FolderCleanup(archive: nil)) {}
+        let later = Date.now + 31 * 86_400
+        let untouched = try await b.tidy(vault, cipher: key, request: FolderCleanup(archive: archive), at: later)
+        XCTAssertTrue(untouched.archived.isEmpty)
+        let db = try JournalDatabase(folder: root.appending(path: "a"))
+        try db.execute("DELETE FROM folder_sources") // upgrade from a page-only index
+        await source.update(manual: true, cleanup: FolderCleanup(archive: nil)) {}
+        XCTAssertTrue(source.message?.contains("减少") == true, source.message ?? "")
+        XCTAssertFalse(try db.hasUnknownSources)
+        let now = try await a.tidy(vault, cipher: key, request: FolderCleanup(archive: archive))
+        XCTAssertTrue(now.archived.isEmpty)
+        let result = try await a.tidy(vault, cipher: key, request: FolderCleanup(archive: archive), at: later)
+        XCTAssertEqual(result.archived, [removed.id])
+        let fresh = try JournalStore(folder: root.appending(path: "c"))
+        let joining = FolderSync(store: fresh, keys: MemorySecrets())
+        try await join(dir, using: joining, secret: key)
+        try await run(joining)
+        let receivedDay = try await fresh.entry(first.day)
+        XCTAssertEqual(receivedDay?.media, [kept])
+        XCTAssertEqual(try fresh.media.load(kept), Data([3, 4]))
+    }
+
+    func testManualArchiveHonorsGraceTombstonesAndVerifiedCopy() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let archive = try makeFolder(root, name: "单独留存")
+        let writer = try JournalStore(folder: root.appending(path: "a"))
+        let sync = FolderSync(store: writer, keys: MemorySecrets())
+        let key = try await create(dir, using: sync)
+        let vault = try await FolderVault.open(XCTUnwrap(sync.link))
+        let file = MediaFile(name: "照片.jpg")
+        let name = "media-" + file.id.uuidString + ".cij"
+        try writer.media.save(Data(repeating: 0x2D, count: FileFrames.chunk + 73), as: file)
+        var part = Sample.note("待删除")
+        part.blocks.append(DiaryBlock(kind: .photo, assets: [file]))
+        let day = try await Sample.write(writer, [part]).day
+        try await run(sync)
+        let bytes = try Data(contentsOf: dir.appending(path: name))
+        let ticket = try await writer.begin(day, at: Sample.midday + 1, zone: .gmt)
+        try await writer.remove(ticket, at: Sample.midday + 2, zone: .gmt)
+        try await run(sync)
+        let early = try await writer.tidy(vault, cipher: key, request: FolderCleanup(archive: archive))
+        XCTAssertTrue(early.archived.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: dir.appending(path: name)), bytes)
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: archive.path).isEmpty)
+        let later = Date.now + 31 * 86_400
+        for overlap in [dir, try makeFolder(dir, name: "子目录"), root] {
+            do {
+                _ = try await writer.tidy(vault, cipher: key, request: FolderCleanup(archive: overlap), at: later)
+                XCTFail()
+            } catch FolderFailure.occupied {}
+        }
+        let copy = archive.appending(path: name)
+        try fm.copyItem(at: dir.appending(path: FolderVault.marker), to: archive.appending(path: "Cijian.retired"))
+        try Data(bytes.dropLast()).write(to: copy)
+        do {
+            _ = try await writer.tidy(vault, cipher: key, request: FolderCleanup(archive: archive), at: later)
+            XCTFail()
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: dir.appending(path: name)), bytes)
+        XCTAssertEqual(try Data(contentsOf: copy), bytes.dropLast())
+        try fm.removeItem(at: copy)
+        let db = try JournalDatabase(folder: root.appending(path: "a"))
+        let candidates = try db.proofs(for: [file.id])
+        let known = try await vault.inventory().pages
+        // Stop after the move but before JournalStore can clear the local candidate.
+        let moved = try await vault.tidy(known: known, candidates: candidates, cipher: key,
+                                         request: FolderCleanup(archive: archive)) {}
+        XCTAssertEqual(moved.archived, [file.id])
+        let final = try await writer.tidy(vault, cipher: key, request: FolderCleanup(archive: archive), at: later)
+        XCTAssertEqual(final.archived, [file.id])
+        XCTAssertEqual(try Data(contentsOf: copy), bytes)
+        XCTAssertFalse(fm.fileExists(atPath: dir.appending(path: name).path))
+        let newStore = try JournalStore(folder: root.appending(path: "b"))
+        let newcomer = FolderSync(store: newStore, keys: MemorySecrets())
+        try await join(dir, using: newcomer, secret: key)
+        try await run(newcomer)
+        let tombstone = try await newStore.entry(day)
+        XCTAssertTrue(tombstone?.passages.isEmpty == true)
+    }
+
+    func testCleanupPreservesLiveOriginalAndStopsWhenLatePageArrives() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let archive = try makeFolder(root, name: "另存")
+        let writer = try JournalStore(folder: root.appending(path: "a"))
+        let sync = FolderSync(store: writer, keys: MemorySecrets())
+        let key = try await create(dir, using: sync)
+        let vault = try await FolderVault.open(XCTUnwrap(sync.link))
+        let file = MediaFile(name: "画.png")
+        try writer.media.save(Data([7, 12]), as: file)
+        var part = Sample.note("今天")
+        part.blocks.append(DiaryBlock(kind: .drawing, assets: [file]))
+        let day = try await Sample.write(writer, [part]).day
+        try await run(sync)
+        let initial = try await vault.inventory().pages
+        let page = try XCTUnwrap(initial.first)
+        let payload = try await vault.readPage(page)
+        let db = try JournalDatabase(folder: root.appending(path: "a"))
+        let candidates = try db.proofs(for: [file.id])
+        let kept = try await vault.tidy(known: initial, candidates: candidates, cipher: key,
+                                        request: FolderCleanup(archive: archive)) {}
+        XCTAssertTrue(kept.archived.isEmpty)
+        let ticket = try await writer.begin(day, at: Sample.midday + 1, zone: .gmt)
+        try await writer.remove(ticket, at: Sample.midday + 2, zone: .gmt)
+        try await run(sync)
+        _ = try await writer.tidy(vault, cipher: key, request: FolderCleanup(archive: nil))
+        let ready = try await vault.inventory().pages
+        XCTAssertFalse(ready.contains(page))
+        do {
+            _ = try await vault.tidy(known: ready, candidates: candidates, cipher: key,
+                                     request: FolderCleanup(archive: archive)) {
+                _ = try await vault.writePage(payload)
+            }
+            XCTFail()
+        } catch FolderFailure.waiting {}
+        let live = try await vault.inventory()
+        XCTAssertTrue(live.originals.contains("media-" + file.id.uuidString))
+        XCTAssertTrue(live.pages.isSuperset(of: ready.union(initial)))
+    }
+
+    func testEvictedOriginalCannotBePublishedOverItsPlaceholder() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let writer = try JournalStore(folder: root.appending(path: "a"))
+        let sync = FolderSync(store: writer, keys: MemorySecrets())
+        _ = try await create(dir, using: sync)
+        let file = MediaFile(name: "图.jpg")
+        try writer.media.save(Data([3, 7]), as: file)
+        var part = Sample.note("文字")
+        part.blocks.append(DiaryBlock(kind: .photo, assets: [file]))
+        try await Sample.write(writer, [part])
+        let name = "media-" + file.id.uuidString + ".cij"
+        let placeholder = dir.appending(path: "." + name + ".icloud")
+        let marker = Data([1, 2, 3])
+        try marker.write(to: placeholder)
+        await sync.update(manual: false) {}
+        XCTAssertNotNil(sync.message)
+        XCTAssertEqual(try Data(contentsOf: placeholder), marker)
+        XCTAssertFalse(fm.fileExists(atPath: dir.appending(path: name).path))
+        XCTAssertFalse(try fm.contentsOfDirectory(atPath: dir.path).contains { $0.hasPrefix("page-") })
+        try fm.removeItem(at: placeholder)
+        try await run(sync)
+        XCTAssertTrue(fm.fileExists(atPath: dir.appending(path: name).path))
+    }
+
+    func testDirtyIndexOnlyExistsForSyncAndCoversBothProbes() throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let db = try JournalDatabase(folder: root, key: .init(size: .bits256))
+        XCTAssertEqual(try db.query("SELECT 1 FROM sqlite_master WHERE name='dirty_days'"), 0)
+        try db.prepareSync(reset: true)
+        for sql in ["SELECT day FROM days WHERE 1 AND dirty=1 ORDER BY day DESC",
+                    "SELECT 1 FROM days WHERE dirty=1 LIMIT 1"] {
+            var details = [String]()
+            try db.query("EXPLAIN QUERY PLAN " + sql) { row in
+                details.append(String(cString: try XCTUnwrap(sqlite3_column_text(row, 3))))
+            }
+            XCTAssertTrue(details.contains { $0.contains("dirty_days") }, details.description)
+        }
     }
 
     func testRetryAfterPublishingOnlyTheFolderIdentity() async throws {
@@ -209,6 +559,10 @@ final class FolderSyncTests: XCTestCase {
         let older = try XCTUnwrap(files.first { $0.lastPathComponent.hasPrefix("page-") })
         let media = try XCTUnwrap(files.first { $0.lastPathComponent.hasPrefix("media-") })
         try fm.removeItem(at: media)
+        try await run(first)
+        XCTAssertTrue(fm.fileExists(atPath: media.path))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).count, 3)
+        try fm.removeItem(at: media)
         note.blocks[1].text = "新图注"
         note.modifiedAt = Sample.midday + 1
         let latest = try await Sample.write(writer, [note], at: Sample.midday + 1)
@@ -239,15 +593,21 @@ final class FolderSyncTests: XCTestCase {
         try await join(dir, using: second, secret: secret)
         try await run(second)
         let link = try XCTUnwrap(second.link)
+        let ownLink = try XCTUnwrap(first.link)
+        let own = Task {
+            try await FolderAccess.observe(ownLink, observer: first.observer) {
+                XCTFail("发布本机批次不应唤起第二次同步")
+            }
+        }
         let observer = Task {
-            try await FolderAccess.observe(link) {
+            try await FolderAccess.observe(link, observer: second.observer) {
                 await second.update(manual: false) {}
             }
         }
-        defer { observer.cancel() }
+        defer { observer.cancel(); own.cancel() }
         func listening() -> Bool {
-            NSFileCoordinator.filePresenters.contains { $0.presentedItemURL?.lastPathComponent == dir.lastPathComponent
-                && $0.presentedItemURL?.deletingLastPathComponent().lastPathComponent == root.lastPathComponent }
+            NSFileCoordinator.filePresenters.filter { $0.presentedItemURL?.lastPathComponent == dir.lastPathComponent
+                && $0.presentedItemURL?.deletingLastPathComponent().lastPathComponent == root.lastPathComponent }.count == 2
         }
         let deadline = ContinuousClock.now + .seconds(6)
         while !listening() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
@@ -261,6 +621,8 @@ final class FolderSyncTests: XCTestCase {
         XCTAssertEqual(received, source)
         second.active = false
         observer.cancel()
+        own.cancel()
+        do { try await own.value } catch is CancellationError {}
         do { try await observer.value } catch is CancellationError {}
         XCTAssertFalse(listening())
     }
@@ -368,7 +730,7 @@ final class FolderSyncTests: XCTestCase {
         XCTAssertEqual(try b.media.load(file), sound)
         try fm.removeItem(at: page)
         await resumed.update(manual: true) { XCTFail() }
-        XCTAssertEqual(resumed.message, FolderFailure.waiting.localizedDescription)
+        XCTAssertEqual(resumed.message, FolderFailure.missingPage.localizedDescription)
         let after = try await b.entry(original.day)
         XCTAssertEqual(after, final)
     }

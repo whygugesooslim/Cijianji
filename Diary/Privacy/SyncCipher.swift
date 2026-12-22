@@ -147,16 +147,21 @@ struct SyncCipher: Sendable {
     /// A nil destination verifies a previously published file without replacing the local one.
     @concurrent func receive(_ asset: SyncAsset, file: MediaFile, proof: AttachmentProof,
                              into media: MediaVault?) async throws {
-        guard proof.fileName == file.fileName else { throw FolderFailure.invalidObject }
         defer { withExtendedLifetime(asset) {} }
-        let input = try FileHandle(forReadingFrom: asset.url)
+        try checkOriginal(at: asset.url, file: file, proof: proof, into: media)
+    }
+
+    func checkOriginal(at url: URL, file: MediaFile, proof: AttachmentProof, into media: MediaVault? = nil) throws {
+        guard proof.fileName == file.fileName else { throw FolderFailure.invalidObject }
+        let input = try FileHandle(forReadingFrom: url)
         defer { try? input.close() }
         do {
             let frames = try FileFrames.media(input, name: file.fileName, key: key, writing: false)
-            let size = try frames.mediaSize(stored: FileFrames.regularSize(asset.url))
+            let size = try frames.mediaSize(stored: FileFrames.regularSize(url))
             guard proof.size == size else { throw FolderFailure.invalidObject }
             var hash = SHA256()
             func read(_ count: Int) throws -> Data {
+                try Task.checkCancellation()
                 let piece = try frames.read(count)
                 hash.update(data: piece)
                 return piece

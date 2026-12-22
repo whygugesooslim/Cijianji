@@ -4,6 +4,7 @@ struct AttachmentBlock: View {
     let block: DiaryBlock
     let previous: DiaryBlock?
     let next: DiaryBlock?
+    let previewRows: [DiaryImages.Row]?
     let width: CGFloat
     let editing: Bool
     let vault: MediaVault
@@ -19,7 +20,7 @@ struct AttachmentBlock: View {
                     .contextMenu { if editing { actions(for: file) } }
             }
         } else {
-            let rows = DiaryImages.rows(block.assets, width: width)
+            let rows = previewRows ?? DiaryImages.rows(block.assets, width: width)
             VStack(spacing: DiaryImages.gap) {
                 ForEach(rows.indices, id: \.self) { row in
                     imageRow(rows[row])
@@ -36,7 +37,7 @@ struct AttachmentBlock: View {
                 } label: {
                     DiaryThumbnail(file: file, vault: vault,
                                    size: CGSize(width: row.height * DiaryImages.ratio(file), height: row.height),
-                                   drawing: block.kind == .drawing)
+                                   drawing: block.kind == .drawing, preview: previewRows != nil)
                 }
                 .buttonStyle(PaperTapStyle())
                 .accessibilityLabel(block.kind == .drawing ? "查看手绘" : "查看照片")

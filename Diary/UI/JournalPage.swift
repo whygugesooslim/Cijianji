@@ -65,6 +65,16 @@ struct RevisitYears: View {
     }
 }
 
+/// Only the translation reads the per-frame position. The text, media and
+/// vertical scroll views retain their identities when the neighbour takes over.
+private struct PaperTravel: ViewModifier {
+    let turn: ReaderTurn
+
+    func body(content: Content) -> some View {
+        content.offset(x: turn.offset)
+    }
+}
+
 struct JournalPage: View {
     let book: Notebook
     let day: Day
@@ -74,60 +84,88 @@ struct JournalPage: View {
     @State private var importing = false
     @State private var selected: Passage?
     @State private var deleting = false
-    @State private var sealed = false
-    @GestureState(resetTransaction: Transaction(animation: .smooth(duration: 0.23)))
-    private var pull: CGFloat = 0
-    @State private var release: (day: Day, offset: CGFloat)?
-    @State private var direction: CGFloat = -1
-    @State private var seekBounds: [CGRect] = []
+    @State private var sealedDay: Day?
+    @State private var turn = ReaderTurn()
+    @GestureState private var dragging = false
+    @State private var horizontal: Bool?
+    @Environment(\.scenePhase) private var phase
+    @Environment(PrivacyLock.self) private var lock: PrivacyLock?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     private static let ivory = Color(uiColor: WritingInk.pair(0x302e2a, 0.99, 0.97, 0.91))
     private var writing: Bool { book.writing }
 
+    private struct Paper: Identifiable {
+        let id: Day
+        let entry: JournalEntry?
+        let text: [Passage]?
+        let late: Bool
+        let images: FirstScreenImages?
+        var preview: DiaryComposer.ReadingLayout?
+    }
+
+    private var papers: [Paper] {
+        let current = Paper(id: day, entry: book.page, text: reading, late: book.showingLate, images: book.firstScreen)
+        guard !writing, let next = turn.incoming, next.entry.day != day else { return [current] }
+        return [current, Paper(id: next.entry.day, entry: next.entry, text: next.layout.grouped,
+                               late: next.late, images: next.images, preview: next.layout)]
+    }
+
     var body: some View {
         GeometryReader { bounds in
             let room = min(1, max(0, (bounds.size.height - 330) / 96))
-            let layout = "\(day)-\(writing)-\(book.showingLate)"
-            VStack(spacing: 0) {
-                header(room: room)
-                    .padding(.leading, min(72, max(20, bounds.size.width * 0.107)))
-                    .padding(.trailing, max(20, bounds.size.width * 0.075))
-                    .padding(.top, 1 + 10 * room)
-                    .disabled(importing || (writing && book.busy))
-                    .allowsHitTesting(!book.busy)
-                composition
-                    .environment(\.firstScreenImages, book.firstScreen)
-                    .id(layout)
-                    .transition(.identity)
-                    .disabled(book.busy)
-                    .simultaneousGesture(pageSwipe, isEnabled: !writing && !importing)
-            }
-            .offset(x: pageOffset)
-            .id(day)
-            .transition(pageTransition(width: bounds.size.width))
-            .animation(writing || reduceMotion ? nil : .easeInOut(duration: 0.24), value: day)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if years.count > 1 {
-                RevisitYears(days: years, selected: day) { target in
-                    guard !book.busy, !book.returning, !importing, let revisit = book.revisit else { return }
-                    if release != nil {
-                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.16)) { release = nil }
+            let width = bounds.size.width
+            ZStack {
+                ForEach(papers) { paper in
+                    VStack(spacing: 0) {
+                        header(paper, room: room)
+                            .padding(.leading, min(72, max(20, width * 0.107)))
+                            .padding(.trailing, max(20, width * 0.075))
+                            .padding(.top, 1 + 10 * room)
+                            .disabled(importing || (writing && book.busy))
+                            .allowsHitTesting(!book.busy && (!turn.engaged || turn.waiting))
+                        composition(paper)
+                            .environment(\.firstScreenImages, paper.images)
+                            .id("\(paper.id)-\(writing)-\(paper.late)")
+                            .transition(.identity)
+                            .disabled(book.busy)
+                            .allowsHitTesting(!turn.engaged)
                     }
-                    if target == day { book.cancelRead(); return }
-                    direction = target < day ? -1 : 1
-                    book.requestRead(target, revisit: revisit)
+                    .allowsHitTesting(paper.id == day)
+                    .accessibilityHidden(paper.id != day)
+                    .offset(x: -PageGlide.displacement(from: day, to: paper.id, width: width))
+                    .transition(.identity)
                 }
-                .padding(.horizontal, 24)
-                .padding(.bottom, 4)
+            }
+            .modifier(PaperTravel(turn: turn))
+            .frame(width: width)
+            .contentShape(Rectangle())
+            .simultaneousGesture(pageSwipe(width: width), isEnabled: !writing && !importing)
+            .onChange(of: width) { resetTurn() }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if years.count > 1 {
+                    RevisitYears(days: years, selected: day) { target in
+                        guard !book.busy, !book.returning, !importing, let revisit = book.revisit else { return }
+                        if reduceMotion { book.requestRead(target, revisit: revisit) }
+                        else { turn.select(target, in: book, from: day, width: width) }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 4)
+                }
             }
         }
-        .onChange(of: day) { release = nil }
-        .onPreferenceChange(AudioSeekBounds.self) { seekBounds = $0 }
+        .onChange(of: dragging) { _, down in
+            if !down, horizontal != nil { horizontal = nil; turn.end(velocity: 0, cancelled: true) }
+        }
+        .onChange(of: phase != .active || lock?.covered == true) { _, covered in if covered { resetTurn() } }
+        .onChange(of: book.libraryRevision) { resetTurn() }
+        .onChange(of: writing || book.returning) { resetTurn() }
+        .onChange(of: reduceMotion) { resetTurn() }
+        .onDisappear { resetTurn() }
+        .onPreferenceChange(AudioSeekBounds.self) { turn.seekBounds = $0 }
         .onPreferenceChange(ComposerBusyKey.self) { importing = $0 }
         .onChange(of: book.sealCount) { _, _ in
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.28)) { sealed = true }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.28)) { sealedDay = day }
         }
         .sheet(item: $selected) { passage in
             VStack(spacing: 0) {
@@ -144,22 +182,24 @@ struct JournalPage: View {
         }
     }
 
-    private var composition: some View {
+    private func composition(_ paper: Paper) -> some View {
         let ticket = book.session?.id
-        let visible = reading ?? book.visible
+        let visible = paper.text ?? book.visible
         return DiaryComposer(passages: Binding(
             get: { ticket != nil && ticket == book.session?.id ? book.visible : visible },
             set: { if let ticket, ticket == book.session?.id { book.replace($0) } }),
-            editing: writing, book: book) { id in
+            editing: writing, book: book, turnPreview: paper.preview) { id in
                 guard let part = visible.first(where: { $0.id == id }) else { return AnyView(EmptyView()) }
                 return AnyView(Stamp(part: part, editing: writing) { selected = part })
             }
     }
 
-    private func header(room: CGFloat) -> some View {
-        HStack(alignment: .center, spacing: 6) {
+    private func header(_ paper: Paper, room: CGFloat) -> some View {
+        let day = paper.id
+        let sealed = sealedDay == day
+        return HStack(alignment: .center, spacing: 6) {
             if let review {
-                Button(action: review) { calendar(room: room) }
+                Button(action: review) { calendar(paper, room: room) }
                     .buttonStyle(.plain)
                     .accessibilityLabel("回看整篇日记")
                     .accessibilityIdentifier("entry.review")
@@ -176,28 +216,28 @@ struct JournalPage: View {
                         Button("删除整篇", systemImage: "trash", role: .destructive) { deleting = true }
                             .accessibilityIdentifier("entry.delete")
                     }
-                } label: { calendar(room: room) }
+                } label: { calendar(paper, room: room) }
                 // Keep the system menu's lift animation local to the date.
                 .compositingGroup()
                 .buttonStyle(.plain)
                 .accessibilityLabel("书写日期 \(day.description)")
                 .accessibilityIdentifier("entry.date")
             } else {
-                calendar(room: room)
+                calendar(paper, room: room)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("日记 \(day.description)")
                     .accessibilityIdentifier("reader.date")
             }
             Spacer(minLength: 0)
-            if !writing, book.page?.late.isEmpty == false {
-                Button { book.requestRead(day, late: !book.showingLate, revisit: book.revisit) } label: {
-                    (book.showingLate ? JournalGlyph.book : JournalGlyph.history).scaleEffect(0.88)
+            if !writing, paper.entry?.late.isEmpty == false {
+                Button { book.requestRead(day, late: !paper.late, revisit: book.revisit) } label: {
+                    (paper.late ? JournalGlyph.book : JournalGlyph.history).scaleEffect(0.88)
                 }
                 .buttonStyle(JournalButtonStyle())
-                .accessibilityLabel(book.showingLate ? "回到封存原文" : "查看另存的落笔")
+                .accessibilityLabel(paper.late ? "回到封存原文" : "查看另存的落笔")
                 .accessibilityIdentifier("reader.late")
             }
-            if writing || book.editable {
+            if writing || paper.entry?.editable(in: book.window) == true {
                 DiaryFinishButton(isWriting: writing, action: {
                     if writing { book.perform { try await book.finish() } }
                     else { book.perform { try await book.start(day) } }
@@ -207,7 +247,7 @@ struct JournalPage: View {
                     else { book.perform { try await book.finish(sealing: true) } }
                 })
                 .id(writing ? day : nil)
-            } else if book.page?.sealedAt != nil {
+            } else if paper.entry?.sealedAt != nil {
                 JournalGlyph.sealed
                     .scaleEffect(sealed && !reduceMotion ? 0.98 : 0.84)
                     .opacity(sealed ? 0.98 : 0.47)
@@ -219,9 +259,11 @@ struct JournalPage: View {
                     .task(id: sealed) {
                         if sealed {
                             try? await Task.sleep(for: .seconds(1.15))
-                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.7)) { sealed = false }
+                            guard !Task.isCancelled, sealedDay == day else { return }
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.7)) { sealedDay = nil }
                         }
                     }
+                    .onDisappear { if sealedDay == day { sealedDay = nil } }
             }
             if !writing {
                 Button { book.requestClose() } label: {
@@ -237,16 +279,17 @@ struct JournalPage: View {
         .padding(.bottom, 7 * room)
     }
 
-    private func calendar(room: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 1 + 5 * room) {
+    private func calendar(_ paper: Paper, room: CGFloat) -> some View {
+        let day = paper.id
+        return VStack(alignment: .leading, spacing: 1 + 5 * room) {
             HStack(spacing: 8) {
                 Text(verbatim: String(format: "%04d · %02d", day.year, day.month))
                     .font(.custom("Georgia", size: 12)).tracking(2.8)
                 if writing && book.otherAvailable {
                     Image(systemName: "chevron.down").font(.system(size: 8)).opacity(0.54)
                 }
-                if book.showingLate {
-                    Text(book.page?.additionalTitle ?? "").font(.caption2)
+                if paper.late {
+                    Text(paper.entry?.additionalTitle ?? "").font(.caption2)
                 }
             }
             .foregroundStyle(Self.ivory.opacity(0.71))
@@ -258,67 +301,43 @@ struct JournalPage: View {
         .contentShape(Rectangle())
     }
 
-    // Hold the departing page at the finger's last position while its
-    // neighbour loads. Only cancelled and end-of-list pulls spring back.
-    private var pageOffset: CGFloat {
-        if let release, release.day == day { return release.offset }
-        return pull
+    private func resetTurn() {
+        // A cancelled contact still sends its original translation until lift.
+        horizontal = dragging ? false : nil
+        turn.reset()
     }
 
-    private func pageTransition(width: CGFloat) -> AnyTransition {
-        // A page first mounted for writing can leave as a reader. Keep the
-        // transition on that identity and suppress only the editor's animation,
-        // otherwise SwiftUI can drop the first outgoing page at once.
-        guard !reduceMotion, width > 0 else { return .identity }
-        let distance = direction * width - (release?.offset ?? pull)
-        return .asymmetric(insertion: .offset(x: -distance), removal: .offset(x: distance))
-    }
-
-    private func pagePull(_ delta: CGSize) -> CGFloat {
-        guard !reduceMotion else { return 0 }
-        let dx = delta.width
-        let travel = max(0, abs(dx) - max(12, abs(delta.height) * 2))
-        let edge = day == (dx < 0 ? book.readingDays.last : book.readingDays.first)
-        return (dx < 0 ? -1 : 1) * (edge ? 9 : 26) * tanh(travel / 145)
-    }
-
-    // Match the origin, even when the finger leaves a waveform before lifting.
-    private func canTurn(_ value: DragGesture.Value) -> Bool {
-        !book.busy && !book.returning && !writing && !importing && !seekBounds.contains { $0.contains(value.startLocation) }
-    }
-
-    private var pageSwipe: some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .global)
-            .updating($pull) { value, shift, _ in
-                if canTurn(value) {
-                    shift = pagePull(value.translation)
-                    let dx = value.translation.width
-                    if abs(dx) > 18 && abs(dx) > abs(value.translation.height) * 1.5 {
-                        book.prioritizeNeighbor(older: dx < 0)
-                    }
-                }
-            }
+    // Lock the axis and the waveform hit test at the start. A long vertical
+    // scroll cannot turn into a page swipe when a thumb curves towards an edge.
+    private func pageSwipe(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 9, coordinateSpace: .global)
+            .updating($dragging) { _, down, _ in down = true }
             .onChanged { value in
-                let x = value.translation.width
-                if canTurn(value), abs(x) > 12, abs(x) > abs(value.translation.height) {
-                    if release?.day == day {
-                        book.cancelRead()
-                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.16)) { release = nil }
+                let delta = value.translation
+                if horizontal == nil {
+                    horizontal = phase == .active && lock?.covered != true &&
+                        abs(delta.width) > abs(delta.height) * 1.25 && !book.busy && !book.returning &&
+                        (turn.engaged || !turn.seekBounds.contains { $0.contains(value.startLocation) })
+                    if horizontal == true, !reduceMotion, review == nil {
+                        turn.begin(book, day: day, width: width)
                     }
-                    direction = x < 0 ? -1 : 1
                 }
+                if horizontal == true { turn.move(delta.width) }
             }
             .onEnded { value in
-                defer { book.endPrioritizing() }
+                defer { horizontal = nil }
+                guard horizontal == true else { return }
                 let dx = value.translation.width
-                guard abs(dx) > max(65, abs(value.translation.height) * 2), canTurn(value) else { return }
-                if let review { review(); return }
-                guard let destination = book.neighbor(of: day, older: dx < 0) else { return }
-                release = (day, pagePull(value.translation))
-                book.requestRead(destination, revisit: book.revisit) {
-                    if book.page?.day == day {
-                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.23)) { release = nil }
+                let speed = value.velocity.width
+                if reduceMotion || review != nil {
+                    guard PageGlide.advances(dx, velocity: speed, width: width) else { return }
+                    if let review { review() }
+                    else if let target = book.neighbor(of: day, older: dx < 0) {
+                        book.requestRead(target, revisit: book.revisit)
                     }
+                } else {
+                    turn.move(dx)
+                    turn.end(velocity: speed)
                 }
             }
     }

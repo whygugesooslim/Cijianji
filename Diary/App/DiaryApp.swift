@@ -15,7 +15,9 @@ private extension JournalStore {
             let ticket = try begin(day, at: date, zone: .gmt)
             // Search must work before the originals are downloaded.
             let kind = media[key] ?? .text
-            let assets = kind == .text ? [] : [MediaFile(name: kind == .audio ? "sample.m4a" : "sample.png")]
+            let assets = kind == .text ? [] : [kind == .audio
+                ? MediaFile(name: "sample.m4a", duration: 30, waveform: [0.4, 0.8, 0.6, 0.9, 0.2])
+                : MediaFile(name: "sample.png")]
             let part = Passage(beganAt: date, modifiedAt: date, blocks: [DiaryBlock(kind: kind, text: text, assets: assets)])
             _ = try save([part], in: ticket, revision: 1, mode: .seal, at: date, zone: .gmt)
         }
@@ -230,6 +232,8 @@ struct LibraryRoot: View {
     static let sharedThemes = ThemePreferences(defaults: DiaryApp.preferences)
     @State private var book: Notebook?
     @State private var problem: String?
+    @State private var interruptedLibrary: URL?
+    @State private var recoveryNotice: String?
     @State private var launch = 0
     @State private var interrupted = false
     @State private var visit = 1
@@ -305,7 +309,18 @@ struct LibraryRoot: View {
             } else if let problem {
                 VStack(spacing: 20) {
                     Text(problem).font(.footnote)
-                    Button("重试") { self.problem = nil; launch += 1 }.buttonStyle(.glass)
+                    if let interruptedLibrary {
+                        if let conversion = lock.conversion {
+                            ProgressView(conversion).progressViewStyle(.linear)
+                            Button("取消转换") { lock.cancelConversion() }.buttonStyle(.glass)
+                        } else {
+                            Button("继续加锁") { resolve(interruptedLibrary, encrypt: true) }.buttonStyle(.glass)
+                            Button("取消这次加锁，打开原库") { resolve(interruptedLibrary, encrypt: false) }
+                                .buttonStyle(.glass)
+                        }
+                    } else {
+                        Button("重试") { self.problem = nil; launch += 1 }.buttonStyle(.glass)
+                    }
                     if publicDesk {
                         Button("解锁日记") { lock.requestReview(.latest) }
                     }
@@ -389,10 +404,16 @@ struct LibraryRoot: View {
                 #endif
                 let root = URL.applicationSupportDirectory.appending(path: directory, directoryHint: .isDirectory)
                 let access = lock.access
-                let store = try await Task.detached { [writingKey] in
-                    if let writingKey { return try WritingInbox.begin(beside: root, publicKey: writingKey) }
-                    return try JournalStore(folder: root, access: access)
-                }.value
+                let store: JournalStore
+                do {
+                    store = try await Task.detached { [writingKey] in
+                        if let writingKey { return try WritingInbox.begin(beside: root, publicKey: writingKey) }
+                        return try JournalStore(folder: root, access: access)
+                    }.value
+                } catch LibraryProtection.Failure.interruptedEnable {
+                    interruptedLibrary = root
+                    throw LibraryProtection.Failure.interruptedEnable
+                }
                 #if DEBUG && targetEnvironment(simulator)
                 if !publicDesk, UUID(uuidString: directory) != nil,
                    let sample = ProcessInfo.processInfo.environment["DiaryTestEntries"] {
@@ -406,7 +427,8 @@ struct LibraryRoot: View {
                 } else {
                     lock.store = store
                     lock.notebook = notebook
-                    if try await !store.receiveWriting() { notebook.notice = JournalStore.pendingNotice }
+                    notebook.notice = try await store.receiveWriting() ?? recoveryNotice
+                    recoveryNotice = nil
                 }
                 try await notebook.load()
                 guard !Task.isCancelled else { return }
@@ -431,6 +453,23 @@ struct LibraryRoot: View {
                 }
                 entrance = nil
                 problem = error.localizedDescription
+            }
+        }
+    }
+
+    private func resolve(_ root: URL, encrypt: Bool) {
+        Task {
+            do {
+                recoveryNotice = try await lock.resolveInterruptedEnable(in: root, encrypt: encrypt)
+                interruptedLibrary = nil
+                problem = nil
+                launch += 1
+            } catch LibraryProtection.Failure.committed {
+                interruptedLibrary = nil
+                problem = LibraryProtection.Failure.committed.localizedDescription
+            } catch {
+                problem = error is CancellationError ? LibraryProtection.Failure.interruptedEnable.localizedDescription
+                    : error.localizedDescription
             }
         }
     }
@@ -484,6 +523,7 @@ private struct Home: View {
     private var publicDesk: Bool { book.store.writing != nil }
     private var covered: Bool { publicDesk ? lock.concealed || lock.review != nil : lock.covered }
     @State private var overview = false
+    @State private var skyLayout = SkyLayout()
     private var needsHours: Bool {
         theme == .cloudDream && phase == .active && !covered && book.cloudHours == nil
     }
@@ -496,6 +536,7 @@ private struct Home: View {
         // In the editor, continue observing changes locally as the user types.
         return JournalPage(book: book, day: day, reading: book.writing ? nil : book.visible,
                            years: book.revisit == nil ? [] : book.readingDays, review: review)
+            .id(ObjectIdentifier(book))
             .environment(publicDesk ? nil : lock)
     }
 
@@ -656,12 +697,14 @@ private struct Home: View {
             }
         }
         .onChange(of: phase == .active && !covered, initial: true) { wasActive, active in
+            if !active { skyLayout.clear() }
             book.sync.active = !publicDesk && active
             book.sync.limited = limited
             book.pausePredictions(!active || limited)
             if active && !publicDesk { resume(refresh: !wasActive) }
         }
         .onChange(of: limited) { _, value in
+            if value { skyLayout.clear() }
             book.sync.limited = value
             book.pausePredictions(value || !book.sync.active)
             if !value && book.sync.active { resume(refresh: false) }
@@ -716,7 +759,8 @@ private struct Home: View {
                  onRevisit: revisitAction,
                  restoreMenu: book.returning && book.revisit?.source == .home,
                  protectedReview: review,
-                 overview: $overview)
+                 overview: $overview,
+                 layout: publicDesk || covered || limited || phase != .active ? nil : skyLayout)
         .disabled(panel != nil || book.busy || book.returning || book.notice != nil || covered)
         .task(id: needsHours) {
             if needsHours { try? await book.loadCloudHours() }

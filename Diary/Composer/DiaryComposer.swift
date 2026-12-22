@@ -109,6 +109,7 @@ struct DiaryComposer: View {
     @Binding var passages: [Passage]
     let editing: Bool
     let book: Notebook
+    var turnPreview: ReadingLayout? = nil
     private var media: MediaVault { book.store.media }
     let stamp: (UUID) -> AnyView
 
@@ -244,6 +245,36 @@ struct DiaryComposer: View {
 
     typealias MediaTarget = (file: MediaFile, pixels: Int, minY: CGFloat, maxY: CGFloat)
 
+    /// One immutable snapshot for predicting, dragging and finally presenting
+    /// the same day. Rows use the fit of the whole mosaic, even at a page cut.
+    @MainActor final class ReadingLayout {
+        let source: [Passage]
+        let grouped: [Passage]
+        let sizing: (room: CGFloat, bodySize: CGFloat)
+        let viewport: CGSize
+        let scale: CGFloat
+        let face: JournalFace
+        let heights = TextHeights()
+        private(set) var targets: [MediaTarget] = []
+        fileprivate(set) var blockCounts: [UUID: Int] = [:]
+        fileprivate(set) var photoRows: [UUID: [DiaryImages.Row]] = [:]
+
+        init(_ source: [Passage], viewport: CGSize, scale: CGFloat) {
+            self.source = source
+            grouped = source.map(\.groupingPhotos)
+            sizing = DiaryComposer.pageLayout(grouped, editing: false)
+            self.viewport = viewport
+            self.scale = scale
+            face = .current
+            targets = DiaryComposer.mediaTargets(in: grouped, width: viewport.width, viewportHeight: viewport.height,
+                                                 scale: scale, yRange: 0...viewport.height, heights: heights, preview: self)
+        }
+
+        func fits(_ size: CGSize, scale: CGFloat) -> Bool {
+            size == viewport && scale == self.scale && face == .current
+        }
+    }
+
     // A single scroll view keeps just the last layout's scalar measurements.
     // No attributed strings, images or prior revisions survive a new layout.
     final class TextHeights {
@@ -262,16 +293,17 @@ struct DiaryComposer: View {
 
     static func mediaTargets(in passages: [Passage], width: CGFloat, viewportHeight: CGFloat, scale: CGFloat,
                              editing: Bool = false, yRange: ClosedRange<CGFloat>? = nil,
-                             heights: TextHeights? = nil)
+                             heights: TextHeights? = nil, preview: ReadingLayout? = nil)
     -> [MediaTarget] {
         var next: [UUID: TextHeights.Entry] = [:]
         defer { heights?.entries = next }
         #if DEBUG
         heights?.measurements = 0
         #endif
-        guard passages.contains(where: { $0.blocks.contains { $0.kind == .photo || $0.kind == .drawing } }) else { return [] }
+        let hasImages = passages.contains { $0.blocks.contains { $0.kind == .photo || $0.kind == .drawing } }
+        guard hasImages || preview != nil else { return [] }
         let range = yRange ?? (0...(editing ? CGFloat.greatestFiniteMagnitude : max(1, viewportHeight) * 1.5))
-        let (breathingRoom, bodySize) = pageLayout(passages, editing: editing)
+        let (breathingRoom, bodySize) = preview?.sizing ?? pageLayout(passages, editing: editing)
         let inset = min(72, max(20, width * (0.107 + breathingRoom * 0.014)))
         let contentWidth = max(1, width - 2 * inset)
         if let heights {
@@ -303,12 +335,17 @@ struct DiaryComposer: View {
         }
         var cursorY = max(14, width * (0.046 + breathingRoom * 0.035))
         var result: [MediaTarget] = []
-        for passage in passages where editing || !passage.isEmpty {
-            for block in passage.blocks {
+        for passage in passages {
+            if cursorY > range.upperBound { return result }
+            if !editing && passage.isEmpty { continue }
+            for (index, block) in passage.blocks.enumerated() {
                 if cursorY > range.upperBound { return result }
+                preview?.blockCounts[passage.id] = index + 1
                 if block.kind == .text {
                     guard !block.text.isEmpty else { continue }
-                    cursorY += textHeight(block) + 6
+                    // Text-only pages need no second typesetting pass. The
+                    // editor's minimum height gives a safe upper bound on rows.
+                    cursorY += (hasImages ? textHeight(block) : 32) + 6
                 } else if block.kind == .audio {
                     cursorY += CGFloat(block.assets.count) * 50 + 8
                 } else {
@@ -316,6 +353,7 @@ struct DiaryComposer: View {
                     for row in DiaryImages.rows(block.assets, width: contentWidth) {
                         let endY = cursorY + row.height
                         if endY >= range.lowerBound && cursorY <= range.upperBound {
+                            preview?.photoRows[block.id, default: []].append(row)
                             for file in row.photos {
                                 let size = CGSize(width: row.height * DiaryImages.ratio(file), height: row.height)
                                 let px = DiaryImages.targetPixels(for: size, file: file, scale: scale)
@@ -326,7 +364,7 @@ struct DiaryComposer: View {
                         if cursorY > range.upperBound { return result }
                     }
                     cursorY += 10 - DiaryImages.gap
-                    if !block.caption.isEmpty { cursorY += 6 + textHeight(block) }
+                    if cursorY <= range.upperBound, !block.caption.isEmpty { cursorY += 6 + textHeight(block) }
                 }
             }
             cursorY += 41
@@ -366,19 +404,21 @@ struct DiaryComposer: View {
     }
 
     private func page(width: CGFloat, viewportHeight: CGFloat) -> some View {
-        let (breathingRoom, bodySize) = Self.pageLayout(passages, editing: editing)
+        let (breathingRoom, bodySize) = turnPreview?.sizing ?? Self.pageLayout(passages, editing: editing)
         let inset = min(72, max(20, width * (0.107 + breathingRoom * 0.014)))
+        let shown = turnPreview.map { layout in passages.filter { layout.blockCounts[$0.id] != nil } } ?? passages
         return ScrollViewReader { scroll in
             ScrollView {
                 VStack(spacing: 17) {
-                    ForEach(passages) { draft in
+                    ForEach(shown) { draft in
                         // Autosave sees each successful import. The paper keeps
                         // its last complete layout until the final rows are ready.
                         let passage = beforeImport.flatMap { $0.id == draft.id ? $0 : nil } ?? draft
                         let active = !editing || activeCursor.passageID == passage.id
                         if editing || !passage.isEmpty {
                             VStack(spacing: 6) {
-                                ForEach(passage.blocks) { block in
+                                let count = turnPreview?.blockCounts[passage.id] ?? passage.blocks.count
+                                ForEach(passage.blocks.prefix(count)) { block in
                                     content(block, in: passage, width: max(1, width - 2 * inset),
                                             viewportHeight: viewportHeight, bodySize: bodySize)
                                         .id(block.id)
@@ -400,12 +440,16 @@ struct DiaryComposer: View {
                 .background(ScrollViewBridge { lookahead.scrollView = $0 })
             }
             .onScrollGeometryChange(for: CGSize.self) { geo in
-                CGSize(width: geo.contentOffset.y, height: geo.containerSize.height)
+                // A horizontal preview cannot be scrolled. Its first screen
+                // is already held; start vertical lookahead only on handoff.
+                turnPreview == nil ? CGSize(width: geo.contentOffset.y, height: geo.containerSize.height) : .zero
             } action: { old, new in
+                guard turnPreview == nil else { return }
                 lookahead.update(offsetY: new.width, previousY: old.width,
                                  viewportHeight: new.height > 0 ? new.height : viewportHeight,
                                  width: width, scale: displayScale, passages: passages,
-                                 editing: editing, vault: media, active: active)
+                                 editing: editing, vault: media, active: active,
+                                 initial: editing ? nil : book.page.flatMap { book.readingLayouts[$0.day]?.heights })
             }
             .scrollIndicators(.hidden)
             .defaultScrollAnchor(editing ? .bottom : .top, for: .initialOffset)
@@ -431,8 +475,9 @@ struct DiaryComposer: View {
         } else if let index = passage.blocks.firstIndex(where: { $0.id == block.id }) {
             VStack(spacing: 6) {
                 AttachmentBlock(block: block,
-                                previous: passage.neighbor(of: index, direction: -1).map { passage.blocks[$0] },
-                                next: passage.neighbor(of: index, direction: 1).map { passage.blocks[$0] },
+                                previous: editing ? passage.neighbor(of: index, direction: -1).map { passage.blocks[$0] } : nil,
+                                next: editing ? passage.neighbor(of: index, direction: 1).map { passage.blocks[$0] } : nil,
+                                previewRows: turnPreview.map { $0.photoRows[block.id] ?? [] },
                                 width: width, editing: editing, vault: media, playback: playback) {
                     shelf = nil
                     captionCursor.focus(passage: passage.id, block: block.id)
@@ -747,8 +792,9 @@ final class ScrollLookahead {
     }
 
     private var layout: Layout?
-    private var heights = DiaryComposer.TextHeights()
+    private(set) var heights = DiaryComposer.TextHeights()
     private var rows: [DiaryComposer.MediaTarget] = []
+    private var measuredThrough: CGFloat = 0
     private var tasks: [UUID: Request] = [:]
     private var lastSample = ContinuousClock.now
     private var velocity: CGFloat = 0
@@ -767,7 +813,8 @@ final class ScrollLookahead {
     }
 
     func update(offsetY: CGFloat, previousY: CGFloat, viewportHeight: CGFloat, width: CGFloat,
-                scale: CGFloat, passages: [Passage], editing: Bool, vault: MediaVault, active: Bool) {
+                scale: CGFloat, passages: [Passage], editing: Bool, vault: MediaVault, active: Bool,
+                initial: DiaryComposer.TextHeights? = nil) {
         guard active, !vault.session.locked else {
             cancelAll()
             return
@@ -785,10 +832,21 @@ final class ScrollLookahead {
         let minY = window.lowerBound, maxY = window.upperBound
 
         let next = Layout(passages: passages, width: width, scale: scale, editing: editing, face: JournalFace.current)
-        if next != layout {
+        if layout == nil, let initial {
+            // Copy-on-write. Scrolling must not grow a retained neighbour's
+            // first-screen measurements into an entire day's layout.
+            heights.width = initial.width
+            heights.bodySize = initial.bodySize
+            heights.face = initial.face
+            heights.entries = initial.entries
+        }
+        if next != layout || maxY > measuredThrough {
             layout = next
+            // Extend in screen-sized steps, never typeset a long tail just
+            // because a preview has become the current paper.
+            measuredThrough = editing ? .greatestFiniteMagnitude : max(0, maxY) + height
             rows = DiaryComposer.mediaTargets(in: passages, width: width, viewportHeight: height,
-                                              scale: scale, editing: editing, yRange: 0...CGFloat.greatestFiniteMagnitude,
+                                              scale: scale, editing: editing, yRange: 0...measuredThrough,
                                               heights: heights)
         }
         let targets = rows.filter { $0.minY <= maxY && $0.maxY >= minY }
@@ -838,6 +896,7 @@ final class ScrollLookahead {
     func cancelAll() {
         for request in tasks.values { request.task.cancel() }
         layout = nil
+        measuredThrough = 0
         heights = DiaryComposer.TextHeights()
         rows.removeAll()
         velocity = 0

@@ -311,6 +311,85 @@ final class DiaryUITests: XCTestCase {
         XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "reader.stamp").count, 1)
     }
 
+    func testWaveformDragSeeksButOnlyPaperDragTurnsThePage() throws {
+        app.launchEnvironment["DiaryTestEntries"] = #"{"2024-04-12":"桥边散步","2024-04-14":"桥下的雨声"}"#
+        app.launchEnvironment["DiaryTestMedia"] = #"{"2024-04-14":"audio"}"#
+        launch(arguments: ["-DiaryShortcut", "diary.search", "-followSystemTheme", "NO", "-theme", "nebula"])
+        // Accessibility can list the moving drawer below the screen at launch.
+        let recordings = app.buttons["录音"]
+        XCTAssertTrue(recordings.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        recordings.tap()
+        XCTAssertTrue(recordings.wait(for: \.isSelected, toEqual: true, timeout: 3))
+        see("search.2024-04-14").tap()
+        let wave = see("audio.seek")
+        let start = wave.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.5))
+        let end = wave.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5))
+        let zero = try XCTUnwrap(wave.value as? String)
+        start.press(forDuration: 0.08, thenDragTo: end)
+        XCTAssertEqual(see("reader.date").label, "日记 2024-04-14")
+        XCTAssertNotEqual(wave.value as? String, zero)
+        let paper = app.coordinate(withNormalizedOffset: CGVector(dx: 0.87, dy: 0.75))
+        paper.press(forDuration: 0.08, thenDragTo: paper.withOffset(CGVector(dx: -220, dy: 0)))
+        XCTAssertTrue(see("reader.date").wait(for: \.label, toEqual: "日记 2024-04-12", timeout: 4))
+        XCTAssertFalse(wave.exists)
+    }
+
+    func testReaderDatesFollowTheDragAcrossAnEmptyDay() throws {
+        let long = """
+        沿着河岸一直走到桥下。水涨了，台阶还露出最上面两级。往常摆在这儿的那张棋桌，今天挪到了槐树底下。
+
+        一只湿漉漉的小狗从坡上跑下来，站在台阶边冲水里叫。等了半天才看清，原来是有个网球卡在两块石头之间。
+
+        旁边收摊的大叔拿竹竿一拨，它一下就蹿了过去。球叼回来，搁在大叔脚边，又很耐心地坐下等他扔。
+
+        我刚好走到旁边，它看了看我，又把球往我这边推了一点。只好接过来，学着大叔的样子沿着坡道滚出去。
+
+        玩到第三回，桥上传来一声口哨。小狗叼着球，一步三级台阶，连头都没回。
+
+        回来的路上，我绕到街角那家小店买了两个烧饼。纸袋烫手，换了好几次手才走到家。
+
+        洗完手，发现袖子上留了两个小泥点。隔着窗子往外看，路灯已经亮了。
+
+        晚上翻到去年这时候拍的照片，才发现槐树底下那张棋桌也在，桌脚还是拿半块红砖垫着的。
+        """
+        let entries = ["2024-04-12": long,
+                       "2024-04-14": "走到桥上，才想起今天忘了带相机。\n\n在那儿多站了一会儿。水面上有一小块晚霞，跟着末班船一直漂到对岸。",
+                       "2024-04-15": "过桥时，听见有人在练小提琴。昨天没拉顺的那一句，今天一口气拉完了。"]
+        app.launchEnvironment["DiaryTestEntries"] = String(decoding: try JSONEncoder().encode(entries), as: UTF8.self)
+        launch(arguments: ["-DiaryShortcut", "diary.search", "-followSystemTheme", "NO", "-theme", "whiteNebula"])
+        see("search.field").typeText("桥")
+        see("search.2024-04-14").tap()
+        let date = see("reader.date")
+        func check(_ number: Int, line: UInt = #line) {
+            XCTAssertTrue(date.wait(for: \.label, toEqual: "日记 2024-04-\(number)", timeout: 4), line: line)
+        }
+        func drag(_ fraction: CGFloat, hold: TimeInterval = 0) {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: fraction < 0 ? 0.80 : 0.20, dy: 0.52))
+            start.press(forDuration: 0.06, thenDragTo: start.withOffset(CGVector(dx: fraction * app.frame.width, dy: 0)),
+                        withVelocity: XCUIGestureVelocity(rawValue: 310), thenHoldForDuration: hold)
+        }
+        check(14)
+        drag(0.47, hold: 0.24)
+        check(15)
+        drag(0.45) // latest entry, no wrap
+        check(15)
+        drag(-0.54)
+        check(14)
+        drag(-0.44, hold: 0.26)
+        check(12)
+        let body = see("reader.text")
+        let y = body.frame.minY
+        app.swipeUp()
+        let scrolled = body.frame.minY
+        XCTAssertLessThan(scrolled, y - 30)
+        drag(0.19, hold: 0.26)
+        check(12)
+        XCTAssertEqual(body.frame.minY, scrolled, accuracy: 2)
+        drag(0.49)
+        check(14)
+        see("reader.close").tap()
+    }
+
     func testTwoDaysSwipeAndRandomRevisit() {
         launch(arguments: ["-DiaryNoGesturePrediction"])
         let first = start("1701")

@@ -21,7 +21,10 @@ struct DiarySky: View {
     let cloudHours: [Day: Int]?
     let limited: Bool
     let previewing: Bool
-    var timeline: SkyTimeline { SkyTimeline(days: days, cloudHours: theme == .cloudDream ? cloudHours : nil) }
+    var timeline: SkyTimeline {
+        let hours = theme == .cloudDream ? cloudHours : nil
+        return layout?.timeline(days, hours: hours) ?? SkyTimeline(days: days, cloudHours: hours)
+    }
     let fingerGlow: Bool
     let visit: Int
     let painted: (SkyTheme) -> Void
@@ -36,6 +39,7 @@ struct DiarySky: View {
     let restoreMenu: Bool
     var protectedReview: ((PrivacyLock.Review) -> Void)? = nil
     var overview: Binding<Bool> = .constant(false)
+    var layout: SkyLayout? = nil
 
     var body: some View {
         SkyHost(content: self).ignoresSafeArea()
@@ -125,10 +129,12 @@ final class SkySurface: UIView {
     private var active = false
     // A settled choice can replace the paused sky without resuming touches or its clock.
     private var foreground = false
-    private var canPaint: Bool { foreground && (active || content.previewing) }
+    private var appPaused = false
+    private var scenePaused = false
+    private var canPaint: Bool { foreground && !appPaused && !scenePaused && (active || content.previewing) }
     private var onscreen: Bool {
-        window != nil && window?.windowScene?.activationState != .background &&
-            UIApplication.shared.applicationState != .background
+        !appPaused && !scenePaused && window?.windowScene?.activationState == .foregroundActive &&
+            UIApplication.shared.applicationState == .active
     }
     private var motion = true
     private var constrained = false
@@ -205,6 +211,11 @@ final class SkySurface: UIView {
         for event in [Notification.Name.NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification] {
             center.addObserver(self, selector: #selector(powerChanged(_:)), name: event, object: nil)
         }
+        for event in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification,
+                      UIApplication.didBecomeActiveNotification, UIScene.willDeactivateNotification,
+                      UIScene.didEnterBackgroundNotification, UIScene.didActivateNotification] {
+            center.addObserver(self, selector: #selector(activationChanged(_:)), name: event, object: nil)
+        }
     }
 
     @available(*, unavailable)
@@ -214,7 +225,7 @@ final class SkySurface: UIView {
         stopLoading()
         route = nil
         zoom.settle(level, motion: false)
-        focus = timeline.focus(day?.date(in: .gmt))
+        focus = timeline.focus(day)
         scroll.position = focus.map { timeline.entries[$0].distance } ?? 0
         if focus == 0 {
             let start: CGFloat = content.theme.isDaylight ? 0.26 : 0.22
@@ -319,6 +330,19 @@ final class SkySurface: UIView {
         renderer.locate(&frame)
     }
 
+    private func completion(for view: SkyRenderer) -> () -> Void {
+        { [weak self, weak view] in
+            guard let self, let view, renderer === view, content.theme == view.art.theme else { return }
+            // A resign/activate pair can fit between the render and this callback
+            // without a SwiftUI phase update. Require another complete frame.
+            guard canPaint, onscreen else {
+                firstFrame = completion(for: view)
+                return
+            }
+            content.painted(view.art.theme)
+        }
+    }
+
     private func install(_ art: SkyArt) {
         SkyCache.keep(art)
         controls.setTheme(art.theme)
@@ -326,10 +350,7 @@ final class SkySurface: UIView {
         let old = renderer?.layer
         if old == nil { guideStart = clock }
         // Let the status bar sample the finished sky, even when a drawer pauses the clock.
-        let finished = { [weak self, weak view] in
-            guard let self, let view, canPaint, onscreen, renderer === view, content.theme == art.theme else { return }
-            content.painted(art.theme)
-        }
+        let finished = completion(for: view)
         let fadeIn = old != nil && motion && window != nil && !content.previewing
         firstFrame = fadeIn ? nil : finished
         renderer = view
@@ -363,7 +384,7 @@ final class SkySurface: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { stopRefill() }
+        if window == nil { scenePaused = false; stopRefill() }
         else { drawFrame() }
         setClock()
     }
@@ -445,27 +466,16 @@ final class SkySurface: UIView {
             timeline = updated
         }
         if (datesChanged || focusChanged) && !anchored { position(at: content.focus) }
-        if hoursChanged {
-            renderer?.clearDays()
-            if content.theme == .cloudDream, content.cloudHours != nil,
-               let view = renderer, view.art.theme == .cloudDream, firstFrame == nil {
-                firstFrame = { [weak self, weak view] in
-                    guard let self, let view, canPaint, onscreen, self.renderer === view, self.content.theme == .cloudDream else { return }
-                    self.content.painted(.cloudDream)
-                }
-            }
-        }
+        if hoursChanged { renderer?.clearDays() }
         if canPaint, loader == nil, renderer?.art.theme != content.theme ||
            (datesChanged && renderer?.art.field.bounded(scroll.position - timeline.last) != scroll.position - timeline.last) {
             loadArt()
         }
         // A frame produced while protected or inactive cannot reveal the UI.
         // Re-announce the complete renderer when the window becomes usable.
-        if (resuming || themeChanged), firstFrame == nil, let view = renderer, view.art.theme == content.theme {
-            firstFrame = { [weak self, weak view] in
-                guard let self, let view, canPaint, onscreen, renderer === view, view.art.theme == content.theme else { return }
-                content.painted(view.art.theme)
-            }
+        let cloudReady = hoursChanged && content.theme == .cloudDream && content.cloudHours != nil
+        if (resuming || themeChanged || cloudReady), firstFrame == nil, let view = renderer, view.art.theme == content.theme {
+            firstFrame = completion(for: view)
         }
         if returningToMonth && motion { renderer?.returnToMonth(controls: controls.layer) }
         if resume {
@@ -485,6 +495,27 @@ final class SkySurface: UIView {
         guideExpiry?.cancel()
         link?.invalidate()
         link = nil
+    }
+
+    // UIKit sends these on the main thread, before SwiftUI necessarily
+    // delivers its phase change. Close the gate in the notification itself.
+    @objc private func activationChanged(_ note: Notification) {
+        if let scene = note.object as? UIScene {
+            guard scene === window?.windowScene else { return }
+            scenePaused = note.name != UIScene.didActivateNotification
+        } else {
+            appPaused = note.name != UIApplication.didBecomeActiveNotification
+        }
+        guard onscreen else {
+            link?.invalidate()
+            link = nil
+            previous = nil
+            renderer?.stopPreparing()
+            return
+        }
+        if canPaint && loader == nil && renderer?.art.theme != content.theme { loadArt() }
+        setClock()
+        drawFrame()
     }
 
     @objc nonisolated private func powerChanged(_ notification: Notification) {
@@ -517,7 +548,7 @@ final class SkySurface: UIView {
     }
 
     func advance(_ stamp: TimeInterval) {
-        guard active else { return }
+        guard active, onscreen else { return }
         let dt = CGFloat(min(0.068, max(0, stamp - (previous ?? stamp))))
         previous = stamp
         let wasFlying = finishingPress
@@ -543,6 +574,9 @@ final class SkySurface: UIView {
         // UIKit can lay out for a snapshot after SwiftUI has stopped the
         // display link. Leave the last complete layer in place, including Metal.
         guard canPaint, onscreen, bounds.width > 0, bounds.height > 0 else { return }
+        // Leave the whole previous composition (including targets) in place
+        // if the GPU still has two frames. A running clock will retry.
+        if link != nil && firstFrame == nil && renderer?.backedUp == true { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }

@@ -111,14 +111,14 @@ actor JournalStore {
 
     // The database actor may already be inside a long transaction. Signal
     // demand before queueing on it. Speculative page loads use entry directly.
-    private nonisolated let readers = Mutex((pending: 0, last: ContinuousClock.now))
+    private nonisolated let readers = Mutex(0)
 
     private nonisolated func foreground<T: Sendable>(
         _ read: @Sendable (isolated JournalStore) throws -> T
     ) async throws -> T {
         try Task.checkCancellation()
-        readers.withLock { $0.pending += 1 }
-        defer { readers.withLock { $0.pending -= 1; $0.last = .now } }
+        readers.withLock { $0 += 1 }
+        defer { readers.withLock { $0 -= 1 } }
         return try await read(self)
     }
 
@@ -126,17 +126,7 @@ actor JournalStore {
         try await foreground { try $0.entry(day) }
     }
 
-    var readerWaiting: Bool { readers.withLock { $0.pending > 0 } }
-
-    func yieldToReaders(quietPeriod: Duration) async throws {
-        // Only background merging waits. A new tap moves this deadline.
-        while true {
-            let (pending, last) = readers.withLock { $0 }
-            let until = (pending > 0 ? ContinuousClock.now : last) + quietPeriod
-            guard until > .now else { return }
-            try await Task.sleep(until: until, clock: .continuous)
-        }
-    }
+    var readerWaiting: Bool { readers.withLock { $0 > 0 } }
 
     private func noteExpiry(_ window: WritingWindow, at now: Date) throws {
         guard closing == nil, let day = session?.day, day < window.yesterday else { return }
@@ -315,7 +305,7 @@ actor JournalStore {
             guard to.editable(in: window) else { throw JournalFailure.sealed }
             from.setContent(from.passages.filter { $0.id != id }, at: now)
             var moved = part
-            moved.modifiedAt = now
+            moved.modifiedAt = from.removals[id]
             to.setContent((to.passages.filter { $0.id != id } + [moved]).sorted {
                 ($0.beganAt ?? now) < ($1.beganAt ?? now)
             }, at: now)
@@ -329,6 +319,10 @@ actor JournalStore {
 
     func prepareIndex() async throws {
         while canMaintainLibrary, !Task.isCancelled, try db.indexBatch() {
+            await Task.yield()
+            try Task.checkCancellation()
+        }
+        while canMaintainLibrary, !Task.isCancelled, try db.upgradeSpelling() {
             await Task.yield()
             try Task.checkCancellation()
         }

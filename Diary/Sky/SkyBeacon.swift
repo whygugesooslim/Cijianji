@@ -41,7 +41,7 @@ struct SkyBeaconPaint: Sendable {
         }
         guard let surface else { rim = nil; haze = nil; return }
         rim = prior.first(where: { $0.surface === surface })?.rim ?? SkyTexture.rim(surface, stamp: edge)
-        // Night lights appear only on a hold. Leave those lazy as before.
+        // Night lights are only worth preparing once a hold begins.
         haze = ahead && (art.theme.isRiver || art.theme == .cloudDream)
             ? SkyTexture.afterglow(surface, warm: rank.isMultiple(of: 3), sunlight: true) : nil
     }
@@ -158,6 +158,16 @@ extension SkyRenderer {
                 core.shadowRadius = 5
             }
             core.contents = surface
+        }
+
+        var needsAfterglow: Bool { haze.contents == nil && surface != nil }
+
+        func receiveAfterglow(_ image: CGImage, for paint: SkyBeaconPaint) {
+            guard self.paint.surface === paint.surface, self.paint.rank == paint.rank, needsAfterglow else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            haze.contents = image
+            CATransaction.commit()
         }
 
         func anchor(_ index: Int, scale: CGFloat) -> SkyDustAnchor {

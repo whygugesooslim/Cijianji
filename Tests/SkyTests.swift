@@ -744,6 +744,78 @@ final class SkyTests: XCTestCase {
         XCTAssertNil(SkyArt(theme: .nebula, progress: stopped))
     }
 
+    @MainActor func testCivilTimelineMatchesCalendarAndReusesOnlyCurrentLayout() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let history = ["2000-03-01", "2000-02-28", "1900-03-01", "1900-02-28", "1600-03-01",
+                       "1600-02-28", "1583-01-01", "1582-10-15", "1582-10-04", "1500-02-28"].compactMap(Day.init)
+        let days = (0..<3650).map { Day(Sample.midday - Double($0) * 86_400, zone: .gmt) } + history
+        let dates = days.map { $0.date(in: .gmt) }
+        let cache = SkyLayout()
+        for hours: [Day: Int]? in [nil, [:], [days[0]: 7, days[9]: 23]] {
+            let reference = SkyTimeline(dates, calendar: calendar, cloudHours: hours)
+            let start = ContinuousClock.now
+            let first = cache.timeline(days, hours: hours)
+            let built = ContinuousClock.now
+            let again = cache.timeline(days, hours: hours)
+            print("[BENCH] \(days.count) 天 云间朝暮=\(hours != nil) 构建=\(built - start) 返回=\(ContinuousClock.now - built)")
+            XCTAssertTrue(first.entries.withUnsafeBufferPointer { a in
+                again.entries.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress }
+            })
+            XCTAssertEqual(first.entries.map(\.civil), days)
+            XCTAssertEqual(first.entries.map(\.date), dates)
+            XCTAssertEqual(first.entries.map(\.opening), reference.entries.map(\.opening))
+            XCTAssertEqual(first.entries.map(\.cloudTone), reference.entries.map(\.cloudTone))
+            XCTAssertEqual(first.entries.map(\.distance), reference.entries.map(\.distance))
+            XCTAssertEqual(first.byYear, reference.byYear)
+            XCTAssertEqual(first.byMonth, reference.byMonth)
+            XCTAssertEqual(first.focus(days[100]), 100)
+        }
+        let previous = cache.timeline(days, hours: nil)
+        cache.clear()
+        let next = cache.timeline(days, hours: nil)
+        XCTAssertFalse(previous.entries.withUnsafeBufferPointer { a in
+            next.entries.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress }
+        })
+        let changed = cache.timeline(Array(days.dropFirst()), hours: nil)
+        XCTAssertEqual(changed.entries.first?.civil, days[1])
+    }
+
+    @MainActor func testNightGlowPreparesOnlyDuringHoldAndStaysHiddenUntilArrival() async throws {
+        let timeline = try timeline(Array(0..<10))
+        for theme in [SkyTheme.nebula, .fragments] {
+            let art = try XCTUnwrap(SkyArt(theme: theme, seed: 17, at: 0.36 - timeline.last))
+            let renderer = SkyRenderer(art: art)
+            func draw(_ time: CGFloat, phase: CGFloat) -> [SkySpot] {
+                var frame = SkyFrame(size: CGSize(width: 402, height: 874), time: time, timeline: timeline,
+                                     scroll: 0.36, level: .home, zoom: 2, focus: 0, swipe: 0)
+                frame.dustPhase = phase
+                return renderer.draw(frame)
+            }
+            var spots = draw(0, phase: 0)
+            func masks() -> [CALayer] {
+                spots.compactMap { spot in
+                    renderer.layer.sublayers?.first { $0.position == spot.center }?
+                        .sublayers?.first { $0.name == "sky.afterglow" }
+                }
+            }
+            XCTAssertGreaterThan(spots.count, 2)
+            XCTAssertEqual(masks().count, spots.count)
+            XCTAssertTrue(masks().allSatisfy { $0.contents == nil })
+            XCTAssertNil(renderer.lighting)
+            spots = draw(0.5, phase: 0.12)
+            let job = try XCTUnwrap(renderer.lighting)
+            await job.value
+            let ready = masks()
+            XCTAssertEqual(ready.count, spots.count)
+            XCTAssertTrue(ready.allSatisfy { $0.isHidden && $0.contents != nil })
+            let images = ready.map { $0.contents as AnyObject }
+            _ = draw(1.5, phase: 0.76)
+            XCTAssertTrue(ready.allSatisfy { !$0.isHidden && $0.opacity > 0.1 })
+            for (mask, image) in zip(ready, images) { XCTAssertTrue(mask.contents as AnyObject === image) }
+        }
+    }
+
     @MainActor func testSkyHandlesBackgroundPowerNotificationsAndPausesLayouts() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -751,9 +823,10 @@ final class SkyTests: XCTestCase {
         let art = try XCTUnwrap(SkyArt(theme: .whiteNebula))
         SkyCache.keep(art)
         defer { SkyCache.camera = camera; SkyCache.trim(background: true) }
+        var announcements = [SkyTheme]()
         let content = DiarySky(days: [], focus: nil, theme: .whiteNebula, cloudHours: nil,
                               limited: false, previewing: true, fingerGlow: false, visit: 0,
-                              painted: { _ in }, onCompose: {}, bookmark: nil, onVisible: { _ in },
+                              painted: { announcements.append($0) }, onCompose: {}, bookmark: nil, onVisible: { _ in },
                               onRead: { _, _ in }, cancelRead: {}, onPanel: { _ in }, onRandom: {},
                               onRevisit: nil, restoreMenu: false)
         let sky = SkySurface(content)
@@ -761,11 +834,28 @@ final class SkyTests: XCTestCase {
         window.addSubview(sky)
         defer { sky.stop(); sky.removeFromSuperview() }
         sky.apply(content, enabled: true, foreground: true, motion: false)
+        // Deactivate between painting and delivery, before SwiftUI sees a phase change.
+        let center = NotificationCenter.default
+        center.post(name: UIScene.willDeactivateNotification, object: scene)
         await Task.detached {
             NotificationCenter.default.post(name: .NSProcessInfoPowerStateDidChange, object: nil)
             NotificationCenter.default.post(name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
         }.value
         await Task.yield()
+        XCTAssertTrue(announcements.isEmpty)
+        SkyCache.camera.scroll = -100
+        sky.advance(0.1)
+        sky.setNeedsLayout()
+        sky.layoutIfNeeded()
+        XCTAssertEqual(SkyCache.camera.scroll, -100)
+        center.post(name: UIApplication.willResignActiveNotification, object: UIApplication.shared)
+        center.post(name: UIScene.didActivateNotification, object: scene)
+        sky.advance(0.2)
+        XCTAssertEqual(SkyCache.camera.scroll, -100)
+        center.post(name: UIApplication.didBecomeActiveNotification, object: UIApplication.shared)
+        XCTAssertEqual(SkyCache.camera.scroll, 0)
+        await Task.yield()
+        XCTAssertEqual(announcements, [.whiteNebula])
         SkyCache.camera.scroll = -100
         sky.apply(content, enabled: true, foreground: false, motion: true)
         sky.setNeedsLayout()

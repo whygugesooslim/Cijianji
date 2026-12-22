@@ -218,13 +218,46 @@ private struct FilePicker: UIViewControllerRepresentable {
 
 /// Reuse the same Files transition and appearance as backup and restore.
 struct SyncFolderButton: View {
-    let sync: FolderSync
+    let book: Notebook
+    private var sync: FolderSync { book.sync }
     @Environment(\.measuringDrawer) private var measuring
     @State private var request: FileRequest?
     @State private var phase = TransferPhase.idle
+    @State private var confirming = false
+    @State private var archiving = false
 
     var body: some View {
+        if let cleanup = sync.cleanup {
+            Button { sync.interrupt() } label: {
+                HStack {
+                    Text("停止整理")
+                    Spacer()
+                    ProgressView(cleanup.progress)
+                        .progressViewStyle(TransferRing())
+                        .frame(width: 20, height: 20)
+                }
+            }
+        } else if sync.enabled {
+            Button("整理同步文件夹") { confirming = true }
+                .disabled(request != nil || sync.running || sync.configuring)
+                .accessibilityIdentifier("folder.tidy")
+                .confirmationDialog("整理同步文件夹", isPresented: $confirming) {
+                    Button("整理旧批次") { tidy() }
+                    if sync.canArchive {
+                        Button("同时移出未引用附件…") {
+                            archiving = true
+                            request = .open(.folder)
+                        }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text(sync.canArchive
+                         ? "请先将所有设备更新至 1.14.2 或更高版本。仅清理已有替代的旧批次。如要移出超过 30 天未引用的附件，请另选空文件夹保留密文。"
+                         : "请先将所有设备更新至 1.14.2 或更高版本。仅清理已有替代的旧批次，保留日记和附件。")
+                }
+        }
         Button(sync.enabled ? "重新选择原文件夹" : "选择同步文件夹") {
+            archiving = false
             request = .open(.folder)
         }
         .disabled(request != nil || sync.configuring || sync.running)
@@ -232,11 +265,16 @@ struct SyncFolderButton: View {
         .background {
             if !measuring {
                 FilePicker(request: $request, phase: $phase, anticipatedType: .folder) { url in
-                    Task { await sync.select(url) }
+                    if archiving { tidy(archive: url) }
+                    else { Task { await sync.select(url) } }
                 }
                 .frame(width: 0, height: 0)
             }
         }
+    }
+
+    private func tidy(archive: URL? = nil) {
+        Task { await book.syncFolder(manual: true, cleanup: FolderCleanup(archive: archive)) }
     }
 }
 

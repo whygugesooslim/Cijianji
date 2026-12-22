@@ -38,6 +38,15 @@ struct JournalQuery {
 
     var empty: Bool { included.isEmpty && excluded.isEmpty }
 
+    static func symbol(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0xA5, 0xB0, 0xB7, 0xD7, 0xF7, 0x2010...0x2027, 0x2103, 0x2190...0x2199,
+             0x2460...0x2473, 0x3000...0x301F, 0xFF01...0xFF65, 0xFFE5:
+            return true
+        default: return false
+        }
+    }
+
     /// Bind only necessary conditions. SQL must not discard a possible Unicode or nearby match.
     func statement(media: MediaFilter, dates: ClosedRange<Day>?, missing: String)
         -> (sql: String, values: [String], captions: Bool) {
@@ -63,12 +72,33 @@ struct JournalQuery {
                 predicates += " AND EXISTS (SELECT 1 FROM search_text f WHERE f.day=m.day AND (\(test)) LIMIT 1)"
             }
         }
+        // Only a complete literal test can veto a day. Keep decorated digits,
+        // emoji clusters and non-literal spellings for the Unicode matcher.
+        // A negative spelling in the result means this field is needed
+        // only for a preview. The stored search_text flag stays unchanged.
+        var spelling = "t.simple"
+        if included.isEmpty && (1...4).contains(excluded.count) {
+            if excluded.allSatisfy(\.canVeto) {
+                let tests = excluded.map { $0.literalTest(binding: &values) }.joined(separator: " OR ")
+                predicates += " AND NOT EXISTS (SELECT 1 FROM search_text f WHERE f.day=m.day AND f.simple=1 AND (\(tests)))"
+                spelling = "CASE WHEN t.simple=1 THEN -1 ELSE t.simple END"
+            } else {
+                // An emoji base can rule out a match, never prove it. Compare
+                // the full Unicode field if any excluded word is still possible.
+                var bindings = values
+                let tests = excluded.compactMap { $0.predicate(binding: &bindings) }
+                if tests.count == excluded.count {
+                    values = bindings
+                    spelling = "CASE WHEN \(tests.joined(separator: " OR ")) THEN t.simple ELSE -1 END"
+                }
+            }
+        }
         // A positive match already has a highlighted excerpt. Only plain
         // browsing and exclusion-only filters need a typed caption preview.
         let captions = included.isEmpty && (media == .photo || media == .drawing)
-        let fields = captions ? "m.ordinary,m.additional,c.body,c.late" : "m.ordinary,m.additional"
+        let fields = captions ? "m.ordinary,m.additional,c.caption,c.late" : "m.ordinary,m.additional"
         let source = captions
-            ? "search_media m LEFT JOIN search_caption c ON c.day=m.day AND c.kind=\(bit)"
+            ? "search_media m LEFT JOIN (SELECT day,kind,body AS caption,late FROM search_caption) c ON c.day=m.day AND c.kind=\(bit)"
             : "search_media m"
         let indexed: String
         if empty && bit != 0 {
@@ -90,7 +120,7 @@ struct JournalQuery {
                 ? "t.day=m.day AND t.part=(SELECT min(part) FROM search_text WHERE day=m.day)"
                 : "t.day=m.day"
             indexed = """
-                SELECT m.day AS day,t.late,\(body),t.simple,NULL,t.part,\(fields)
+                SELECT m.day AS day,t.late,\(body),\(spelling) AS spelling,NULL,t.part,\(fields)
                 FROM \(source) \(join) search_text t ON \(condition)
                 WHERE 1\(bounds("m"))\(mask)\(predicates)
                 """
@@ -121,50 +151,105 @@ struct JournalQuery {
             (0x3400...0x9FFF).contains(scalar.value)
         }
 
+        var canVeto: Bool {
+            value.utf8.count <= 96 && value.unicodeScalars.allSatisfy { (1...127).contains($0.value) || Self.commonHan($0) }
+        }
+
+        func literalTest(binding values: inout [String]) -> String {
+            values.append(value)
+            let parameter = "?\(values.count)"
+            if value.utf8.contains(where: { (65...90).contains($0) || (97...122).contains($0) }) {
+                return "instr(lower(body),lower(\(parameter)))"
+            }
+            return "instr(body,\(parameter))"
+        }
+
         func predicate(binding values: inout [String]) -> String? {
             let parameter = "?\(values.count + 1)"
             if literalHan {
-                values.append(value)
+                // Keep SQLite's uninterrupted substring work bounded for
+                // quoted repetitions too. Swift checks the entire phrase.
+                values.append(han.isEmpty ? String(value.unicodeScalars.prefix(32)) : value)
                 if han.isEmpty { return "simple=0 OR instr(body,\(parameter))" }
                 let first = "instr(body,substr(\(parameter),1,1))"
                 if han.first == han.last { return "simple=0 OR " + first }
                 return "simple=0 OR (\(first) AND instr(body,substr(\(parameter),-1,1)))"
             }
-            // Mixed words are contiguous. On simple rows only ASCII letters
-            // need case folding, so one bound substring suffices even for B站.
             let scalars = value.unicodeScalars
-            if scalars.allSatisfy({ (1...127).contains($0.value) || Self.commonHan($0) }) {
-                values.append(value)
-                if value.utf8.contains(where: { (65...90).contains($0) || (97...122).contains($0) }) {
-                    return "simple=0 OR instr(lower(body),lower(\(parameter)))"
-                }
-            } else {
-                // Let Foundation handle complex spelling (Café馆 vs Cafe馆).
-                // A literal stretch is unsafe for ideographic proximity queries.
-                guard han.isEmpty, let first = scalars.firstIndex(where: Self.commonHan) else { return nil }
-                values.append(String(scalars[first...].prefix(while: Self.commonHan)))
+            if canVeto {
+                let keys = value.utf8.contains { $0 == 35 || $0 == 42 || (48...57).contains($0) }
+                let fallback = keys ? "simple<>1" : "simple=0"
+                return "\(fallback) OR " + literalTest(binding: &values)
             }
+            guard han.isEmpty else { return nil }
+            // A literal Han substring is necessary even in Café馆. For symbols
+            // and emoji use one stable base, ignoring presentation selectors.
+            if let first = scalars.firstIndex(where: Self.commonHan) {
+                values.append(String(scalars[first...].prefix(32).prefix(while: Self.commonHan)))
+            } else if let anchor = scalars.first(where: { scalar in
+                let category = scalar.properties.generalCategory
+                guard category != .uppercaseLetter && category != .lowercaseLetter else { return false }
+                return JournalQuery.symbol(scalar) || scalar.properties.isEmoji
+            }) {
+                values.append(String(anchor))
+            } else { return nil }
             return "simple=0 OR instr(body,\(parameter))"
         }
 
-        func range(in text: String, simple: Bool) -> Range<String.Index>? {
-            text.range(of: value, options: literalHan && simple ? .literal : [.caseInsensitive, .diacriticInsensitive])
+        func range(in text: String, simple: Bool) throws -> Range<String.Index>? {
+            guard literalHan && simple && value.utf8.count > 96 else {
+                return text.range(of: value, options: literalHan && simple ? .literal : [.caseInsensitive, .diacriticInsensitive])
+            }
+            // A paste with a long repeated prefix must also be cancellable
+            // during the exact pass, before considering a nearby result.
+            let word = Array(value.unicodeScalars)
+            var border = Array(repeating: 0, count: word.count)
+            var length = 0
+            for i in 1..<word.count {
+                if i.isMultiple(of: 1024) { try Task.checkCancellation() }
+                while length > 0 && word[length] != word[i] { length = border[length - 1] }
+                if word[length] == word[i] { length += 1 }
+                border[i] = length
+            }
+            length = 0
+            let chars = text.unicodeScalars
+            for (i, index) in chars.indices.enumerated() {
+                if i.isMultiple(of: 1024) { try Task.checkCancellation() }
+                let c = chars[index]
+                while length > 0 && word[length] != c { length = border[length - 1] }
+                if word[length] == c { length += 1 }
+                if length == word.count {
+                    let end = chars.index(after: index)
+                    return text.utf8.index(end, offsetBy: -value.utf8.count)..<end
+                }
+            }
+            return nil
         }
 
         // A simple Han match must contain the first two characters, with at
         // most three ideographs between them. Filter misses in SQLite's UTF-8
         // buffer before copying a passage to Swift. Rare supplementary characters
         // go through the full Unicode matcher, which also produces the excerpt.
-        func possibleMatch(_ body: UnsafePointer<UInt8>, _ count: Int) -> Bool {
+        func possibleMatch(_ body: UnsafePointer<UInt8>, _ count: Int) throws -> Bool {
             if needle.isEmpty { return true }
             let word = needle
             guard count >= word.count else { return false }
-            return word.withUnsafeBytes { raw in
+            return try word.withUnsafeBytes { raw in
                 let first = raw.baseAddress!
                 let second = first + 3
                 let end = body + count
                 var cursor = body
-                while end - cursor >= word.count, let match = memmem(cursor, end - cursor, first, 3) {
+                var nextCheck = 0
+                while end - cursor >= word.count {
+                    if cursor - body >= nextCheck {
+                        try Task.checkCancellation()
+                        nextCheck = cursor - body + 4096
+                    }
+                    let span = min(16_384, end - cursor)
+                    guard let match = memmem(cursor, span, first, 3) else {
+                        cursor += span - 2
+                        continue
+                    }
                     cursor = UnsafePointer(match.assumingMemoryBound(to: UInt8.self)) + 3
                     var next = cursor
                     var gap = 0
@@ -182,7 +267,7 @@ struct JournalQuery {
             }
         }
 
-        func nearbyStart(in text: String, simple: Bool) -> String.Index? {
+        func nearbyStart(in text: String, simple: Bool) throws -> String.Index? {
             let word = han, literal = simple && literalHan
             guard word.count >= 2 else { return nil }
             // Compare compatibility ideographs by canonical equivalence, keeping
@@ -192,10 +277,22 @@ struct JournalQuery {
             }
             let chars = text.unicodeScalars
             var cursor = chars.startIndex
-            while let start = chars[cursor...].firstIndex(where: { same($0, 0) }) {
-                cursor = chars.index(after: start)
+            var visits = 0, scanned = 0
+            while cursor < chars.endIndex {
+                if scanned.isMultiple(of: 1024) { try Task.checkCancellation() }
+                scanned += 1
+                let start = cursor
+                chars.formIndex(after: &cursor)
+                guard same(chars[start], 0) else { continue }
+                // Keep short, ordinary misses allocation-free. Bound repeated
+                // prefix comparisons even when punctuation passes both filters.
+                if word.count > 32 && visits > scanned * 6 + 256 {
+                    return try HanProximity(word, literal: literal).first(in: text)
+                }
                 var next = 1, skipped = 0
                 for c in chars[cursor...] {
+                    visits += 1
+                    if visits.isMultiple(of: 1024) { try Task.checkCancellation() }
                     if !literal, c.properties.generalCategory == .nonspacingMark { continue }
                     if same(c, next) {
                         next += 1

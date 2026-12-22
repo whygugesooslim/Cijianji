@@ -7,6 +7,15 @@ private struct BitmapKey: Hashable, Sendable {
     let id: UUID
     let pixels: Int
     let vault: URL
+    let access: UUID
+
+    init?(_ file: MediaFile, in vault: MediaVault, pixels: Int) {
+        guard let access = vault.session.openID else { return nil }
+        self.access = access
+        id = file.id
+        self.pixels = max(1, pixels)
+        self.vault = vault.directory
+    }
 }
 
 // References to just the incoming screen, independent of the prefetch LRU.
@@ -15,8 +24,10 @@ private struct BitmapKey: Hashable, Sendable {
     private var images = [BitmapKey: CGImage]()
 
     static func prepare(_ targets: [DiaryComposer.MediaTarget], in vault: MediaVault,
-                        priority: Int) async throws -> FirstScreenImages? {
-        if priority == 3 { DiaryImages.trim(keeping: Set(targets.map(\.file.id))) }
+                        priority: Int, pin: Bool = true) async throws -> FirstScreenImages? {
+        try Task.checkCancellation()
+        guard let access = vault.session.openID else { throw CancellationError() }
+        if priority == 3 && pin { DiaryImages.trim(keeping: Set(targets.map(\.file.id))) }
         guard !targets.isEmpty else { return nil }
         let prepared = priority == 3 ? FirstScreenImages() : nil
         try await withThrowingTaskGroup(of: (Int, CGImage).self) { group in
@@ -35,17 +46,17 @@ private struct BitmapKey: Hashable, Sendable {
             }
         }
         try Task.checkCancellation()
-        guard !vault.session.locked else { throw CancellationError() }
+        guard vault.session.openID == access else { throw CancellationError() }
         return prepared
     }
 
     private func add(_ image: CGImage, for file: MediaFile, in vault: MediaVault, pixels: Int) {
-        images[BitmapKey(id: file.id, pixels: pixels, vault: vault.directory)] = image
+        guard let key = BitmapKey(file, in: vault, pixels: pixels) else { return }
+        images[key] = image
     }
 
     func image(_ file: MediaFile, in vault: MediaVault, pixels: Int, take: Bool = false) -> CGImage? {
-        guard !vault.session.locked else { clear(); return nil }
-        let key = BitmapKey(id: file.id, pixels: pixels, vault: vault.directory)
+        guard let key = BitmapKey(file, in: vault, pixels: pixels) else { clear(); return nil }
         return take ? images.removeValue(forKey: key) : images[key]
     }
 
@@ -347,8 +358,8 @@ enum DiaryImages {
     #endif
 
     static func cached(_ file: MediaFile, in vault: MediaVault, pixels: Int) -> CGImage? {
-        guard !vault.session.locked else { return nil }
-        return cache.cached(BitmapKey(id: file.id, pixels: max(1, pixels), vault: vault.directory))
+        guard let key = BitmapKey(file, in: vault, pixels: pixels) else { return nil }
+        return cache.cached(key)
     }
 
     static var powerLimited: Bool {
@@ -408,12 +419,9 @@ enum DiaryImages {
 
     static func load(_ file: MediaFile, in vault: MediaVault, pixels: Int,
                      priority: Int = 2, cacheResult: Bool = true) async throws -> CGImage {
-        let target = max(1, pixels)
-        let key = BitmapKey(id: file.id, pixels: target, vault: vault.directory)
         try Task.checkCancellation()
-        if cacheResult, let hit = cached(file, in: vault, pixels: target) {
-            return hit
-        }
+        guard let key = BitmapKey(file, in: vault, pixels: pixels) else { throw CancellationError() }
+        if cacheResult, let hit = cache.cached(key) { return hit }
         #if DEBUG
         try await beforeDecode?(file)
         #if targetEnvironment(simulator)
@@ -423,34 +431,39 @@ enum DiaryImages {
         #endif
         #endif
         try Task.checkCancellation()
+        guard key.access == vault.session.openID else { throw CancellationError() }
         if !cacheResult {
-            return try await decode(file, in: vault, pixels: target, priority: priority, cacheKey: nil)
+            return try await decode(file, in: vault, key: key, priority: priority, cacheResult: false)
         }
         let decodeID = UUID()
         let shared = cache.acquireShared(key, id: decodeID, priority: priority) {
             Task.detached(priority: priority >= 3 ? .userInitiated : .utility) {
                 defer { cache.finishShared(key, id: decodeID) }
-                return try await decode(file, in: vault, pixels: target, priority: priority, cacheKey: key)
+                return try await decode(file, in: vault, key: key, priority: priority, cacheResult: true)
             }
         }
         return try await withTaskCancellationHandler {
             let result = try await shared.task.value
             try Task.checkCancellation()
-            guard !vault.session.locked else { throw CancellationError() }
+            guard key.access == vault.session.openID else { throw CancellationError() }
             return result
         } onCancel: {
             shared.release()
         }
     }
 
-    @concurrent private static func decode(_ file: MediaFile, in vault: MediaVault, pixels: Int,
-                               priority: Int, cacheKey: BitmapKey?) async throws -> CGImage {
+    @concurrent private static func decode(_ file: MediaFile, in vault: MediaVault, key: BitmapKey,
+                                           priority: Int, cacheResult: Bool) async throws -> CGImage {
         let startEpoch = cache.currentEpoch
+        let pixels = key.pixels
         let detail = pixels > 2400
-        try await cache.acquireSlot(priority: priority, key: cacheKey, detail: detail)
+        try await cache.acquireSlot(priority: priority, key: cacheResult ? key : nil, detail: detail)
         defer { cache.releaseSlot(detail: detail) }
         try Task.checkCancellation()
-        guard startEpoch == cache.currentEpoch else { throw CancellationError() }
+        guard key.access == vault.session.openID, startEpoch == cache.currentEpoch else { throw CancellationError() }
+        // A prediction can finish between the first lookup and queueing this
+        // request. Reuse its exact bitmap even if the shared task has retired.
+        if cacheResult, let hit = cache.cached(key) { return hit }
         let started = ContinuousClock.now
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -467,11 +480,11 @@ enum DiaryImages {
             return decoded
         }
         try Task.checkCancellation()
-        guard !vault.session.locked, startEpoch == cache.currentEpoch else { throw CancellationError() }
+        guard key.access == vault.session.openID, startEpoch == cache.currentEpoch else { throw CancellationError() }
         let elapsed = started.duration(to: .now)
         let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18
-        if let cacheKey {
-            cache.store(image, for: cacheKey, startEpoch: startEpoch, duration: seconds)
+        if cacheResult {
+            cache.store(image, for: key, startEpoch: startEpoch, duration: seconds)
         }
         return image
     }
@@ -641,25 +654,27 @@ struct DiaryThumbnail: View {
     let vault: MediaVault
     let size: CGSize
     let drawing: Bool
+    let preview: Bool
     @Environment(\.displayScale) private var scale
     @Environment(\.scenePhase) private var phase
     @Environment(PrivacyLock.self) private var lock: PrivacyLock?
     @Environment(\.firstScreenImages) private var firstScreen
-    @State private var loaded: (pixels: Int, image: CGImage)?
+    @State private var loaded: (key: BitmapKey, image: CGImage)?
     @State private var failed = false
     @State private var registration = UUID()
     private enum Visibility { case visible, nearby, offscreen }
     @State private var visibility: Visibility?
 
     var body: some View {
-        let available = phase != .background && lock?.covered != true && !vault.session.locked
-        let nearby = visibility != .offscreen
-        let needed = nearby && visibility != nil && available
         let pixels = DiaryImages.targetPixels(for: size, file: file, scale: scale)
+        let key = BitmapKey(file, in: vault, pixels: pixels)
+        let available = phase != .background && lock?.covered != true && key != nil
+        let nearby = preview || visibility != .offscreen
+        let needed = !preview && nearby && visibility != nil && available
         // Visibility notifications arrive after layout. A warm image must
         // already be present when SwiftUI commits its first visible frame.
         let ready = available && nearby ? firstScreen?.image(file, in: vault, pixels: pixels) : nil
-        let held = nearby && !vault.session.locked && loaded?.pixels == pixels ? loaded?.image : nil
+        let held = nearby && loaded?.key == key ? loaded?.image : nil
         let activeImage = ready ?? held ?? (available && nearby ? DiaryImages.cached(file, in: vault, pixels: pixels) : nil)
         let radius = min(17, min(size.width, size.height) * 0.12)
         let outline = RoundedRectangle(cornerRadius: drawing ? 0 : radius, style: .continuous)
@@ -680,8 +695,8 @@ struct DiaryThumbnail: View {
         .frame(width: size.width, height: size.height)
         .contentShape(.contextMenuPreview, outline)
         .onChange(of: firstScreen.map(ObjectIdentifier.init), initial: true) { _, _ in
-            if nearby && available, let image = firstScreen?.image(file, in: vault, pixels: pixels, take: true) {
-                loaded = (pixels, image)
+            if nearby && available, let key, let image = firstScreen?.image(file, in: vault, pixels: pixels, take: true) {
+                loaded = (key, image)
                 failed = false
             }
         }
@@ -691,7 +706,7 @@ struct DiaryThumbnail: View {
             if viewport.intersects(image) { return .visible }
             return viewport.insetBy(dx: 0, dy: -viewport.height * 0.35).intersects(image) ? .nearby : .offscreen
         } action: { visibility = $0 }
-        .onChange(of: visibility == .visible ? pixels : 0, initial: true) { _, target in
+        .onChange(of: !preview && visibility == .visible ? pixels : 0, initial: true) { _, target in
             if target > 0 {
                 lock?.trackMedia(registration, clear: { loaded = nil }) {
                     await show(pixels: target)
@@ -702,8 +717,8 @@ struct DiaryThumbnail: View {
         }
         .onChange(of: nearby) { _, value in if !value { loaded = nil } }
         .onChange(of: lock?.status) { _, status in if status == .locked { loaded = nil } }
-        .task(id: needed ? "\(file.id.uuidString)-\(pixels)" : "") {
-            if needed && loaded?.pixels != pixels { await show(pixels: pixels) }
+        .task(id: needed ? key : nil) {
+            if needed && loaded?.key != key { await show(pixels: pixels) }
         }
         .onDisappear {
             lock?.forgetMedia(registration)
@@ -712,15 +727,16 @@ struct DiaryThumbnail: View {
     }
 
     private func show(pixels: Int) async {
+        guard let key = BitmapKey(file, in: vault, pixels: pixels) else { return }
         do {
             let thumbnail = try await DiaryImages.load(file, in: vault, pixels: pixels, priority: 3)
             try Task.checkCancellation()
-            guard !vault.session.locked else { return }
-            loaded = (pixels, thumbnail)
+            guard key.access == vault.session.openID else { return }
+            loaded = (key, thumbnail)
             failed = false
         } catch is CancellationError {
         } catch {
-            if !Task.isCancelled && !vault.session.locked { failed = true }
+            if !Task.isCancelled && key.access == vault.session.openID { failed = true }
         }
     }
 }

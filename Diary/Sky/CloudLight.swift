@@ -177,19 +177,16 @@ final class CloudLight: @unchecked Sendable {
 
 @MainActor
 final class CloudSurface {
-    let layer = CAMetalLayer()
+    private let presentation: SkyMetal
+    var layer: CAMetalLayer { presentation.layer }
+    var backedUp: Bool { presentation.backedUp }
     private let gpu: CloudLight
     private var powers = [Int: CGFloat]()
     private var previous: CGFloat?
 
     init(_ gpu: CloudLight) {
         self.gpu = gpu
-        layer.name = "sky.twilight"
-        layer.device = gpu.device
-        layer.pixelFormat = .bgra8Unorm
-        layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-        layer.isOpaque = true
-        layer.presentsWithTransaction = true
+        presentation = SkyMetal(device: gpu.device, name: "sky.twilight")
     }
 
     func draw(_ frame: SkyFrame, field: SkyTexture, spots: [SkySpot]) -> Bool {
@@ -214,13 +211,9 @@ final class CloudSurface {
             return CloudLight.light(frame, map: map, spot: spot, power: power)
         }
         powers = next
-        guard let drawable = layer.nextDrawable(), let command = gpu.draw(frame, field: field, lights: lights, into: drawable.texture)
-        else { layer.isHidden = true; return false }
-        layer.isHidden = false
-        command.commit()
-        command.waitUntilScheduled()
-        drawable.present()
-        return true
+        let shown = presentation.present { gpu.draw(frame, field: field, lights: lights, into: $0) }
+        layer.isHidden = !shown
+        return shown
     }
 }
 

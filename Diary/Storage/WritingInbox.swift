@@ -80,9 +80,10 @@ struct WritingInbox: Sendable {
         else { throw JournalFailure.invalid }
     }
 
-    static func merge(_ folder: URL, db: JournalDatabase, media: MediaVault) throws {
+    static func merge(_ folder: URL, db: JournalDatabase, media: MediaVault, master: SymmetricKey,
+                      interrupted: inout Bool) throws {
         try checkDirectory(folder)
-        guard let master = try media.session.read(), let id = UUID(uuidString: folder.lastPathComponent) else {
+        guard let id = UUID(uuidString: folder.lastPathComponent) else {
             throw JournalFailure.invalid
         }
         let receipt = "writing." + id.uuidString
@@ -114,7 +115,8 @@ struct WritingInbox: Sendable {
             let local = MediaVault(directory: originals, session: access)
             for item in try RecordingDraft.pending(in: folder) {
                 try db.checkAccess()
-                guard let clip = try RecordingDraft.recover(item, to: local) else { continue }
+                guard let clip = try RecordingDraft.recover(item, to: local, keepingFragmentsIn: media,
+                                                             interrupted: &interrupted) else { continue }
                 var entry = draft ?? JournalEntry(day: clip.day)
                 try clip.append(to: &entry)
                 draft = entry
@@ -172,23 +174,26 @@ struct WritingInbox: Sendable {
 }
 
 extension JournalStore {
-    static let pendingNotice = "部分新落笔尚未合入，原件已保留。请检查可用空间后重新打开。"
+    static let pendingNotice = "部分新落笔尚未合入，原件已保留。重新打开时会再试。"
+    static let interruptedNotice = "有录音未能完整恢复，相关文件已单独保留在本机。"
 
-    func receiveWriting() throws -> Bool {
-        guard writing == nil else { return true }
+    func receiveWriting(unlockingWith recovery: SymmetricKey? = nil) throws -> String? {
+        guard writing == nil else { return nil }
         let pending: [URL], recordings: [URL]
+        let master = try media.session.read() ?? recovery
         do {
-            pending = try media.session.read() == nil ? [] : WritingInbox.pending(folder)
+            pending = try master == nil ? [] : WritingInbox.pending(folder)
             recordings = try RecordingDraft.pending(in: folder)
-        } catch { return false }
-        guard !pending.isEmpty || !recordings.isEmpty else { return true }
-        guard canMaintainLibrary, !synchronizing else { return false }
-        var success = true
+        } catch { return Self.pendingNotice }
+        guard !pending.isEmpty || !recordings.isEmpty else { return nil }
+        guard canMaintainLibrary, !synchronizing else { return Self.pendingNotice }
+        var success = true, interrupted = false
         for item in recordings {
             try Task.checkCancellation()
             try db.checkAccess()
             do {
-                if let clip = try RecordingDraft.recover(item, to: media) {
+                if let clip = try RecordingDraft.recover(item, to: media, keepingFragmentsIn: media,
+                                                          interrupted: &interrupted) {
                     var entry = try db.entry(clip.day) ?? JournalEntry(day: clip.day)
                     if try clip.append(to: &entry) { try db.put(entry) }
                 }
@@ -197,13 +202,19 @@ extension JournalStore {
             catch { success = false }
         }
         for item in pending {
+            guard let master else { throw JournalFailure.invalid }
             try Task.checkCancellation()
             try db.checkAccess()
-            do { try autoreleasepool { try WritingInbox.merge(item, db: db, media: media) } }
+            do {
+                try autoreleasepool {
+                    try WritingInbox.merge(item, db: db, media: media, master: master, interrupted: &interrupted)
+                }
+            }
             catch is CancellationError { throw CancellationError() }
             catch { success = false }
         }
-        return success
+        guard success else { return Self.pendingNotice }
+        return interrupted ? Self.interruptedNotice : nil
     }
 
     func requireMergedWriting() throws {

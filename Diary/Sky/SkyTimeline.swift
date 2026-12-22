@@ -73,14 +73,31 @@ enum SkyLevel: Int {
     }
 }
 
+/// One per open notebook. Share the same arrays while the paper covers the
+/// sky. No textures, text or global list of dates survive in this cache.
+@MainActor final class SkyLayout {
+    private var last: (days: [Day], hours: [Day: Int]?, timeline: SkyTimeline)?
+
+    func timeline(_ days: [Day], hours: [Day: Int]?) -> SkyTimeline {
+        if let last, days == last.days && hours == last.hours { return last.timeline }
+        let timeline = SkyTimeline(days: days, cloudHours: hours)
+        last = (days, hours, timeline)
+        return timeline
+    }
+
+    func clear() { last = nil }
+}
+
 /// Distances use screen heights, so a turn of the wheel moves the same fraction on every iPhone.
 struct SkyTimeline {
     struct Entry {
-        let date: Date
-        let year: Int
-        let month: Int
-        let day: Int
-        let key: String
+        let civil: Day
+        let instant: Date?
+        var date: Date { instant ?? civil.date(in: .gmt) }
+        var year: Int { civil.year }
+        var month: Int { civil.month }
+        var day: Int { civil.number }
+        var key: String { civil.description }
         let altitude: CGFloat
         var distance: CGFloat = 0
         var opening = 0
@@ -103,16 +120,32 @@ struct SkyTimeline {
     private let seed: UInt64
 
     // Keep a diary's civil date stable across time zones.
-    init(days: [Day], cloudHours: [Day: Int]? = nil) {
+    init(days: [Day], cloudHours: [Day: Int]? = nil, seed: UInt64 = SkyIdentity.local) {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt
-        self.init(days.map { $0.date(in: .gmt) }, calendar: calendar, cloudHours: cloudHours)
+        self.init(days, instants: nil, calendar: calendar, cloudHours: cloudHours, seed: seed)
     }
 
     init(_ dates: [Date], calendar: Calendar = Calendar(identifier: .gregorian),
          cloudHours: [Day: Int]? = nil, seed: UInt64 = SkyIdentity.local) {
+        self.init(dates.map { Day($0, zone: calendar.timeZone) }, instants: dates, calendar: calendar,
+                  cloudHours: cloudHours, seed: seed)
+    }
+
+    // Gregorian day number for spacing only. The cutover and explicit
+    // time-of-day inputs below retain Calendar's historical behavior.
+    private static let priorDays = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    private static func ordinal(_ day: Day) -> Int {
+        let y = day.year - 1
+        let leap = day.year.isMultiple(of: 4) && (!day.year.isMultiple(of: 100) || day.year.isMultiple(of: 400))
+        let before = y * 365 + y / 4 - y / 100 + y / 400
+        return before + priorDays[day.month - 1] + day.number + (leap && day.month > 2 ? 1 : 0)
+    }
+
+    private init(_ days: [Day], instants: [Date]?, calendar: Calendar, cloudHours: [Day: Int]?, seed: UInt64) {
         self.seed = seed
         var records: [Entry] = []
+        records.reserveCapacity(days.count)
         var monthMap: [Int: [Int]] = [:]
         var yearMap: [Int: [Int]] = [:]
         // Accumulate in one direction, from the oldest entry. Even a subpixel
@@ -120,11 +153,18 @@ struct SkyTimeline {
         var altitude: CGFloat = 0
         var opening = DaylightMap.first
         let sky = cloudHours == nil ? nil : DaylightMap(.cloudDream, seed: seed)
-        for date in dates.reversed() {
-            let parts = calendar.dateComponents([.year, .month, .day], from: date)
-            guard let year = parts.year, let month = parts.month, let day = parts.day else { continue }
+        var previous = 0
+        for i in days.indices.reversed() {
+            let day = days[i], instant = instants?[i]
+            let number = Self.ordinal(day)
             if let prior = records.last {
-                let gap = calendar.dateComponents([.day], from: prior.date, to: date).day ?? 1
+                let gap: Int
+                if instants == nil && prior.year > 1582 {
+                    gap = number - previous
+                } else {
+                    let date = instant ?? day.date(in: .gmt)
+                    gap = calendar.dateComponents([.day], from: prior.date, to: date).day ?? 1
+                }
                 guard gap > 0 else { continue }
                 if let sky {
                     // Skip one opening after a gap of at least three days.
@@ -135,11 +175,11 @@ struct SkyTimeline {
                     altitude += Self.spacing[(records.count - 1) % Self.spacing.count] + extra
                 }
             }
-            let key = String(format: "%04d-%02d-%02d", year, month, day)
-            var entry = Entry(date: date, year: year, month: month, day: day, key: key, altitude: altitude)
+            previous = number
+            var entry = Entry(civil: day, instant: instant, altitude: altitude)
             if let cloudHours, let sky {
                 entry.opening = opening
-                let hour = cloudHours[Day(date, zone: calendar.timeZone)]
+                let hour = cloudHours[day]
                 entry.cloudTone = hour.map(CloudOpening.Tone.init)
                     ?? CloudOpening.all[sky.bank(opening / 5).slot(opening % 5)].tone
             }
@@ -192,10 +232,10 @@ struct SkyTimeline {
         return -room(above)...room(below)
     }
 
-    func focus(_ date: Date?) -> Int? {
+    func focus(_ day: Day?) -> Int? {
         guard !entries.isEmpty else { return nil }
-        guard let date else { return 0 }
-        return entries.firstIndex(where: { $0.date == date }) ?? 0
+        guard let day else { return 0 }
+        return entries.firstIndex(where: { $0.civil == day }) ?? 0
     }
 
     private func lowerBound(_ value: CGFloat) -> Int {

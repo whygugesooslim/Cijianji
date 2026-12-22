@@ -1,25 +1,44 @@
 import CryptoKit
+import Foundation
 import Synchronization
 
 // An open, unprotected library has a nil key. A locked library must never
 // fall back to opening that same path as plaintext.
 final class VaultSession: Sendable {
     private enum State: Sendable {
-        case open(SymmetricKey?)
+        case open(SymmetricKey?, UUID = UUID())
+        case switching
         case locked
     }
 
     private let state: Mutex<State>
 
-    init(_ key: SymmetricKey? = nil) {
+    // A temporary plaintext recovery session must be revoked together with
+    // the authenticated session that authorized it.
+    private let authorization: VaultSession?
+
+    init(_ key: SymmetricKey? = nil, authorizedBy authorization: VaultSession? = nil) {
+        self.authorization = authorization
         state = Mutex(.open(key))
     }
 
     func read() throws -> SymmetricKey? {
-        try state.withLock {
-            guard case let .open(key) = $0 else { throw JournalFailure.storage("请先解锁此间集。") }
+        guard authorization?.locked != true else { throw JournalFailure.busy }
+        return try state.withLock {
+            guard case let .open(key, _) = $0 else { throw JournalFailure.storage("请先解锁此间集。") }
             return key
         }
+    }
+
+    func freeze() throws {
+        try state.withLock {
+            guard case .open(nil, _) = $0 else { throw JournalFailure.busy }
+            $0 = .switching
+        }
+    }
+
+    func thaw() {
+        state.withLock { if case .switching = $0 { $0 = .open(nil) } }
     }
 
     func activate(_ key: SymmetricKey?) { state.withLock { $0 = .open(key) } }
@@ -29,10 +48,15 @@ final class VaultSession: Sendable {
 
     func lock() { state.withLock { $0 = .locked } }
 
-    var locked: Bool {
-        state.withLock {
-            if case .locked = $0 { return true }
-            return false
+    // Reopening even the same library with the same key starts a new lifetime.
+    // A delayed read can check it without keeping any key material alive.
+    var openID: UUID? {
+        if authorization?.locked == true { return nil }
+        return state.withLock {
+            if case let .open(_, id) = $0 { return id }
+            return nil
         }
     }
+
+    var locked: Bool { openID == nil }
 }

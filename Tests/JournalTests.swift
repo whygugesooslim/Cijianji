@@ -754,8 +754,8 @@ final class JournalTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: next.input.path))
         }
         let store = try JournalStore(folder: root, access: VaultSession(key))
-        let received = try await store.receiveWriting()
-        let again = try await store.receiveWriting()
+        let received = try await store.receiveWriting() == nil
+        let again = try await store.receiveWriting() == nil
         XCTAssertTrue(received && again)
         let restored = try await store.entry(day)
         XCTAssertEqual(restored?.media, files)
@@ -782,14 +782,30 @@ final class JournalTests: XCTestCase {
         try bytes.write(to: other.input)
         let info = other.folder.appending(path: other.file(duration: 2).id.uuidString + ".info")
         try Data([0]).write(to: info)
-        let received = try await store.receiveWriting()
-        XCTAssertFalse(received)
+        // A full disk can interrupt isolation after preserving the tiny receipt.
+        let received = try await FileFrames.$writeLimit.withValue(150) { try await store.receiveWriting() }
+        XCTAssertEqual(received, JournalStore.pendingNotice)
         let actual = try await store.entry(day)
         XCTAssertEqual(actual, saved)
         XCTAssertEqual(try store.media.load(audio), bytes)
         XCTAssertFalse(FileManager.default.fileExists(atPath: staged.folder.path))
         XCTAssertEqual(try Data(contentsOf: other.input), bytes)
         do { try await store.removeProtection { XCTFail() }; XCTFail() } catch {}
+        let recovered = try await store.receiveWriting()
+        XCTAssertEqual(recovered, JournalStore.interruptedNotice)
+        let repeated = try await store.receiveWriting()
+        XCTAssertNil(repeated)
+        XCTAssertTrue(try RecordingDraft.pending(in: root).isEmpty)
+        let stem = "Interrupted-" + other.file(duration: 2).id.uuidString
+        let clip = store.media.directory.appending(path: stem + ".m4a")
+        let receipt = store.media.directory.appending(path: stem + ".info")
+        XCTAssertNotEqual(try Data(contentsOf: clip), bytes)
+        try await store.pruneMedia()
+        try await store.removeProtection {}
+        XCTAssertEqual(try Data(contentsOf: clip), bytes)
+        XCTAssertEqual(try Data(contentsOf: receipt), Data([0]))
+        let stillSealed = try await store.entry(day)
+        XCTAssertEqual(stillSealed, saved)
     }
 
     func testLongMediaKeepsStartingOffsetAndCancelledStrokeLeavesNoStamp() async throws {

@@ -31,7 +31,7 @@ struct FolderSyncPanel: View {
                     if sync.limited { Text("自动同步已暂停，仍可手动同步。") }
                 }
                 Section {
-                    SyncFolderButton(sync: sync)
+                    SyncFolderButton(book: book)
                     Button("关闭同步") { Task { await sync.stop() } }
                         .disabled(sync.configuring)
                         .accessibilityIdentifier("folder.stop")
@@ -40,7 +40,7 @@ struct FolderSyncPanel: View {
                 }
             } else {
                 Section {
-                    SyncFolderButton(sync: sync)
+                    SyncFolderButton(book: book)
                 } footer: {
                     if let message = sync.message { Text(message) }
                     Text("在 iCloud 云盘新建一个专用空文件夹。其他设备选择同一文件夹，输入同步恢复密钥。选「我的 iPhone」只能在本机保存。")

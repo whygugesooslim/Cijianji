@@ -1,23 +1,57 @@
 import UIKit
 import Metal
 
-/// A sublayer of the native sky. Its only clock and camera are SkySurface's.
-/// The cached bed still serves as the still background behind the calendar.
-@MainActor
-final class WaterSurface {
+/// Both animated materials share one presentation policy. Weak references
+/// observe queue pressure without keeping drawables or their textures alive.
+@MainActor final class SkyMetal {
     let layer = CAMetalLayer()
-    private let gpu: WaterLight
-    private var reflections: MTLTexture?
+    private weak var latest: MTLCommandBuffer?
+    private weak var prior: MTLCommandBuffer?
 
-    init(_ gpu: WaterLight) {
-        self.gpu = gpu
-        layer.name = "sky.river"
-        layer.device = gpu.device
+    init(device: MTLDevice, name: String) {
+        layer.name = name
+        layer.device = device
         layer.pixelFormat = .bgra8Unorm
         layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         layer.isOpaque = true
         layer.framebufferOnly = true
         layer.presentsWithTransaction = true
+    }
+
+    var backedUp: Bool {
+        guard let status = (layer.maximumDrawableCount > 2 ? prior : latest)?.status else { return false }
+        return status != .completed && status != .error
+    }
+
+    func present(_ encode: (MTLTexture) -> MTLCommandBuffer?) -> Bool {
+        guard UIApplication.shared.applicationState == .active,
+              let drawable = layer.nextDrawable(), let command = encode(drawable.texture),
+              UIApplication.shared.applicationState == .active else { return false }
+        prior = latest
+        latest = command
+        command.commit()
+        // The lights, lettering and hit targets belong to this same CA
+        // transaction. Schedule before presenting, never wait for completion.
+        command.waitUntilScheduled()
+        guard command.status != .error else { return false }
+        drawable.present()
+        return true
+    }
+}
+
+/// A sublayer of the native sky. Its only clock and camera are SkySurface's.
+/// The cached bed still serves as the still background behind the calendar.
+@MainActor
+final class WaterSurface {
+    private let presentation: SkyMetal
+    var layer: CAMetalLayer { presentation.layer }
+    var backedUp: Bool { presentation.backedUp }
+    private let gpu: WaterLight
+    private var reflections: MTLTexture?
+
+    init(_ gpu: WaterLight) {
+        self.gpu = gpu
+        presentation = SkyMetal(device: gpu.device, name: "sky.river")
     }
 
     func draw(_ f: SkyFrame, art: SkyArt) {
@@ -30,21 +64,13 @@ final class WaterSurface {
         if layer.drawableSize != outputSize { layer.drawableSize = outputSize }
         let resolution = f.constrained ? 256 : 336
         if reflections?.width != resolution { reflections = gpu.intermediate(width: resolution, height: resolution * 13 / 6) }
-        guard let reflections, let drawable = layer.nextDrawable() else { layer.isHidden = true; return }
+        guard let reflections else { layer.isHidden = true; return }
         let centre = f.point(0.5, 0.5)
         let state = WaterLight.Scene(
             projection: SIMD4(Float(centre.x / f.width), Float(centre.y / f.height), Float(f.scale), Float(f.worldScroll)),
             light: SIMD4(Float(f.time) + 0.5, art.theme == .glass ? 1 : 0, 0, 0),
             window: SIMD4(Float(art.field.start + f.worldScroll), Float(1 / SkyArt.coverage),
                           Float(1 / art.field.length), Float(SkyIdentity.mix(art.seed) & 65535) / 512))
-        guard let command = gpu.draw(state, bed: bed, light: reflections, into: drawable.texture) else {
-            layer.isHidden = true
-            return
-        }
-        layer.isHidden = false
-        // Present in the same Core Animation transaction as the diary layers.
-        command.commit()
-        command.waitUntilScheduled()
-        drawable.present()
+        layer.isHidden = !presentation.present { gpu.draw(state, bed: bed, light: reflections, into: $0) }
     }
 }

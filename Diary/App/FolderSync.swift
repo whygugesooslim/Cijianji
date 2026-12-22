@@ -11,16 +11,20 @@ final class FolderSync {
         let challenge = Int.random(in: 0..<8)
     }
 
+    let observer = FolderAccess.Observer()
     private let store: JournalStore
     private let keys: any SyncSecrets
     private(set) var link: FolderLink?
     private(set) var pairing: Pairing?
     private(set) var message: String?
     private(set) var running = false
+    private(set) var cleanup: FolderCleanup?
+    private(set) var canArchive = false
     private(set) var configuring = false
     private(set) var lastCheck: Date?
     @ObservationIgnored private var restoring = false
     @ObservationIgnored private var pendingManual: Bool?
+    @ObservationIgnored private var pendingCleanup: FolderCleanup?
     @ObservationIgnored private var transfer: Task<Void, Error>?
     @ObservationIgnored private var revision = 0
     var enabled: Bool { link != nil }
@@ -42,7 +46,10 @@ final class FolderSync {
     }
 
     func interrupt() {
+        cleanup?.progress.cancel()
         transfer?.cancel()
+        pendingCleanup?.progress.cancel()
+        pendingCleanup = nil
         pendingManual = nil
     }
 
@@ -132,7 +139,7 @@ final class FolderSync {
         try check(ticket)
         if !request.returning { try await keys.save(cipher) }
         try check(ticket)
-        try await store.chooseSync(folderID: id, link: selected)
+        try await store.chooseSync(folderID: id, link: selected, recoverGaps: request.returning)
         try check(ticket)
         link = selected
         pairing = nil
@@ -151,6 +158,7 @@ final class FolderSync {
             try check(ticket)
             try await store.chooseSync(folderID: plan.folderID, link: nil)
             link = nil
+            canArchive = false
             message = nil
             lastCheck = nil
         } catch {
@@ -158,14 +166,18 @@ final class FolderSync {
         }
     }
 
-    func update(manual: Bool, didMerge: @escaping @MainActor @Sendable () async -> Void) async {
+    func update(manual: Bool, cleanup requested: FolderCleanup? = nil,
+                didMerge: @escaping @MainActor @Sendable () async -> Void) async {
         guard active, !restoring, !configuring, pairing == nil, !Task.isCancelled else { return }
         guard !running else {
+            // An observer can start a pass while Files is still open.
+            if let requested, cleanup == nil && pendingCleanup == nil { pendingCleanup = requested }
             pendingManual = manual || pendingManual == true
             return
         }
         running = true
-        defer { transfer = nil; running = false }
+        defer { transfer = nil; running = false; cleanup = nil; pendingCleanup = nil }
+        cleanup = requested
         var nextManual = manual
         repeat {
             pendingManual = nil
@@ -180,6 +192,8 @@ final class FolderSync {
             } catch {
                 if !task.isCancelled { message = Self.explanation(error) }
             }
+            cleanup = pendingCleanup
+            pendingCleanup = nil
             guard let pendingManual else { break }
             nextManual = pendingManual
         } while active && !configuring && pairing == nil && (nextManual || !limited)
@@ -195,7 +209,7 @@ final class FolderSync {
             return
         }
         try Task.checkCancellation()
-        let folder = try await FolderVault.open(selected)
+        let folder = try await FolderVault.open(selected, observer: observer)
         try Task.checkCancellation()
         if selected != folder.link {
             try await folder.verify(key)
@@ -203,10 +217,21 @@ final class FolderSync {
             try await store.chooseSync(folderID: plan.folderID, link: folder.link)
             link = folder.link
         }
-        try await store.synchronize(with: folder, cipher: key, constrained: limited, didMerge: didMerge)
+        try await store.synchronize(with: folder, cipher: key, constrained: limited,
+                                    preparingCleanup: cleanup != nil, didMerge: didMerge)
+        let result: CleanupResult?
+        if let cleanup {
+            result = try await store.tidy(folder, cipher: key, request: cleanup)
+        } else { result = nil }
         let candidates = try await store.agreement()?.candidates ?? 0
         try Task.checkCancellation()
         lastCheck = .now
+        canArchive = candidates > 0
+        if let result {
+            message = "已减少 \(result.removed.count - result.added.count) 个旧批次。"
+            if !result.archived.isEmpty { message = (message ?? "") + "另存了 \(result.archived.count) 份未引用附件。" }
+            return
+        }
         message = candidates > 0 ? "有 \(candidates) 份附件已超过 30 天未被引用，仍保留在文件夹里。" : nil
     }
 }

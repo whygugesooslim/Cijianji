@@ -18,7 +18,8 @@
 
 The home screen has no persistent buttons—left alone, it reads like a living wallpaper. Days you have written about rest as quiet points of light inside clouds, nebulae, and water. Tap to open an entry, or press and hold empty space to watch fine motes of light drift toward your recorded days; slide slowly to illuminate one, and lift to read.
 
-- **Spread to write**: Spread two fingers outward on the home screen to start writing, with automatic saving. Tap **Done** to read, swipe horizontally to move between days, and tap the quill icon to add more.
+- **Spread to write**. Spread two fingers on the home screen to start writing. Your work saves automatically. Tap **Done** to read the entry or the quill in the upper right to continue writing.
+- **Swipe between entries**. Swipe left for earlier entries and right for later ones. Days without entries are skipped. The date, text, and stamps follow your finger while the background stays still. You can pause or reverse direction mid-swipe.
 - **Pinch to zoom out**: Pinch once for the **Month** overview (tap any date to read directly; close to return to that month), and pinch again for the **Year** overview.
 - **Tap empty space**: Reveal themes, search, and a random memory. Long-pressing the app icon on the Home Screen also offers quick actions for writing, searching, and revisiting a random day.
 
@@ -51,7 +52,7 @@ Multiple notes written on the same day flow together chronologically, each closi
 - **Text, photos, voice & sketches**: Tap `+` to weave in—or post standalone—photos, voice notes, and drawings.
   - **Text**: Tap `Aa` for headings, ink tones, font sizes, and inline styles. Short text-only notes automatically scale up with generous breathing room when read.
   - **Photos**: Adjacent uncaptioned photos in the same passage automatically tile in their original order and aspect ratios. Long-press to caption, reorder, split, or merge groups; tap for full-screen high-resolution zoom.
-  - **Voice**: Scrub horizontally along the waveform to seek and scroll vertically through the entry; playback pauses automatically on calls or headphone disconnects.
+  - **Audio**. Drag along the waveform to seek or swipe vertically to scroll. Calls and headphone disconnections pause playback. Tap the waveform to resume. If saving is interrupted after a recording ends, Cijianji adds it to the original day the next time you open and unlock the app. If recovery is incomplete, the app keeps the available files separately on the device and lets you know.
   - **Sketches**: Dedicated canvas with color, stroke width, eraser, and undo; long-press to add or edit captions.
 
 <p align="center">
@@ -87,7 +88,9 @@ Two ways back into your past—serendipity and precision:
 | `杭州 雨` | Space-separated terms that must all appear on the same day (even across different passages or location stamps) |
 | `杭州 雨 -西湖` | Matches above while excluding days containing `西湖` |
 | `下雨` | Exact phrase matches first, followed by ordered Chinese character matches separated by up to three characters |
-| `“下雨”` | Exact contiguous phrase match using straight or curly quotes |
+| `“下雨”` | Find the exact phrase using straight or curly double quotes |
+| `！？` | Find these two punctuation marks together |
+| `雨 -😊` | Find days that mention rain (雨) and exclude any day containing 😊 |
 
 <details>
 <summary>More filtering details</summary>
@@ -174,18 +177,24 @@ To read and write the same journal across multiple devices, place the dedicated 
 2. Record the Sync Recovery Key (8 groups × 8 characters) in order, complete the confirmation check, and enable sync.
 3. Once your cloud drive syncs the folder to another device, select the same folder there and enter the same Sync Recovery Key.
 
-**How merging works**:
+**How entries merge**
+
 - Text, captions, tombstones, and attachments are encrypted locally before writing; each device maintains its own local database and search index.
 - Sync checks run automatically on launch, foregrounding, unlock, and finishing an entry, or manually via **Sync Now**. Delivery latency between devices depends on your cloud drive provider.
-- Offline passages written on the same day merge chronologically by timestamp. If one device sealed that day early, subsequent edits from another device are preserved separately for comparison.
-- Turning sync off keeps all data both locally and in the folder. To switch folders, turn sync off first.
+- Passages written on different devices for the same day appear in the order you wrote them. After you seal an entry, later edits from another device are kept separately for comparison.
+- Sync processes complete days in batches. If one day is missing an attachment, other days can still sync.
+- Turning sync off keeps your entries on the device and in the folder. Turn sync off before switching folders.
+
+**Organizing the sync folder**
+
+Under Folder Sync, choose **整理同步文件夹** and then **整理旧批次**. Cijianji verifies the replacement batches before removing the ones they supersede. For attachments that no entry has referenced in over 30 days, choose **同时移出未引用附件…** and select a separate empty folder. Cijianji copies the encrypted files there and verifies them before removing them from the sync folder.
 
 </details>
 
 <details>
 <summary>Encrypted backups, exports & desktop offline unpacker</summary>
 
-In **Settings → Encrypted Backup & Restore**, every `.diary` archive opens with the recovery key (or legacy password) used when it was created:
+Open **Settings → Encrypted Backup & Restore** to export, verify, or restore a `.diary` backup. Use the recovery key you had when you created that backup.
 
 | Action | Behavior |
 | --- | --- |
@@ -251,11 +260,12 @@ Open [Diary.xcodeproj](Diary.xcodeproj) in Xcode, choose the `Diary` scheme and 
 
 ## Performance Baseline
 
-Measured on a 10-year encrypted dataset (3,650 days) across Simulator and macOS:
+The following measurements use sample data on the iPhone Simulator and on a Mac.
 
 | Scenario | Dataset & Setup | Measured Result | Test Reference |
 | --- | --- | --- | --- |
-| **Mixed CJK / Latin / numeric search** | 3,650 days × 2,048 chars (locked), 7 queries × 3 runs | Median `62–74 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
+| **Scrolling through photos (1.14.4)** | Scrolled to the end of an entry with 200 photos and back to the top | Photos were ready all 384 times they came into view. Peak bitmap cache size was `31.5 MiB` | [ComposerTests.swift](Tests/ComposerTests.swift) |
+| **Mixed search (1.14.2)** | 3,650 encrypted days with 2,048 characters plus common symbols per day. Ten queries including `iPhone拍照`, `5公里`, `！？` and `😊`, three runs each | Median database query times ranged from `66 to 77 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
 | **First-batch search latency** | 3,650 days × 2,048 chars (locked), 24 runs (incl. debounce) | Single term p95 `~154 ms`, combined `~187 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
 | **Folder Sync** | Two locked Mac libraries, 3,650 days + 730 assets (115 batches) | Entry- & byte-identical; 0 extra files on repeat sync | [FolderSyncTests.swift](Tests/FolderSyncTests.swift) · [SynchronizationTests.swift](Tests/SynchronizationTests.swift) |
 | **High-res photo zoom peak RAM** | 48 MP encrypted photo / 16,384 × 3,800 panorama (serial decode) | `98 MiB` / `111 MiB` | — |

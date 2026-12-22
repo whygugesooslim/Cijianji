@@ -380,8 +380,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = NO;
-				CURRENT_PROJECT_VERSION = 41;
-				MARKETING_VERSION = 1.14.1;
+				CURRENT_PROJECT_VERSION = 44;
+				MARKETING_VERSION = 1.14.4;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Diary/Sky/SkyBridge.h";
@@ -396,8 +396,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = NO;
-				CURRENT_PROJECT_VERSION = 41;
-				MARKETING_VERSION = 1.14.1;
+				CURRENT_PROJECT_VERSION = 44;
+				MARKETING_VERSION = 1.14.4;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Diary/Sky/SkyBridge.h";
@@ -418,8 +418,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 41;
-				MARKETING_VERSION = 1.14.1;
+				CURRENT_PROJECT_VERSION = 44;
+				MARKETING_VERSION = 1.14.4;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).tests";
 				BUNDLE_LOADER = "$(TEST_HOST)";
@@ -434,8 +434,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 41;
-				MARKETING_VERSION = 1.14.1;
+				CURRENT_PROJECT_VERSION = 44;
+				MARKETING_VERSION = 1.14.4;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).tests";
 				BUNDLE_LOADER = "$(TEST_HOST)";
@@ -456,8 +456,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 41;
-				MARKETING_VERSION = 1.14.1;
+				CURRENT_PROJECT_VERSION = 44;
+				MARKETING_VERSION = 1.14.4;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).uitests";
 				TEST_TARGET_NAME = Diary;
@@ -471,8 +471,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 41;
-				MARKETING_VERSION = 1.14.1;
+				CURRENT_PROJECT_VERSION = 44;
+				MARKETING_VERSION = 1.14.4;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).uitests";
 				TEST_TARGET_NAME = Diary;

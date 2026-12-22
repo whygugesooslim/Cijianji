@@ -150,11 +150,43 @@ struct RecordingDraft: Sendable {
             bytes = try read(Int(size))
         }
         let result = try JSONDecoder().decode(Receipt.self, from: bytes)
-        guard result.file.id == id, result.file.name == "录音.m4a" else { throw JournalFailure.invalid }
+        guard result.file.id == id, result.file.name == "录音.m4a", result.passage != id,
+              (-64800...64800).contains(result.offset), result.file.duration >= 0,
+              result.file.width >= 0, result.file.height >= 0 else { throw JournalFailure.invalid }
         return result
     }
 
-    static func recover(_ folder: URL, to media: MediaVault) throws -> Receipt? {
+    // A fragment has no playable attachment or reliable duration. Keep it in
+    // the main vault, even for a locked visit whose own key will be retired.
+    // The non-UUID stem excludes it from normal attachment collection, while
+    // lock changes still migrate it like any other file.
+    private static func keepFragment(_ file: URL, id: UUID, in vault: MediaVault,
+                                     from reader: MediaVault? = nil, suffix: String = ".m4a") throws {
+        let destination = vault.directory.appending(path: "Interrupted-" + id.uuidString + suffix)
+        let source = reader ?? MediaVault(directory: file.deletingLastPathComponent())
+        let fm = FileManager.default
+        try Task.checkCancellation()
+        let key = try vault.session.read()
+        if !fm.fileExists(atPath: destination.path) {
+            if key == nil && reader == nil && file.lastPathComponent == "Input.m4a" {
+                _ = try FileFrames.regularSize(file)
+                try fm.createDirectory(at: vault.directory, withIntermediateDirectories: true,
+                                       attributes: [.protectionKey: FileProtectionType.complete])
+                try vault.checkDirectory()
+                try fm.moveItem(at: file, to: destination)
+                return
+            }
+            try source.withInput(file) { size, read in
+                try vault.write(destination, size: size, read: read)
+            }
+        }
+        // Also makes a retry after publication idempotent. An inaccessible
+        // source, a collision or a failed write must leave the receipt pending.
+        guard try vault.digest(destination) == source.digest(file) else { throw JournalFailure.invalid }
+    }
+
+    static func recover(_ folder: URL, to media: MediaVault, keepingFragmentsIn vault: MediaVault,
+                        interrupted: inout Bool) throws -> Receipt? {
         let fm = FileManager.default
         guard let id = id(of: folder),
               try fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType == .typeDirectory
@@ -171,9 +203,30 @@ struct RecordingDraft: Sendable {
         }) else { throw JournalFailure.invalid }
         let hasRaw = names.contains(raw.lastPathComponent)
         let hasStage = names.contains(staged.lastPathComponent)
-        let published = fm.fileExists(atPath: target.path)
+        let published = try !media.isMissing(staged.lastPathComponent)
         if !hasRaw && !hasStage && !published && !names.contains(id.uuidString + ".info") { return nil }
-        var receipt = try read(folder, id: id, session: media.session)
+        let info = folder.appending(path: id.uuidString + ".info")
+        var receipt: Receipt
+        do {
+            guard names.contains(info.lastPathComponent) else { throw JournalFailure.invalid }
+            receipt = try read(folder, id: id, session: media.session)
+            guard receipt.file.duration > 0 || (!hasStage && !published) else { throw JournalFailure.invalid }
+        } catch JournalFailure.invalid, is DecodingError {
+            // A broken receipt cannot authorize a date, passage or attachment.
+            // Preserve its exact bytes separately. Staged/published audio must
+            // still authenticate with the original session before relocation.
+            if names.contains(info.lastPathComponent) {
+                try keepFragment(info, id: id, in: vault, suffix: ".info")
+            }
+            if hasStage {
+                let source = MediaVault(directory: folder, session: media.session)
+                try keepFragment(staged, id: id, in: vault, from: source)
+            }
+            if published { try keepFragment(target, id: id, in: vault, from: media) }
+            if hasRaw { try keepFragment(raw, id: id, in: vault) }
+            interrupted = true
+            return nil
+        }
         // Do not hold a half-written encrypted copy alongside the source
         // while retrying a large recording on a nearly full device.
         if hasRaw, !hasStage, !published {
@@ -186,18 +239,31 @@ struct RecordingDraft: Sendable {
         if receipt.file.duration == 0 {
             // A kill between AVAudioRecorder.stop() and the final receipt
             // can leave a valid container. Never guess a broken file's length.
-            guard !hasStage, !published else { throw JournalFailure.invalid }
             guard hasRaw, try FileFrames.regularSize(raw) > 0 else { return nil }
-            let sound = try AVAudioFile(forReading: raw)
-            let duration = Double(sound.length) / sound.fileFormat.sampleRate
-            guard duration.isFinite else { throw JournalFailure.invalid }
+            let duration: TimeInterval
+            do {
+                let sound = try AVAudioFile(forReading: raw)
+                duration = Double(sound.length) / sound.fileFormat.sampleRate
+                guard duration.isFinite, duration > 0 else { throw JournalFailure.invalid }
+            } catch {
+                try keepFragment(raw, id: id, in: vault)
+                interrupted = true
+                return nil
+            }
             guard duration >= 0.1 else { return nil }
             receipt.file.duration = duration
-            let info = folder.appending(path: id.uuidString + ".info")
             try receipt.save(using: FileFrames.MediaWriter(target: info, key: media.session.read()), replacing: true)
         }
         if !published {
             if !hasStage {
+                // The final receipt is durable before staging begins. A recorder
+                // which never produced any bytes cannot be retried on launch.
+                guard hasRaw, try FileFrames.regularSize(raw) > 0 else {
+                    let source = MediaVault(directory: folder, session: media.session)
+                    try keepFragment(info, id: id, in: vault, from: source, suffix: ".info")
+                    interrupted = true
+                    return nil
+                }
                 let key = try media.session.read()
                 try stage(raw, using: FileFrames.MediaWriter(target: staged, key: key), encrypted: key != nil)
             }

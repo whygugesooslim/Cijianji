@@ -305,6 +305,8 @@ final class PrivacyLock {
             unlockNotice = notice
             status = .locked
             access.lock()
+            notebook?.pausePredictions(true)
+            notebook?.firstScreen?.clear()
             DiaryImages.purgeAll()
             for view in visibleMedia.values { view.clear() }
             if let store { Task { await store.closeIfLocked() } }
@@ -312,6 +314,7 @@ final class PrivacyLock {
     }
 
     private func invalidate() {
+        cancelConversion()
         revision += 1
         for task in restoring.values { task.cancel() }
         restoring.removeAll()
@@ -341,7 +344,7 @@ final class PrivacyLock {
                 // Replace it before revealing the new destination, including when
                 // the user wrote on an already sealed day.
                 if notebook.page != nil { notebook.close() }
-                if try await !store.receiveWriting() { notebook.notice = JournalStore.pendingNotice }
+                if let notice = try await store.receiveWriting() { notebook.notice = notice }
                 try await notebook.refresh()
                 try validate(ticket)
                 if let item = target.destination(in: notebook.days) {
@@ -630,30 +633,82 @@ final class PrivacyLock {
     private func install(_ next: LockCredential, master: SymmetricKey, ticket: Int) async throws {
         let enabling = !enabled
         defer { conversion = nil }
-        // Persist the wrapped key first. After an interruption we can open
-        // either the untouched original or the already converted library.
-        try await persist(next, master: master, ticket: ticket)
-        if enabling {
+        if enabling, let store {
+            let progress = Progress(totalUnitCount: -1)
+            conversion = progress
             do {
-                try validate(ticket)
-                let progress = Progress(totalUnitCount: -1)
-                conversion = progress
-                try await store?.protect(with: master, progress: progress)
+                try await store.protect(with: master, progress: progress) {
+                    try await self.persist(next, master: master, ticket: ticket)
+                    try await self.validate(ticket)
+                }
             } catch LibraryProtection.Failure.committed {
                 lockNow(notice: LibraryProtection.Failure.committed.localizedDescription)
                 throw LibraryProtection.Failure.committed
             } catch {
-                do {
-                    try await storage.set(nil)
-                    try await finishRemoval()
-                } catch { lockNow(notice: "请重新解锁以检查应用锁状态。"); throw error }
+                // Before persistence, failure/cancellation requires no Keychain
+                // rollback. Never delete a credential after the directory swap.
+                if enabled {
+                    do {
+                        try await storage.set(nil)
+                        try await finishRemoval()
+                    } catch {
+                        lockNow(notice: "请重新解锁以检查应用锁状态。")
+                        // Re-enter through the same authenticated recovery as a restart.
+                        self.store = nil
+                        notebook = nil
+                        mounted = false
+                        throw error
+                    }
+                }
                 throw error
             }
+        } else {
+            try await persist(next, master: master, ticket: ticket)
         }
         // A rolled-back first setup may retry the same card until this view
         // closes or the app is interrupted. Both paths discard the challenge.
         self.pending = nil
         try await resume(master, ticket: ticket)
+    }
+
+    // Recovery is offered only after authenticating an interrupted enable.
+    // Process any locked visits with their original key before retiring it.
+    func resolveInterruptedEnable(in folder: URL, encrypt: Bool) async throws -> String? {
+        guard status == .open, !busy, enabled, store == nil, let master = try access.read() else {
+            throw LockIssue.expired
+        }
+        busy = true
+        defer { conversion = nil; busy = false }
+        let ticket = revision
+        let progress = Progress(totalUnitCount: -1)
+        conversion = progress
+        let source = VaultSession(authorizedBy: access)
+        let original = try await Task.detached(priority: .userInitiated) {
+            try LibraryProtection.checkInterruptedEnable(folder)
+            return try JournalStore(folder: folder, access: source)
+        }.value
+        defer { source.lock() }
+        try validate(ticket)
+        let notice = try await original.receiveWriting(unlockingWith: encrypt ? nil : master)
+        try validate(ticket)
+        if progress.isCancelled { throw CancellationError() }
+        if encrypt {
+            try await original.protect(with: master, progress: progress, continuing: true) {}
+        } else {
+            // A malformed recording receipt in the original can remain there,
+            // but no encrypted visit may lose its only key.
+            guard try WritingInbox.pending(folder).isEmpty else { throw JournalFailure.storage(JournalStore.pendingNotice) }
+            if let fingerprint = credential?.recoveryFingerprint {
+                try await original.registerRecovery(fingerprint, replacing: true)
+            }
+            try validate(ticket)
+            try LibraryProtection.checkInterruptedEnable(folder)
+            progress.isCancellable = false
+            if progress.isCancelled { throw CancellationError() }
+            try await storage.set(nil)
+            try await finishRemoval()
+        }
+        return notice
     }
 
     func disable(password: String) async throws {

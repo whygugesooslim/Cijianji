@@ -30,6 +30,7 @@ final class IntegrationTests: XCTestCase {
     }
 
     func testPickTwoPhotosAndReopen() throws {
+        app.launchEnvironment["DiaryTestEntries"] = #"{"2024-04-14":"桥上的风"}"#
         try open()
         see("sky.surface").pinch(withScale: 2.5, velocity: 2)
         see("editor.add").tap()
@@ -64,13 +65,12 @@ final class IntegrationTests: XCTestCase {
         caption.typeText("161209")
         XCTAssertEqual(caption.value as? String, "161209")
         see("entry.finish").tap()
+        let date = String(see("reader.date").label.suffix(10))
         see("reader.close").tap()
         app.terminate()
         app.launchArguments += ["-DiarySlowMedia", "-DiaryNoGesturePrediction"]
         app.launch()
-        let day = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sky.day.'")).firstMatch
-        XCTAssertTrue(day.waitForExistence(timeout: 10))
-        let date = String(day.identifier.dropFirst("sky.day.".count))
+        see("sky.day." + date)
         see("sky.surface").pinch(withScale: 0.5, velocity: -1.5)
         see("sky.locate." + date).tap()
         XCTAssertEqual(see("reader.date").label, "日记 " + date)
@@ -84,6 +84,25 @@ final class IntegrationTests: XCTestCase {
         XCTAssertFalse(any["media.close"].exists)
         photos.firstMatch.tap()
         see("media.close").tap()
+
+        // Cold page turn, using the very same images and caption. The library
+        // survives the relaunch, the in-memory bitmap cache does not.
+        let frame = reopened.frame
+        app.terminate()
+        app.launchArguments += ["-DiaryShortcut", "diary.search"]
+        app.launch()
+        see("search.field").typeText("桥")
+        see("search.2024-04-14").tap()
+        let label = see("reader.date")
+        XCTAssertEqual(label.label, "日记 2024-04-14")
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.18, dy: 0.61))
+        start.press(forDuration: 0.06, thenDragTo: start.withOffset(CGVector(dx: app.frame.width * 0.6, dy: 0)),
+                    withVelocity: XCUIGestureVelocity(rawValue: 340), thenHoldForDuration: 0.15)
+        XCTAssertTrue(label.wait(for: \.label, toEqual: "日记 " + date, timeout: 5))
+        XCTAssertEqual(photos.count, 2)
+        XCTAssertEqual(reopened.value as? String, "161209")
+        XCTAssertEqual(reopened.frame.minY, frame.minY, accuracy: 1)
+        XCTAssertEqual(reopened.frame.minX, frame.minX, accuracy: 1)
     }
 
     private func settings() {

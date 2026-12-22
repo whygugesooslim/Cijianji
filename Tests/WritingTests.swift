@@ -100,7 +100,7 @@ final class WritingTests: XCTestCase {
         XCTAssertNil(gate.takeReview())
         await desk.retireWriting()
         let main = try JournalStore(folder: url, access: gate.access)
-        let merged = try await main.receiveWriting()
+        let merged = try await main.receiveWriting() == nil
         XCTAssertTrue(merged)
         let entry = try await main.entry(day)
         XCTAssertEqual(entry?.passages.map(\.plainText), [latest.plainText])
@@ -133,7 +133,7 @@ final class WritingTests: XCTestCase {
         do { _ = try await desk.begin(at: next, zone: .gmt); XCTFail() } catch JournalFailure.busy {}
         await desk.retireWriting()
         let main = try JournalStore(folder: url, access: VaultSession(master))
-        let ok = try await main.receiveWriting()
+        let ok = try await main.receiveWriting() == nil
         XCTAssertTrue(ok)
         let days = try await main.days()
         XCTAssertEqual(days, [first.day])
@@ -282,6 +282,72 @@ final class WritingTests: XCTestCase {
         XCTAssertTrue(gate.covered)
     }
 
+    func testMissingRecordingReceiptInLockedVisitKeepsAuthenticatedSoundAndText() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appending(path: "主库")
+        let key = SymmetricKey(size: .bits256)
+        let day = Day(Sample.midday, zone: .gmt)
+        let main = try JournalStore(folder: folder, access: VaultSession(key))
+        let writer = try WritingInbox.begin(beside: folder, publicKey: WritingEnvelope.publicKey(key))
+        let note = Sample.note("旁边的文字")
+        try await Sample.write(writer, [note])
+        let draft = try RecordingDraft(store: writer, day: day)
+        let sound = draft.file(duration: 2)
+        let original = Data(repeating: 78, count: 4800)
+        try original.write(to: draft.input)
+        try await draft.commit(sound, to: writer.media)
+        try FileManager.default.removeItem(at: draft.folder.appending(path: sound.id.uuidString + ".info"))
+        await writer.retireWriting()
+        let result = try await main.receiveWriting()
+        XCTAssertEqual(result, JournalStore.interruptedNotice)
+        XCTAssertTrue(try WritingInbox.pending(folder).isEmpty)
+        let entry = try await main.entry(day)
+        XCTAssertEqual(entry?.passages, [note])
+        let file = main.media.directory.appending(path: "Interrupted-" + sound.id.uuidString + ".m4a")
+        XCTAssertNotEqual(try Data(contentsOf: file), original)
+        try await main.removeProtection {}
+        XCTAssertEqual(try Data(contentsOf: file), original)
+    }
+
+    func testFinalReceiptWithoutAudioDoesNotHoldOtherWriting() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let day = Day(Sample.midday, zone: .gmt)
+        for locked in [false, true] {
+            let url = root.appending(path: UUID().uuidString)
+            let master = SymmetricKey(size: .bits256)
+            let main = try JournalStore(folder: url, access: VaultSession(locked ? master : nil))
+            let writer = try locked ? WritingInbox.begin(beside: url, publicKey: WritingEnvelope.publicKey(master)) : main
+            let note = Sample.note("随录音写下的字")
+            try await Sample.write(writer, [note])
+            var clips = [MediaFile]()
+            for empty in [true, false] {
+                let record = try RecordingDraft(store: writer, day: day)
+                let clip = record.file(duration: 1.75)
+                clips.append(clip)
+                if empty { try Data().write(to: record.input) }
+                do { try await record.commit(clip, to: writer.media); XCTFail() }
+                catch JournalFailure.invalid { XCTAssertTrue(empty) }
+                catch CocoaError.fileReadNoSuchFile { XCTAssertFalse(empty) }
+            }
+            if locked { await writer.retireWriting() }
+            let notice = try await main.receiveWriting()
+            XCTAssertEqual(notice, JournalStore.interruptedNotice)
+            let again = try await main.receiveWriting()
+            XCTAssertNil(again)
+            let saved = try await main.entry(day)
+            XCTAssertEqual(saved?.passages, [note])
+            try await main.requireMergedWriting()
+            if locked { try await main.removeProtection {} }
+            for clip in clips {
+                let file = main.media.directory.appending(path: "Interrupted-" + clip.id.uuidString + ".info")
+                let receipt = try JSONDecoder().decode(RecordingDraft.Receipt.self, from: Data(contentsOf: file))
+                XCTAssertEqual(receipt.file, clip)
+            }
+        }
+    }
+
     func testRecordingOnlyVisitReturnsAfterRelaunchWithoutRewritingSeal() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -297,8 +363,8 @@ final class WritingTests: XCTestCase {
         await writer.retireWriting()
         do { try await pending.commit(file, to: writer.media); XCTFail("不能重开已锁定的落笔") } catch {}
         XCTAssertEqual(try WritingInbox.pending(url).count, 1)
-        let received = try await main.receiveWriting()
-        let again = try await main.receiveWriting()
+        let received = try await main.receiveWriting() == nil
+        let again = try await main.receiveWriting() == nil
         XCTAssertTrue(received && again)
         let page = try await main.entry(original.day)
         XCTAssertEqual(page?.passages, original.passages)
@@ -342,11 +408,11 @@ final class WritingTests: XCTestCase {
         let opened = try JournalStore(folder: url, access: VaultSession(master))
         let unreadable = WritingInbox.root(url).appending(path: UUID().uuidString)
         try Data([1]).write(to: unreadable)
-        let firstPass = try await opened.receiveWriting()
+        let firstPass = try await opened.receiveWriting() == nil
         XCTAssertFalse(firstPass)
         XCTAssertEqual(try WritingInbox.pending(url).map(\.lastPathComponent), [unreadable.lastPathComponent])
         try fm.removeItem(at: unreadable)
-        let secondPass = try await opened.receiveWriting()
+        let secondPass = try await opened.receiveWriting() == nil
         XCTAssertTrue(secondPass)
         XCTAssertTrue(try WritingInbox.pending(url).isEmpty)
         let merged = try await opened.entry(first.day)
@@ -374,7 +440,7 @@ final class WritingTests: XCTestCase {
         let folder = try XCTUnwrap(WritingInbox.pending(url).first)
         let changed = folder.deletingLastPathComponent().appending(path: UUID().uuidString)
         try fm.moveItem(at: folder, to: changed)
-        let rejected = try await main.receiveWriting()
+        let rejected = try await main.receiveWriting() == nil
         XCTAssertFalse(rejected)
         try fm.moveItem(at: changed, to: folder)
         let header = folder.appending(path: "Envelope")
@@ -384,7 +450,7 @@ final class WritingTests: XCTestCase {
         let photo = draft.media.url(for: file)
         let ciphertext = try Data(contentsOf: photo)
         try Data(ciphertext.dropLast()).write(to: photo)
-        let failed = try await main.receiveWriting()
+        let failed = try await main.receiveWriting() == nil
         XCTAssertFalse(failed)
         let stillSealed = try await main.entry(old.day)
         XCTAssertEqual(stillSealed, old)
@@ -392,7 +458,7 @@ final class WritingTests: XCTestCase {
         try ciphertext.write(to: photo)
         // Simulate interruption after the complete file was published, before COMMIT.
         try main.media.save(Data([1, 2, 3]), as: file)
-        let complete = try await main.receiveWriting()
+        let complete = try await main.receiveWriting() == nil
         XCTAssertTrue(complete)
         let after = try await main.entry(old.day)
         XCTAssertEqual(after?.sealedAt, old.sealedAt)

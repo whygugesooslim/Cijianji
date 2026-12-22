@@ -253,7 +253,12 @@ final class ProtectedLibraryTests: XCTestCase {
         let page = try await Sample.write(JournalStore(folder: root), [Sample.note("灯下的原稿")])
         let access = VaultSession(SymmetricKey(size: .bits256))
         try fm.createDirectory(at: area, withIntermediateDirectories: true)
-        try Data([1, 2, 3]).write(to: area.appending(path: "Notebook"))
+        try fm.createDirectory(at: area.appending(path: "Enabling"), withIntermediateDirectories: false)
+        XCTAssertThrowsError(try JournalStore(folder: root, access: access)) { error in
+            guard case LibraryProtection.Failure.interruptedEnable = error else { return XCTFail() }
+        }
+        let original = try JournalStore(folder: root)
+        try await original.protect(with: XCTUnwrap(access.read())) {}
         let store = try JournalStore(folder: root, access: access)
         let result = try await store.entry(page.day)
         XCTAssertEqual(result, page)
@@ -309,6 +314,81 @@ final class ProtectedLibraryTests: XCTestCase {
         XCTAssertEqual(try store.media.load(clip), Data([1,2,3]))
         let intact = try await store.entry(page.day)
         XCTAssertEqual(intact, page)
+    }
+
+    func testEnablePreparesBeforePersistAndRejectsConcurrentChanges() async throws {
+        let root = Sample.root()
+        let area = LibraryProtection.workArea(root)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root); try? fm.removeItem(at: area) }
+        let original = try JournalStore(folder: root)
+        let page = try await Sample.write(original, [Sample.note("原件")])
+        let key = SymmetricKey(size: .bits256)
+        let wrong = original.media.directory.appending(path: "unreadable")
+        try fm.createDirectory(at: wrong, withIntermediateDirectories: true)
+        do {
+            try await original.protect(with: key) { XCTFail("转换失败不应写钥匙串") }
+            XCTFail()
+        } catch {}
+        try fm.removeItem(at: wrong)
+        for cancel in [false, true] {
+            let progress = Progress(totalUnitCount: -1)
+            do {
+                try await original.protect(with: key, progress: progress) {
+                    XCTAssertTrue(FileManager.default.fileExists(atPath: area.appending(path: "Enabling/Journal.sqlite").path))
+                    do { _ = try await original.begin(at: Sample.midday, zone: .gmt); XCTFail() } catch {}
+                    if cancel { progress.cancel() } else { throw LockIssue.unavailable }
+                }
+                XCTFail()
+            } catch {
+                if cancel { XCTAssertTrue(error is CancellationError) }
+                else { XCTAssertEqual(error as? LockIssue, .unavailable) }
+            }
+            XCTAssertFalse(fm.fileExists(atPath: area.path))
+            let current = try await original.entry(page.day)
+            XCTAssertEqual(current, page)
+            XCTAssertNil(try original.media.session.read())
+        }
+    }
+
+    func testInterruptedEnableRequiresAuthenticationAndRetainsLockedVisit() async throws {
+        let root = Sample.root(), fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        for enable in [false, true] {
+            let url = root.appending(path: UUID().uuidString)
+            let page = try await Sample.write(JournalStore(folder: url), [Sample.note("原库")])
+            let storage = TestCredentials()
+            let key = SymmetricKey(size: .bits256)
+            var saved = try LockCredential(password: "248601", kind: .sixDigits, recovery: RecoveryCode(), master: key)
+            saved.writingKey = try WritingEnvelope.publicKey(key)
+            await storage.set(saved)
+            let gate = PrivacyLock(storage: storage, verifyFace: { true })
+            await gate.start()
+            do { _ = try await gate.resolveInterruptedEnable(in: url, encrypt: false); XCTFail() } catch {}
+            let desk = try WritingInbox.begin(beside: url, publicKey: XCTUnwrap(gate.writingKey))
+            try await Sample.write(desk, [Sample.note("锁屏新稿", at: Sample.midday + 1)])
+            await desk.retireWriting()
+            try await gate.unlock(password: "248601")
+            let bad = url.appending(path: "Media/bad")
+            try fm.createDirectory(at: bad, withIntermediateDirectories: true)
+            do { _ = try await gate.resolveInterruptedEnable(in: url, encrypt: true); XCTFail() } catch {}
+            XCTAssertTrue(gate.enabled)
+            XCTAssertEqual(try WritingInbox.pending(url).count, 1)
+            if enable { try fm.removeItem(at: bad) }
+            _ = try await gate.resolveInterruptedEnable(in: url, encrypt: enable)
+            XCTAssertEqual(gate.enabled, enable)
+            let used = try await storage.load()
+            XCTAssertEqual(used != nil, enable)
+            let reopened = try JournalStore(folder: url, access: gate.access)
+            let notice = try await reopened.receiveWriting()
+            XCTAssertNil(notice)
+            let result = try await reopened.entry(page.day)
+            XCTAssertEqual(result?.passages.map(\.plainText), ["原库", "锁屏新稿"])
+            if enable {
+                do { _ = try await gate.resolveInterruptedEnable(in: url, encrypt: false); XCTFail() } catch {}
+                XCTAssertThrowsError(try JournalStore(folder: url))
+            }
+        }
     }
 
     func testInterruptedDisableRetainsCiphertextUntilKeychainCommit() async throws {

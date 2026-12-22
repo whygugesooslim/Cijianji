@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Device-local. Never serialize a bookmark into a journal, backup, or shared file.
 struct FolderLink: Codable, Equatable, Sendable {
@@ -16,18 +17,26 @@ struct FolderLink: Codable, Equatable, Sendable {
 
 /// One balanced access per operation or presenter. File-provider URLs never leave this scope.
 final class FolderAccess: Sendable {
+    // One presenter per local sync session. A second replica observing the
+    // same URL must still receive our writes.
+    final class Observer: Sendable {
+        fileprivate let presenter = Mutex<FolderNotice?>(nil)
+    }
+
+    private let observer: Observer?
     private let root: URL
     private let scoped: Bool
     let link: FolderLink
 
-    convenience init(resolving link: FolderLink) throws {
+    convenience init(resolving link: FolderLink, observer: Observer? = nil) throws {
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: link.bookmark, options: FolderLink.resolve,
                                  relativeTo: nil, bookmarkDataIsStale: &stale) else { throw FolderFailure.access }
-        try self.init(url, renewing: stale ? nil : link)
+        try self.init(url, renewing: stale ? nil : link, observer: observer)
     }
 
-    init(_ url: URL, renewing prior: FolderLink? = nil) throws {
+    init(_ url: URL, renewing prior: FolderLink? = nil, observer: Observer? = nil) throws {
+        self.observer = observer
         guard url.isFileURL else { throw FolderFailure.access }
         let started = url.startAccessingSecurityScopedResource()
         do {
@@ -51,9 +60,12 @@ final class FolderAccess: Sendable {
     }
 
     private func coordinate<T>(_ target: URL, writing: Bool, verifying marker: (URL, Data)? = nil,
+                               deleting: Bool = false,
                                _ body: (URL) throws -> T) throws -> T {
         try Task.checkCancellation()
-        let coordinator = NSFileCoordinator()
+        let presenter = observer?.presenter.withLock { $0 }
+        let local = presenter?.presentedItemURL?.standardizedFileURL.path == root.standardizedFileURL.path
+        let coordinator = NSFileCoordinator(filePresenter: local ? presenter : nil)
         var problem: NSError?
         var result: Result<T, Error>?
         func access(_ url: URL) {
@@ -68,7 +80,7 @@ final class FolderAccess: Sendable {
         }
         if let (identity, expected) = marker {
             coordinator.coordinate(readingItemAt: identity, options: .withoutChanges,
-                                   writingItemAt: target, options: [], error: &problem) { source, output in
+                                   writingItemAt: target, options: deleting ? .forDeleting : [], error: &problem) { source, output in
                 do {
                     try Task.checkCancellation()
                     try Self.checkDirectory(root)
@@ -98,6 +110,25 @@ final class FolderAccess: Sendable {
         })
     }
 
+    // Let Foundation prepare one bounded group of reads. Individual
+    // accessors still validate the exact URL and provider state.
+    func readingBatch<T>(_ names: [String], _ body: () throws -> T) throws -> T {
+        try Task.checkCancellation()
+        if names.count <= 1 { return try body() }
+        let coordinator = NSFileCoordinator()
+        var failure: NSError?
+        var result: Result<T, Error>?
+        let urls = try names.map(child)
+        coordinator.prepare(forReadingItemsAt: urls, options: .withoutChanges,
+                            writingItemsAt: [], options: [], error: &failure) { done in
+            defer { done() }
+            result = Result { try body() }
+        }
+        if let failure { throw failure }
+        guard let result else { throw FolderFailure.access }
+        return try result.get()
+    }
+
     func names() throws -> Set<String> {
         try coordinate(root, writing: false, Self.contents)
     }
@@ -108,26 +139,41 @@ final class FolderAccess: Sendable {
         return root.appendingPathComponent(name, isDirectory: false)
     }
 
-    private static func ready(_ url: URL, requestDownload: Bool = false) throws {
+    private static func ready(_ url: URL, requestDownload: Bool = false, authenticatedMedia: Bool = false) throws {
         let info = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .ubiquitousItemDownloadingStatusKey,
                                                      .ubiquitousItemHasUnresolvedConflictsKey])
-        guard info.isSymbolicLink != true, info.ubiquitousItemHasUnresolvedConflicts != true else {
+        // Existing media is only accepted after verification against the
+        // authenticated snapshot. Never resolve or discard provider versions.
+        guard info.isSymbolicLink != true,
+              authenticatedMedia || info.ubiquitousItemHasUnresolvedConflicts != true else {
             throw FolderFailure.invalidObject
         }
         if info.ubiquitousItemDownloadingStatus == .notDownloaded {
             guard requestDownload else { throw FolderFailure.waiting }
             try FileManager.default.startDownloadingUbiquitousItem(at: url)
+            if authenticatedMedia { throw FolderFailure.waiting }
         }
     }
 
-    func read<T>(_ name: String, limit: UInt64, _ body: (URL) throws -> T) throws -> T {
+    private static func placeholder(for target: URL) -> URL {
+        target.deletingLastPathComponent().appending(path: ".\(target.lastPathComponent).icloud")
+    }
+
+    func read<T>(_ name: String, limit: UInt64, acceptingVerifiedMedia: Bool = false,
+                 _ body: (URL) throws -> T) throws -> T {
         let file = try child(name)
         // A first-time join has no presenter yet. Let the coordinated read
         // materialize an evicted marker instead of requiring a second selection.
-        do { try Self.ready(file, requestDownload: true) }
-        catch CocoaError.fileReadNoSuchFile { /* The provider may only expose a placeholder. */ }
+        let media = acceptingVerifiedMedia && name.hasPrefix("media-")
+        do { try Self.ready(file, requestDownload: true, authenticatedMedia: media) }
+        catch CocoaError.fileReadNoSuchFile {
+            if FileManager.default.fileExists(atPath: Self.placeholder(for: file).path) {
+                try? FileManager.default.startDownloadingUbiquitousItem(at: file)
+                throw FolderFailure.waiting
+            }
+        }
         return try coordinate(file, writing: false) { url in
-            try Self.ready(url)
+            try Self.ready(url, authenticatedMedia: media)
             guard try FileFrames.regularSize(url) <= limit else { throw FolderFailure.invalidObject }
             return try body(url)
         }
@@ -143,21 +189,57 @@ final class FolderAccess: Sendable {
             if expected == nil {
                 guard name == marker, try Self.contents(root).isEmpty else { throw FolderFailure.occupied }
             }
-            guard !fm.fileExists(atPath: target.path) else { throw FolderFailure.exists }
+            func checkVacancy() throws {
+                guard !fm.fileExists(atPath: target.path),
+                      !fm.fileExists(atPath: Self.placeholder(for: target).path) else { throw FolderFailure.exists }
+            }
+            try checkVacancy()
             let temp = root.appendingPathComponent(".\(UUID().uuidString).partial")
             defer { try? fm.removeItem(at: temp) }
             try write(temp)
             try Task.checkCancellation()
+            try checkVacancy()
+            let presenter = observer?.presenter.withLock { $0 }
+            presenter?.publishing(temp, as: name)
             try fm.moveItem(at: temp, to: target)
         }
     }
 
-    @concurrent static func observe(_ link: FolderLink, changed: @Sendable () async -> Void) async throws {
+    func independent(of other: FolderAccess) -> Bool {
+        let here = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let there = other.root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        return !here.starts(with: there) && !there.starts(with: here)
+    }
+
+    // Hold the exact child and folder identity together. Refuse changed
+    // versions, evictions and conflicts, even if they retain the same name.
+    func retire(_ name: String, stamp: LocalMediaStamp, marker: String, expected: Data,
+                checking: () throws -> Void) throws {
+        let file = try child(name)
+        try coordinate(file, writing: true, verifying: (try child(marker), expected), deleting: true) { target in
+            try Self.ready(target)
+            guard try LocalMediaStamp(target) == stamp else { throw FolderFailure.waiting }
+            try checking()
+            try Task.checkCancellation()
+            try FileManager.default.removeItem(at: target)
+        }
+    }
+
+    func requireUnchanged(_ name: String, stamp: LocalMediaStamp) throws {
+        let url = try child(name)
+        try Self.ready(url)
+        guard try LocalMediaStamp(url) == stamp else { throw FolderFailure.waiting }
+    }
+
+    @concurrent static func observe(_ link: FolderLink, observer: Observer? = nil,
+                                    changed: @Sendable () async -> Void) async throws {
         let access = try FolderAccess(resolving: link)
         let (stream, events) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let presenter = FolderNotice(root: access.root, events: events)
         NSFileCoordinator.addFilePresenter(presenter)
+        observer?.presenter.withLock { $0 = presenter }
         defer {
+            observer?.presenter.withLock { if $0 === presenter { $0 = nil } }
             NSFileCoordinator.removeFilePresenter(presenter)
             events.finish()
             withExtendedLifetime(access) {}
@@ -170,7 +252,7 @@ final class FolderAccess: Sendable {
     }
 }
 
-private final class FolderNotice: NSObject, NSFilePresenter, @unchecked Sendable {
+fileprivate final class FolderNotice: NSObject, NSFilePresenter, @unchecked Sendable {
     let presentedItemURL: URL?
     let presentedItemOperationQueue = OperationQueue()
     private let events: AsyncStream<Void>.Continuation
@@ -183,9 +265,28 @@ private final class FolderNotice: NSObject, NSFilePresenter, @unchecked Sendable
         presentedItemOperationQueue.qualityOfService = .utility
     }
 
+    // Some providers still notify the initiating presenter. Match the
+    // actual file identity, not a quiet period that could hide a peer edit.
+    private let published = Mutex<[String: LocalMediaStamp]>([:])
+
+    func publishing(_ temp: URL, as name: String) {
+        guard let stamp = try? LocalMediaStamp(temp) else { return }
+        published.withLock {
+            if $0.count >= 256 { $0.removeAll(keepingCapacity: true) }
+            $0[name] = stamp
+        }
+    }
+
+    private func changed(_ url: URL) {
+        guard !MediaVault.isPartial(url) else { return }
+        if let stamp = published.withLock({ $0[url.lastPathComponent] }),
+           (try? LocalMediaStamp(url)) == stamp { return }
+        events.yield()
+    }
+
     func presentedItemDidChange() { events.yield() }
-    func presentedSubitemDidAppear(at url: URL) { events.yield() }
-    func presentedSubitemDidChange(at url: URL) { events.yield() }
-    func presentedSubitem(at oldURL: URL, didMoveTo newURL: URL) { events.yield() }
+    func presentedSubitemDidAppear(at url: URL) { changed(url) }
+    func presentedSubitemDidChange(at url: URL) { changed(url) }
+    func presentedSubitem(at oldURL: URL, didMoveTo newURL: URL) { changed(newURL) }
     func presentedItemDidMove(to newURL: URL) { events.yield() }
 }

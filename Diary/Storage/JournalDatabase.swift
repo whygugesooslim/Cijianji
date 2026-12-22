@@ -85,6 +85,7 @@ final class JournalDatabase {
                     """)
             }
         }
+        if !existing { try setMetadata("search.spelling.2", Int64(-1)) }
         // Older versions write INSERT OR REPLACE with exactly five values.
         // Keep that format, and invalidate derived data even when an older app writes.
         for (name, event, key) in [("insert", "INSERT", "NEW"), ("edit", "UPDATE OF entry,visible", "OLD"),
@@ -438,23 +439,72 @@ extension JournalDatabase {
         try transaction { try index(entry, upgrading: true) }
     }
 
-    // In plain Chinese and ASCII, literal prefiltering cannot lose a match.
-    // A variation selector belongs to the preceding emoji. On other characters
-    // it may participate in Foundation's diacritic-insensitive comparison.
-    private func isSimple(_ text: String) -> Bool {
-        var emoji = false
-        for scalar in text.unicodeScalars {
+    // 0 needs Unicode comparison, 1 is literal, 2 includes decorated keys.
+    // Foundation matches "12" in "1️⃣2", while SQLite's instr cannot.
+    private func spelling(_ text: String) throws -> Int {
+        var emoji = false, key = false, decorated = false
+        for (index, scalar) in text.unicodeScalars.enumerated() {
+            if index.isMultiple(of: 4096) { try Task.checkCancellation() }
             switch scalar.value {
-            case 1...127, 0x2010...0x2027, 0x3000...0x301F, 0x3400...0x9FFF, 0xFF01...0xFF65:
+            case 0x23, 0x2A, 0x30...0x39:
                 emoji = false
-            case 0x200D, 0xFE0E, 0xFE0F:
-                if !emoji { return false }
+                key = true
+                continue
+            case 0xFE0E, 0xFE0F:
+                guard emoji || key else { return 0 }
+                if key { decorated = true }
+                continue
+            case 0x20E3:
+                guard key else { return 0 }
+                decorated = true
+                emoji = false
+            case 0x200D:
+                guard emoji else { return 0 }
+            case 1...127, 0x3400...0x9FFF:
+                emoji = false
             default:
-                guard scalar.properties.isEmoji else { return false }
-                emoji = true
+                emoji = scalar.properties.isEmoji
+                guard emoji || JournalQuery.symbol(scalar) else { return 0 }
             }
+            key = false
         }
-        return true
+        return decorated ? 2 : 1
+    }
+
+    // Older installations wrote 0 for many common symbols. Only reclassify
+    // those rows. Save the cursor with the updates, never rewrite the diary.
+    func upgradeSpelling() throws -> Bool {
+        let key = "search.spelling.2"
+        var cursor = try metadata(key, as: Int64.self) ?? 0
+        guard cursor >= 0 else { return false }
+        return try transaction {
+            var changes = [(Int64, Int)]()
+            var rows = 0, budget = 2 << 20
+            enum Batch: Error { case full }
+            do {
+                try query("SELECT rowid,simple,body FROM search_text WHERE rowid>\(cursor) ORDER BY rowid LIMIT 64") { row in
+                    try Task.checkCancellation()
+                    let id = sqlite3_column_int64(row, 0)
+                    if sqlite3_column_int(row, 1) == 0 {
+                        let length = Int(sqlite3_column_bytes(row, 2))
+                        guard rows == 0 || length <= budget else { throw Batch.full }
+                        guard let text = sqlite3_column_text(row, 2) else { throw JournalFailure.invalid }
+                        let bytes = UnsafeBufferPointer(start: text, count: length)
+                        let flag = try spelling(String(decoding: bytes, as: UTF8.self))
+                        if flag > 0 { changes.append((id, flag)) }
+                        budget -= length
+                    }
+                    rows += 1
+                    cursor = id
+                }
+                if rows < 64 { cursor = -1 }
+            } catch Batch.full {}
+            for (id, flag) in changes {
+                try query("UPDATE search_text SET simple=\(flag) WHERE rowid=\(id) AND simple=0")
+            }
+            try setMetadata(key, cursor)
+            return cursor >= 0
+        }
     }
 
     private func index(_ entry: JournalEntry, upgrading: Bool = false) throws {
@@ -469,7 +519,7 @@ extension JournalDatabase {
             // the end of a caption and the start of a city into a phrase.
             for (field, text) in passage.searchFields.enumerated() where !text.isEmpty {
                 let ordinal = part * 3 + field
-                try query("INSERT INTO search_text VALUES(?,\(ordinal),\(late ? 1 : 0),\(isSimple(text) ? 1 : 0),CAST(? AS TEXT))",
+                try query("INSERT INTO search_text VALUES(?,\(ordinal),\(late ? 1 : 0),\(try spelling(text)),CAST(? AS TEXT))",
                           key: key, data: Data(text.utf8))
             }
         }
@@ -600,10 +650,11 @@ extension JournalDatabase {
                     try finish()
                     return
                 }
-                let simple = sqlite3_column_int(row, 3) != 0
+                let flag = sqlite3_column_int(row, 3)
+                let simple = flag > 0
                 let body = sqlite3_column_text(row, 2)
                 let size = Int(sqlite3_column_bytes(row, 2))
-                if let body, simple, single, !search.included[0].possibleMatch(body, size) { return }
+                if let body, simple, single, try !search.included[0].possibleMatch(body, size) { return }
                 if active == nil {
                     var caption: (String, Bool)?
                     if statement.captions, let text = sqlite3_column_text(row, 8) {
@@ -616,8 +667,13 @@ extension JournalDatabase {
                 }
                 if let body {
                     let bytes = UnsafeBufferPointer(start: body, count: size)
-                    try active?.consider(String(decoding: bytes, as: UTF8.self), part: Int(sqlite3_column_int(row, 5)),
-                                         late: sqlite3_column_int(row, 1) != 0, simple: simple, bytes: single ? nil : bytes)
+                    let late = sqlite3_column_int(row, 1) != 0
+                    if flag < 0 {
+                        try active?.preview(bytes, late: late)
+                    } else {
+                        try active?.consider(String(decoding: bytes, as: UTF8.self), part: Int(sqlite3_column_int(row, 5)),
+                                             late: late, simple: simple, bytes: single ? nil : bytes)
+                    }
                 }
                 // With an exclusion the last field can still veto the day.
                 if active?.finished == true { try finish() }

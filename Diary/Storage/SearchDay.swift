@@ -58,30 +58,47 @@ struct SearchDay {
     var exact: Bool { exactCount == fragments.count }
     var finished: Bool { rejected || (exact && query.excluded.isEmpty) }
 
+    // SQLite has ruled out every exclusion in this field.
+    // Read only the displayed prefix. Keep an extra character beyond the
+    // cutoff so a split UTF-8 sequence or joined emoji never leaks into it.
+    mutating func preview(_ bytes: UnsafeBufferPointer<UInt8>, late: Bool) throws {
+        guard media == .all && !hasPreview else { return }
+        var length = min(bytes.count, 272)
+        while true {
+            try Task.checkCancellation()
+            let prefix = String(decoding: bytes.prefix(length), as: UTF8.self)
+            if length == bytes.count || prefix.prefix(68).count == 68 {
+                takePreview(prefix, late: late)
+                return
+            }
+            length = min(bytes.count, length * 2)
+        }
+    }
+
+    private mutating func takePreview(_ text: String, late: Bool) {
+        guard media == .all && !hasPreview else { return }
+        let sample = String(text.prefix(66)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sample.isEmpty {
+            fallback = (sample.replacingOccurrences(of: "\n", with: " "), late)
+            hasPreview = true
+        }
+    }
+
     mutating func consider(_ text: String, part: Int, late: Bool, simple: Bool,
                            bytes: UnsafeBufferPointer<UInt8>? = nil) throws {
         for word in query.excluded {
             try Task.checkCancellation()
-            if word.range(in: text, simple: simple) != nil {
+            if try word.range(in: text, simple: simple) != nil {
                 rejected = true
                 return
             }
         }
-        if fragments.isEmpty {
-            if media == .all && !hasPreview {
-                let sample = String(text.prefix(66)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !sample.isEmpty {
-                    fallback = (sample.replacingOccurrences(of: "\n", with: " "), late)
-                    hasPreview = true
-                }
-            }
-            return
-        }
+        if fragments.isEmpty { takePreview(text, late: late); return }
         for (i, word) in query.included.enumerated() where fragments[i]?.exact != true {
             try Task.checkCancellation()
-            if simple, let bytes, let body = bytes.baseAddress, !word.possibleMatch(body, bytes.count) { continue }
-            let range = word.range(in: text, simple: simple)
-            let nearby = range == nil && fragments[i] == nil ? word.nearbyStart(in: text, simple: simple) : nil
+            if simple, let bytes, let body = bytes.baseAddress, try !word.possibleMatch(body, bytes.count) { continue }
+            let range = try word.range(in: text, simple: simple)
+            let nearby = range == nil && fragments[i] == nil ? try word.nearbyStart(in: text, simple: simple) : nil
             guard let start = range?.lowerBound ?? nearby else { continue }
             fragments[i] = Fragment(text, start: start, range: range, word: word, part: part, late: late,
                                     compact: fragments.count > 1)

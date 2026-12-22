@@ -121,13 +121,13 @@ final class PerformanceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let db = try JournalDatabase(folder: root, key: .init(size: .bits256))
         let paragraph = String(repeating: "四点半又下过一次雨，晾的衬衫还得明天再收。记得的是街角那把伞。\n", count: 64)
-        let terms = ["B站", "2026年", "iPhone拍照", "MacBook合盖", "3月", "5公里", "Café馆"]
+        let terms = ["B站", "2026年", "iPhone拍照", "MacBook合盖", "3月", "5公里", "Café馆", "！？", "😊", "京都"]
         let oldest = Day(Sample.midday - 3649 * 86_400, zone: .gmt)
         try db.transaction {
             for i in 0..<3650 {
                 let date = Sample.midday - Double(i) * 86_400
-                let extra = i == 3649 ? " 在B站看了iPhone拍照，2026年3月跑了5公里。MacBook合盖。Cafe馆" : ""
-                var entry = JournalEntry(day: Day(date, zone: .gmt), passages: [Sample.note(paragraph + extra, at: date)])
+                let extra = i == 3649 ? " 在B站看了iPhone拍照，2026年3月跑了5公里。MacBook合盖。Cafe馆。京都！？😊" : ""
+                var entry = JournalEntry(day: Day(date, zone: .gmt), passages: [Sample.note("① 温度 23℃ 20°C · ￥5 ¥2 × → " + paragraph + extra, at: date)])
                 entry.seal(at: date + 172_800, automatic: true)
                 try db.put(entry)
             }

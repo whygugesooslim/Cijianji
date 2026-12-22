@@ -5,10 +5,11 @@ import Foundation
 /// both the database and its attachments, even if the process exits mid-copy.
 enum LibraryProtection {
     enum Failure: LocalizedError {
-        case unavailable, committed, full, space(required: UInt64, available: UInt64)
+        case unavailable, interruptedEnable, committed, full, space(required: UInt64, available: UInt64)
         var errorDescription: String? {
             switch self {
             case .unavailable: "转换未完成，原件已保留。请确认有空间另存一份日记和附件，再重试。"
+            case .interruptedEnable: "上次加锁未完成，原日记库仍未加密。"
             case .full: "转换过程中存储空间已用完，原库已保留。请腾出空间后重试。"
             case .committed: "日记库已切换，请重新解锁以完成检查。"
             case let .space(required, available):
@@ -32,6 +33,25 @@ enum LibraryProtection {
         try FileManager.default.removeItem(at: area)
     }
 
+    private static func isPlain(_ file: URL) throws -> Bool {
+        guard try FileFrames.regularSize(file) >= 16 else { throw JournalFailure.invalid }
+        let input = try FileHandle(forReadingFrom: file)
+        defer { try? input.close() }
+        return try input.read(upToCount: 16) == Data("SQLite format 3\0".utf8)
+    }
+
+    // A failed disable has an encrypted original. Only its rollback path may
+    // touch that generation, even if the live database has a SQLite header.
+    static func checkInterruptedEnable(_ folder: URL) throws {
+        let area = workArea(folder)
+        if FileManager.default.fileExists(atPath: area.path) {
+            guard try FileManager.default.contentsOfDirectory(atPath: area.path).allSatisfy({ $0 == "Enabling" }) else {
+                throw Failure.unavailable
+            }
+        }
+        guard try isPlain(folder.appending(path: "Journal.sqlite")) else { throw Failure.unavailable }
+    }
+
     static func open(_ folder: URL, access: VaultSession) throws -> JournalDatabase {
         try LibraryLog.database.recordFailure {
             let key = try access.read()
@@ -43,11 +63,7 @@ enum LibraryProtection {
             let attachments = folder.appending(path: "Media")
             guard exists || (!pending && !fm.fileExists(atPath: attachments.path)) else { throw Failure.unavailable }
             if exists {
-                let input = try FileHandle(forReadingFrom: file)
-                let header = try input.read(upToCount: 16)
-                try input.close()
-                guard header?.count == 16 else { throw JournalFailure.invalid }
-                let plain = header == Data("SQLite format 3\0".utf8)
+                let plain = try isPlain(file)
                 if plain, let key {
                     let previous = area.appending(path: "Disabling")
                     if pending, fm.fileExists(atPath: previous.appending(path: "Journal.sqlite").path) {
@@ -55,10 +71,8 @@ enum LibraryProtection {
                         try JournalDatabase(folder: previous, key: key).close()
                         try rollbackDisable(folder)
                     } else {
-                        // The first open with an existing app lock, or an interrupted enable.
-                        let source = try JournalDatabase(folder: folder)
-                        let media = MediaVault(directory: attachments)
-                        return try convert(folder, source: source, media: media, to: key)
+                        // Never start an uninterruptible full-library copy on launch.
+                        throw Failure.interruptedEnable
                     }
                 } else if !plain && key == nil {
                     throw JournalFailure.storage("本机缺少此日记库的解锁凭据。原件已保留，请在原设备上导出 .diary 备份。")
@@ -103,6 +117,14 @@ enum LibraryProtection {
     static func convert(_ folder: URL, source: JournalDatabase, media: MediaVault,
                         to key: SymmetricKey?, holdingOriginal: Bool = false,
                         progress: Progress? = nil, availableBytes: UInt64? = nil) throws -> JournalDatabase {
+        let stage = try prepare(folder, source: source, media: media, to: key,
+                                progress: progress, availableBytes: availableBytes)
+        return try commit(stage, folder: folder, source: source, media: media, to: key,
+                          holdingOriginal: holdingOriginal, progress: progress)
+    }
+
+    fileprivate static func prepare(_ folder: URL, source: JournalDatabase, media: MediaVault,
+                                    to key: SymmetricKey?, progress: Progress?, availableBytes: UInt64? = nil) throws -> URL {
         try LibraryLog.protection.recordFailure {
             let fm = FileManager.default
             var area = workArea(folder)
@@ -131,10 +153,9 @@ enum LibraryProtection {
                 try media.copyContents(to: target, files: files, progress: progress)
                 guard !media.hasActiveWrites, Set(files) == Set(try media.storedFiles()) else { throw Failure.unavailable }
                 _ = try media.session.read()
-                progress?.isCancellable = false
                 try Task.checkCancellation()
                 if progress?.isCancelled == true { throw CancellationError() }
-                try exchange(folder, stage)
+                return stage
             } catch {
                 try? fm.removeItem(at: area)
                 if error is CancellationError { throw CancellationError() }
@@ -144,6 +165,27 @@ enum LibraryProtection {
                 throw Failure.unavailable
             }
 
+        }
+    }
+
+    fileprivate static func commit(_ stage: URL, folder: URL, source: JournalDatabase, media: MediaVault,
+                                   to key: SymmetricKey?, holdingOriginal: Bool = false,
+                                   progress: Progress?) throws -> JournalDatabase {
+        try LibraryLog.protection.recordFailure {
+            let area = workArea(folder)
+            let fm = FileManager.default
+            do {
+                try source.checkAccess()
+                _ = try media.session.read()
+                guard !media.hasActiveWrites else { throw Failure.unavailable }
+                progress?.isCancellable = false
+                try Task.checkCancellation()
+                if progress?.isCancelled == true { throw CancellationError() }
+                try exchange(folder, stage)
+            } catch {
+                try? fm.removeItem(at: area)
+                throw error
+            }
             // After this point the key for the new copy must be retained. Reopen
             // by the final path so SQLite never journals to the staging directory.
             source.close()
@@ -160,12 +202,32 @@ enum LibraryProtection {
 }
 
 extension JournalStore {
-    func protect(with key: SymmetricKey?, progress: Progress? = nil) throws {
-        guard canMaintainLibrary else { throw JournalFailure.busy }
+    func protect(with key: SymmetricKey, progress: Progress? = nil, continuing: Bool = false,
+                 persist: @Sendable () async throws -> Void) async throws {
+        guard canMaintainLibrary, try media.session.read() == nil else { throw JournalFailure.busy }
+        if continuing {
+            // Locked visits are already encrypted to this same master. Keep
+            // them out of the plaintext source until after the successful swap.
+            try LibraryProtection.checkInterruptedEnable(folder)
+            guard try RecordingDraft.pending(in: folder).isEmpty else { throw JournalFailure.storage(Self.pendingNotice) }
+        } else {
+            try requireMergedWriting()
+        }
         let access = media.session
-        if try access.read() == key { return }
-        try requireMergedWriting()
-        db = try LibraryProtection.convert(folder, source: db, media: media, to: key, progress: progress)
+        let stage = try LibraryProtection.prepare(folder, source: db, media: media, to: key, progress: progress)
+        // Do not let actor reentrancy change either the source or the media
+        // between the verified copy and the Keychain acknowledgement.
+        beginTransfer()
+        defer { endTransfer() }
+        do {
+            try access.freeze()
+            defer { access.thaw() }
+            try await persist()
+        } catch {
+            try? FileManager.default.removeItem(at: LibraryProtection.workArea(folder))
+            throw error
+        }
+        db = try LibraryProtection.commit(stage, folder: folder, source: db, media: media, to: key, progress: progress)
         db.access = access
         access.changeIfOpen(key)
         if access.locked { db.close() }

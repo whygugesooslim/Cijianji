@@ -122,7 +122,7 @@ struct JournalEntry: Codable, Equatable, Sendable {
         var versions = restored ?? [:]
         for passage in passages {
             let prior = removals.removeValue(forKey: passage.id)
-            versions[passage.id] = max(now, (prior ?? .distantPast).addingTimeInterval(0.001))
+            versions[passage.id] = max(versions[passage.id] ?? .distantPast, now.advanced(past: prior))
         }
         restored = versions.isEmpty ? nil : versions
     }
@@ -146,14 +146,28 @@ struct JournalEntry: Codable, Equatable, Sendable {
     func editable(in window: WritingWindow) -> Bool { sealedAt == nil && window.includes(day) }
 
     mutating func setContent(_ parts: [Passage], at now: Date) {
-        let content = parts.filter { !$0.isEmpty }
-        let keep = Set(content.map(\.id))
-        for item in passages where !keep.contains(item.id) {
-            removals[item.id] = now
-            restored?[item.id] = nil
+        var content = parts.filter { !$0.isEmpty }
+        let indices = Dictionary(uniqueKeysWithValues: content.indices.map { (content[$0].id, $0) })
+        for old in passages {
+            let seen = max(old.revision, restored?[old.id] ?? .distantPast)
+            if let index = indices[old.id] {
+                // Finishing an autosaved draft may resubmit the editor's older stamp.
+                if content[index].sameWriting(as: old) {
+                    content[index].modifiedAt = old.modifiedAt
+                } else if content[index].revision <= seen {
+                    content[index].modifiedAt = now.advanced(past: seen)
+                }
+            } else {
+                removals[old.id] = now.advanced(past: max(seen, removals[old.id] ?? .distantPast))
+                restored?[old.id] = nil
+            }
         }
         if restored?.isEmpty == true { restored = nil }
-        for id in keep { removals[id] = nil }
+        for i in content.indices {
+            if let removed = removals.removeValue(forKey: content[i].id) {
+                content[i].modifiedAt = content[i].revision.advanced(past: removed)
+            }
+        }
         passages = content
     }
 
@@ -183,7 +197,7 @@ struct JournalEntry: Codable, Equatable, Sendable {
             }
             for source in sources {
                 guard let date = source.manualSeal, let ids = source.fixedIDs else { continue }
-                for (id, removed) in source.removals where ids.contains(id) && removed <= seal {
+                for (id, removed) in source.removals where ids.contains(id) && (date == seal || removed <= seal) {
                     let when = source.fixedAt?[id] ?? date
                     if when < fixed[id] ?? .distantFuture {
                         fixed[id] = when
@@ -198,7 +212,11 @@ struct JournalEntry: Codable, Equatable, Sendable {
         var restored = [UUID: Date]()
         for source in sources {
             restored.merge(source.restored ?? [:], uniquingKeysWith: max)
-            for (id, time) in source.removals where picked[id] == nil && time <= (seal ?? .distantFuture) {
+            for (id, time) in source.removals where picked[id] == nil {
+                // A deletion explicitly sealed on this device can have a logical
+                // revision later than its wall-clock seal after a clock correction.
+                guard time <= (seal ?? .distantFuture) ||
+                    (source.manualSeal == seal && source.fixedIDs?.contains(id) == true) else { continue }
                 result.removals[id] = max(time, result.removals[id] ?? .distantPast)
             }
         }
@@ -248,14 +266,22 @@ extension Passage {
     }
 }
 
-private extension Passage {
+extension Date {
+    /// Only local mutations advance the version. Never retime a replay or its original stamp.
+    func advanced(past prior: Date?) -> Date {
+        guard let prior, self <= prior else { return self }
+        return prior.addingTimeInterval(0.001)
+    }
+}
+
+extension Passage {
     var revision: Date { modifiedAt ?? beganAt ?? .distantPast }
 
-    func sameWriting(as original: Passage?) -> Bool {
+    fileprivate func sameWriting(as original: Passage?) -> Bool {
         blocks == original?.blocks && city == original?.city && place == original?.place
     }
 
-    func preferred(over old: Passage?, before seal: Date?) -> Passage {
+    fileprivate func preferred(over old: Passage?, before seal: Date?) -> Passage {
         guard let old else { return self }
         let newTime = revision, oldTime = old.revision
         if let seal, (oldTime <= seal) != (newTime <= seal) { return oldTime <= seal ? old : self }
@@ -263,7 +289,7 @@ private extension Passage {
         return old == self || old.tieBreak > tieBreak ? old : self
     }
 
-    var tieBreak: String {
+    private var tieBreak: String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         return (try? encoder.encode(self).base64EncodedString()) ?? ""

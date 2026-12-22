@@ -2,6 +2,12 @@ import CryptoKit
 import Foundation
 import SQLCipher
 
+struct StagedDay {
+    let day: Day
+    let bytes: Int
+    let hasMedia: Bool
+}
+
 struct SyncIncoming {
     let id: String
     let snapshot: SyncSnapshot
@@ -34,10 +40,17 @@ struct VerifiedOriginal: Codable {
 extension JournalDatabase {
     func prepareSync(reset: Bool) throws {
         try execute("""
+            CREATE INDEX IF NOT EXISTS dirty_days ON days(day) WHERE dirty=1;
             CREATE TABLE IF NOT EXISTS folder_pages(id TEXT PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS folder_heads(
               id TEXT PRIMARY KEY,revision INTEGER NOT NULL,digest BLOB NOT NULL
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS folder_sources(
+              id TEXT PRIMARY KEY,page TEXT NOT NULL,day TEXT NOT NULL,media INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS forget_folder_source AFTER INSERT ON folder_heads BEGIN
+              DELETE FROM folder_sources WHERE id=NEW.id;
+            END;
             CREATE TABLE IF NOT EXISTS folder_inbox(
               id TEXT PRIMARY KEY,day TEXT NOT NULL,payload BLOB NOT NULL
             );
@@ -45,6 +58,7 @@ extension JournalDatabase {
             CREATE TABLE IF NOT EXISTS folder_files(
               id TEXT PRIMARY KEY,proof BLOB NOT NULL,unused REAL
             ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS folder_unused ON folder_files(unused) WHERE unused IS NOT NULL;
             CREATE TABLE IF NOT EXISTS folder_refs(
               owner TEXT NOT NULL,file TEXT NOT NULL,PRIMARY KEY(owner,file)
             ) WITHOUT ROWID;
@@ -52,7 +66,13 @@ extension JournalDatabase {
             """)
         if reset {
             try clearStage()
-            try execute("DELETE FROM folder_files; DELETE FROM folder_refs; DELETE FROM folder_pages; DELETE FROM folder_heads")
+            try execute("DELETE FROM folder_files; DELETE FROM folder_refs; DELETE FROM folder_pages; DELETE FROM folder_heads; DELETE FROM folder_sources")
+        }
+    }
+
+    func ensureSyncSchema() throws {
+        if try query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='folder_sources'") == 0 {
+            try transaction { try prepareSync(reset: false) }
         }
     }
 
@@ -61,7 +81,7 @@ extension JournalDatabase {
     }
 
     func clearStage() throws {
-        try execute("DELETE FROM folder_inbox; DELETE FROM folder_refs WHERE owner='staging'")
+        try execute("DELETE FROM folder_inbox; DELETE FROM folder_refs WHERE owner='staging' OR owner GLOB 'pending-*'")
     }
 
     func stagedMediaIDs() throws -> Set<String>? {
@@ -70,7 +90,7 @@ extension JournalDatabase {
         if try query("SELECT 1 FROM meta WHERE key='sync.staged'") > 0 { return nil }
         guard try query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='folder_refs'") == 1 else { return [] }
         var ids = Set<String>()
-        try query("SELECT file FROM folder_refs WHERE owner='staging'") { row in
+        try query("SELECT file FROM folder_refs WHERE owner='staging' OR owner GLOB 'pending-*'") { row in
             guard let value = sqlite3_column_text(row, 0) else { throw JournalFailure.invalid }
             ids.insert(String(cString: value))
         }
@@ -96,16 +116,28 @@ extension JournalDatabase {
 
     /// Order only snapshots from the same source and date. Other devices always merge independently.
     @discardableResult
-    func advance(_ id: String, revision: Int64, payload: Data) throws -> Bool {
+    func advance(_ id: String, snapshot: SyncSnapshot, payload: Data, page: String) throws -> Bool {
+        let revision = snapshot.revision
         let digest = Data(SHA256.hash(data: payload))
-        var newer = true
+        var newer = true, same = false
         try query("SELECT digest,revision FROM folder_heads WHERE id=?", key: id) { row in
             let last = sqlite3_column_int64(row, 1)
             if revision == last, try bytes(row) != digest { throw FolderFailure.invalidObject }
+            same = revision == last
             newer = revision > last
         }
         if newer {
             try query("INSERT OR REPLACE INTO folder_heads VALUES(?,\(revision),?)", key: id, data: digest)
+        }
+        if newer || same {
+            let flag = snapshot.entry.media.isEmpty ? 0 : 1
+            if same, flag != 0, try query("SELECT 1 FROM folder_sources WHERE id=? AND page=''", key: id) > 0 {
+                // A missing page has returned. Its head was already applied
+                // and must protect the original again without replaying edits.
+                try track(snapshot.entry, owner: id)
+            }
+            try query("INSERT OR REPLACE INTO folder_sources VALUES(?,?,'\(snapshot.entry.day)',\(flag))",
+                      key: id, text: page)
         }
         return newer
     }
@@ -118,26 +150,68 @@ extension JournalDatabase {
         for (id, payload) in batch {
             try Task.checkCancellation()
             let snapshot = try cipher.readSnapshot(payload, id: id)
-            guard try advance(id, revision: snapshot.revision, payload: payload) else { continue }
+            guard try advance(id, snapshot: snapshot, payload: payload, page: page) else { continue }
             let day = snapshot.entry.day
-            // Keep the union of originals until the entire merge commits.
-            for file in snapshot.entry.media {
-                try query("INSERT OR IGNORE INTO folder_refs VALUES('staging',?)", key: file.id.uuidString)
-            }
+            try track(snapshot.entry, owner: "pending-" + id)
             try query("INSERT OR REPLACE INTO folder_inbox VALUES(?,'\(day)',?)", key: id, data: payload)
         }
         try rememberPage(page)
     }
 
-    func stagedDays() throws -> [Day] {
-        var days = [Day]()
-        try query("SELECT DISTINCT day FROM folder_inbox ORDER BY day DESC") { row in
+    // Old indexes only recorded hashes, without an owner-to-page mapping.
+    // Recover that mapping lazily if a page disappears or cleanup is requested.
+    var hasUnknownSources: Bool {
+        get throws {
+            try query("SELECT 1 FROM folder_heads h LEFT JOIN folder_sources s ON h.id=s.id WHERE s.id IS NULL LIMIT 1") > 0
+        }
+    }
+
+    func currentPages() throws -> Set<String> {
+        var pages = Set<String>()
+        try query("SELECT page FROM folder_sources") { row in
+            guard let text = sqlite3_column_text(row, 0) else { throw JournalFailure.invalid }
+            pages.insert(String(cString: text))
+        }
+        return pages
+    }
+
+    func forgetPages(_ pages: Set<String>) throws {
+        for id in pages { try query("DELETE FROM folder_pages WHERE id=?", key: id) }
+    }
+
+    // Only after explicit reselection, a full rescan and an empty inbox.
+    // Keep each missing source's high-water mark to reject stale replays.
+    // Its content will be published under this replica's own identity.
+    func reseedMissingSources() throws {
+        try execute("""
+            UPDATE folder_sources SET page='' WHERE page<>''
+                AND NOT EXISTS (SELECT 1 FROM folder_pages WHERE id=folder_sources.page);
+            INSERT OR IGNORE INTO folder_sources(id,page,day,media)
+                SELECT id,'','',0 FROM folder_heads;
+            DELETE FROM folder_refs WHERE owner IN (SELECT id FROM folder_sources WHERE page='');
+            """)
+    }
+
+    func stagedDays() throws -> [StagedDay] {
+        var days = [StagedDay]()
+        try query("""
+            SELECT i.day,SUM(length(i.payload)),MAX(COALESCE(s.media,1))
+            FROM folder_inbox i LEFT JOIN folder_sources s ON i.id=s.id
+            GROUP BY i.day ORDER BY 3,i.day DESC
+            """) { row in
             guard let text = sqlite3_column_text(row, 0), let day = Day(String(cString: text)) else {
                 throw JournalFailure.invalid
             }
-            days.append(day)
+            days.append(StagedDay(day: day, bytes: Int(sqlite3_column_int64(row, 1)),
+                                  hasMedia: sqlite3_column_int(row, 2) != 0))
         }
         return days
+    }
+
+    func finishIncoming(_ item: SyncIncoming) throws {
+        try track(item.snapshot.entry, owner: item.id)
+        try query("DELETE FROM folder_refs WHERE owner=?", key: "pending-" + item.id)
+        try query("DELETE FROM folder_inbox WHERE id=?", key: item.id)
     }
 
     func snapshots(_ day: Day, cipher: SyncCipher) throws -> [SyncIncoming] {
@@ -167,6 +241,37 @@ extension JournalDatabase {
         return result
     }
 
+    // The covering index holds IDs only. Defer reading proofs and the local
+    // reference list until a currently referenced original is actually absent.
+    func missingOriginals(among present: Set<String>, sent: Set<UUID>) throws -> [MediaFile] {
+        var missing = Set<UUID>()
+        try query("SELECT DISTINCT file FROM folder_refs") { row in
+            guard let value = sqlite3_column_text(row, 0) else { throw JournalFailure.invalid }
+            let id = String(cString: value)
+            guard !present.contains("media-" + id) else { return }
+            if let uuid = UUID(uuidString: id), !sent.contains(uuid) { missing.insert(uuid) }
+        }
+        guard !missing.isEmpty, let retained = try mediaReferences() else { return [] }
+        return try proofs(for: missing).compactMap { id, proof in
+            retained.contains(proof.fileName) ? MediaFile(id: id, name: proof.fileName) : nil
+        }
+    }
+
+    func proofs(for ids: Set<UUID>) throws -> [UUID: AttachmentProof] {
+        var proofs = [UUID: AttachmentProof]()
+        for id in ids {
+            try Task.checkCancellation()
+            try query("SELECT proof FROM folder_files WHERE id=?", key: id.uuidString) { row in
+                let item = try JSONDecoder().decode(VerifiedOriginal.self, from: self.bytes(row))
+                guard MediaFile(id: id, name: item.proof.fileName).fileName == item.proof.fileName else {
+                    throw JournalFailure.invalid
+                }
+                proofs[id] = item.proof
+            }
+        }
+        return proofs
+    }
+
     func confirm(_ file: MediaFile, proof: AttachmentProof, stamp: LocalMediaStamp) throws {
         guard file.fileName == proof.fileName else { throw JournalFailure.invalid }
         let value = VerifiedOriginal(proof: proof, stamp: stamp)
@@ -182,12 +287,42 @@ extension JournalDatabase {
         }
     }
 
-    /// Dry run only. A missing local index or any unfinished transfer blocks
+    // Receiving a peer's deletion should not produce an automatic echo.
+    // Explicit maintenance can advance our own obsolete snapshot once, so
+    // its historical reference does not pin the original forever.
+    func retireOwnReferences(_ plan: SyncAgreement) throws {
+        var days = [String]()
+        try query("""
+            SELECT s.id,s.day FROM folder_sources s
+            JOIN days d ON d.day=s.day
+            LEFT JOIN day_info i ON i.day=d.day
+            LEFT JOIN draft_info p ON p.day=d.day
+            WHERE s.media=1 AND s.page<>'' AND d.dirty=0
+              AND EXISTS (SELECT 1 FROM folder_refs r WHERE r.owner=s.id
+                AND (d.visible=0 OR instr(COALESCE(i.files,p.files),r.file||'.')=0))
+            """) { row in
+            try Task.checkCancellation()
+            guard let source = sqlite3_column_text(row, 0),
+                  let value = sqlite3_column_text(row, 1),
+                  let day = Day(String(cString: value)) else { throw JournalFailure.invalid }
+            if plan.objectID(for: day) == String(cString: source) { days.append(day.description) }
+        }
+        guard !days.isEmpty else { return }
+        try transaction {
+            for day in days {
+                try Task.checkCancellation()
+                try query("UPDATE days SET dirty=1 WHERE day=?", key: day)
+            }
+        }
+    }
+
+    /// Eligibility only. A missing local index or any unfinished transfer blocks
     /// consideration. Other installations' latest snapshots remain independent.
     func orphanCandidates(at now: Date) throws -> Set<UUID> {
         guard try query("SELECT 1 FROM folder_inbox LIMIT 1") == 0,
               try query("SELECT 1 FROM folder_refs WHERE owner='staging' LIMIT 1") == 0,
               try query("SELECT 1 FROM days WHERE dirty=1 LIMIT 1") == 0,
+              try query("SELECT 1 FROM folder_files WHERE NOT EXISTS (SELECT 1 FROM folder_refs WHERE file=folder_files.id) LIMIT 1") > 0,
               let references = try mediaReferences() else { return [] }
         let retained = Set(references.compactMap { $0.split(separator: ".").first.map(String.init) })
         var restored = [String]()

@@ -695,6 +695,54 @@ final class ComposerTests: XCTestCase {
         return clip
     }
 
+    func testUnfinishedContainerDoesNotTrapWritingOrBlockMaintenance() async throws {
+        let root = Sample.root()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let fixture = MediaVault(directory: root.appending(path: "Fixture"))
+        let audio = try fixture.load(aacFixture(in: fixture, silent: false))
+        let header = try XCTUnwrap(audio.range(of: Data("moov".utf8)))
+        var fragment = audio
+        fragment.replaceSubrange(header, with: Data("free".utf8))
+        let day = Day(Sample.midday, zone: .gmt)
+        for locked in [false, true] {
+            let folder = root.appending(path: UUID().uuidString)
+            let key = SymmetricKey(size: .bits256)
+            let main = try JournalStore(folder: folder, access: VaultSession(locked ? key : nil))
+            let writer = try locked ? WritingInbox.begin(beside: folder, publicKey: WritingEnvelope.publicKey(key)) : main
+            let photo = MediaFile(name: "照片.png")
+            var text = Sample.note("完整的文字")
+            text.blocks.append(DiaryBlock(kind: .photo, assets: [photo]))
+            try writer.media.save(Data([1, 2, 3]), as: photo)
+            try await Sample.write(writer, [text])
+            let broken = try RecordingDraft(store: writer, day: day)
+            try fragment.write(to: broken.input)
+            if locked { await writer.retireWriting() }
+            let notice = try await main.receiveWriting()
+            XCTAssertEqual(notice, JournalStore.interruptedNotice)
+            let repeated = try await main.receiveWriting()
+            XCTAssertNil(repeated)
+            let saved = try await main.entry(day)
+            XCTAssertEqual(saved?.passages, [text])
+            XCTAssertEqual(try main.media.load(photo), Data([1, 2, 3]))
+            let orphan = MediaFile(name: "删除.png")
+            try main.media.save(Data([3, 4]), as: orphan)
+            try await main.pruneMedia()
+            XCTAssertTrue(try main.media.isMissing(orphan.fileName))
+            let file = try XCTUnwrap(main.media.storedFiles().first { $0.lastPathComponent.hasPrefix("Interrupted-") })
+            XCTAssertEqual(try Data(contentsOf: file) == fragment, !locked)
+            let archive = try await main.backup(password: "样本")
+            archive.discard()
+            if locked { try await main.removeProtection {} }
+            else { try await main.protect(with: key) {} }
+            XCTAssertEqual(try Data(contentsOf: file) == fragment, locked)
+            let plain = MediaVault(directory: fixture.directory)
+            let sample = fixture.directory.appending(path: "Fragment.m4a")
+            try fragment.write(to: sample)
+            XCTAssertEqual(try main.media.digest(file), try plain.digest(sample))
+        }
+    }
+
     func testRecoveryInTheGapBetweenRecorderStopAndSave() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -713,7 +761,7 @@ final class ComposerTests: XCTestCase {
             cancelled.discard()
         }
         let journal = try JournalStore(folder: url)
-        let restored = try await journal.receiveWriting()
+        let restored = try await journal.receiveWriting() == nil
         XCTAssertTrue(restored)
         let entry = try await journal.entry(day)
         XCTAssertEqual(entry?.media.count, 1)

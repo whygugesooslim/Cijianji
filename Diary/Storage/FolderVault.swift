@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 
 enum FolderFailure: LocalizedError {
-    case access, occupied, changedFolder, invalidObject, invalidSecret, exists, waiting, unavailable
+    case access, occupied, changedFolder, invalidObject, invalidSecret, exists, waiting, missingPage, localOriginal, unavailable
 
     var errorDescription: String? {
         switch self {
@@ -12,6 +12,8 @@ enum FolderFailure: LocalizedError {
         case .invalidObject: "文件未通过校验，已暂停同步。本机原文仍保留。"
         case .invalidSecret: "同步恢复密钥与此文件夹不符，请核对后重试。"
         case .exists: "文件夹已由另一台设备设置，请重新选择。"
+        case .localOriginal: "有本机附件缺失或损坏，相关日记暂缓上传。可在「本机储存空间」检查完整性。"
+        case .missingPage: "同步文件夹缺少记录。可等待文件到齐，或重新选择原文件夹，用本机内容补回。"
         case .waiting: "文件还没到齐。待文件服务更新后会再同步。"
         case .unavailable: "暂时无法完成同步，待传内容仍保留在本机。"
         }
@@ -30,9 +32,17 @@ protocol SyncRepository: Actor {
     func verify(_ cipher: SyncCipher) async throws
     func inventory() async throws -> SyncInventory
     func readPage(_ id: String) async throws -> [String: Data]
+    func readPages(_ ids: [String]) async throws -> SyncResults<[String: Data]>
     func writePage(_ records: [String: Data]) async throws -> String
     func saveMedia(_ files: [String: SyncAsset]) async throws -> SyncResults<Void>
     func fetchMedia(_ ids: [String: UInt64]) async throws -> SyncResults<SyncAsset>
+}
+
+extension SyncRepository {
+    func readPages(_ ids: [String]) async throws -> SyncResults<[String: Data]> {
+        guard let id = ids.first else { return [:] }
+        return [id: .success(try await readPage(id))]
+    }
 }
 
 struct FolderSelection: Sendable {
@@ -50,10 +60,10 @@ actor FolderVault: SyncRepository {
         let verifier: Data
     }
 
-    private static let marker = "Cijian.sync"
+    static let marker = "Cijian.sync"
     private static let pageLimit = 64 << 20
-    private let access: FolderAccess
-    private let markerData: Data
+    let access: FolderAccess
+    let markerData: Data
     private let identity: Marker
     nonisolated let link: FolderLink
 
@@ -103,8 +113,8 @@ actor FolderVault: SyncRepository {
         return access.link
     }
 
-    @concurrent static func open(_ link: FolderLink) async throws -> FolderVault {
-        try FolderVault(FolderAccess(resolving: link))
+    @concurrent static func open(_ link: FolderLink, observer: FolderAccess.Observer? = nil) async throws -> FolderVault {
+        try FolderVault(FolderAccess(resolving: link, observer: observer))
     }
 
     private static func readMarker(_ access: FolderAccess) throws -> (Data, Marker) {
@@ -155,14 +165,41 @@ actor FolderVault: SyncRepository {
         return SyncInventory(pages: pages, originals: originals)
     }
 
-    func readPage(_ id: String) throws -> [String: Data] {
+    func readPage(_ id: String, inspecting: (URL) throws -> Void) throws -> [String: Data] {
         guard Self.hex(id) else { throw FolderFailure.invalidObject }
         return try access.read("page-\(id).cij", limit: UInt64(Self.pageLimit)) { url in
+            try inspecting(url)
             let data = try Data(contentsOf: url)
             guard Self.digest(data) == id else { throw FolderFailure.invalidObject }
             let entries = try PropertyListDecoder().decode([String: Data].self, from: data)
             try Self.validate(entries)
             return entries
+        }
+    }
+
+    func readPage(_ id: String) throws -> [String: Data] {
+        try readPage(id, inspecting: { _ in })
+    }
+
+    func readPages(_ ids: [String]) async throws -> SyncResults<[String: Data]> {
+        guard ids.count <= 8, ids.allSatisfy(Self.hex) else { throw FolderFailure.invalidObject }
+        return try access.readingBatch(ids.map { "page-\($0).cij" }) {
+            var result = SyncResults<[String: Data]>()
+            var bytes = 0, entries = 0
+            for id in ids {
+                try Task.checkCancellation()
+                do {
+                    let records = try readPage(id)
+                    result[id] = .success(records)
+                    bytes += records.values.reduce(0) { $0 + $1.count }
+                    entries += records.count
+                    if bytes >= 2 << 20 || entries >= 32 { break }
+                } catch {
+                    result[id] = .failure(error)
+                    break
+                }
+            }
+            return result
         }
     }
 
@@ -212,7 +249,7 @@ actor FolderVault: SyncRepository {
             let name = try Self.mediaName(id)
             results[id] = Result {
                 do {
-                    return try access.read(name, limit: bytes) { url in
+                    return try access.read(name, limit: bytes, acceptingVerifiedMedia: true) { url in
                         guard try FileFrames.regularSize(url) == bytes else { throw FolderFailure.invalidObject }
                         return try SyncAsset(copying: url)
                     }

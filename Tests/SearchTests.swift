@@ -7,6 +7,126 @@ final class SearchTests: XCTestCase {
         String(hit.excerpt.enumerated().compactMap { hit.highlighted.contains($0.offset) ? $0.element : nil })
     }
 
+    func testSymbolsKeycapsAndExclusionsMatchUnicodeAfterResumableUpgrade() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let samples = ["加西亚·马尔克斯 37.5°C 27℃ ￥8 ¥7 × → ① ！？ 😊 哈哈",
+                       "跑了1️⃣2公里，天晴☀️，#️⃣ *️⃣", "12公里，天晴☀", "Cafe\u{301}馆 𠀀 雨",
+                       String(repeating: "👨‍👩‍👧", count: 100) + " 走路", "１２公里", "中午 加班",
+                       "去京\u{FE00}都", "1\u{20E3}2公里", "1\u{FE0F}2公里", "温度15℃ 晴朗"]
+        let db = try JournalDatabase(folder: root)
+        for i in 0..<75 {
+            let day = Day(Sample.midday - Double(i) * 86400, zone: .gmt)
+            var entry = JournalEntry(day: day, passages: [Sample.note(i < samples.count ? samples[i] : "多云 26℃")])
+            if i == 65 { entry.seal(at: Sample.midday); entry.late = [Sample.note("加班")] }
+            try db.put(entry, dirty: false)
+        }
+        func rows(_ input: String) throws -> Int {
+            let statement = JournalQuery(input).statement(media: .all, dates: nil, missing: "0")
+            return try db.query(statement.sql, parameters: statement.values)
+        }
+        let terms = ["·", "°", "℃", "￥", "¥", "×", "→", "①", "！？", "😊", "☀", "☀️", "👨", "1️⃣2公里",
+                     "12公里", "12", "1", "１２公里", "温度15℃", "café馆", "京城", "京都", "-12公里",
+                     "-加班", "-1️⃣2公里", "-☀", "-加班 -走路", "走路 -加班", "-cafe", "雨", "跑了 12",
+                     "-😊", "-！？", "-👨", "-℃", "-走路 -😊", "-café -😊", "-👨‍👩‍👧"]
+        func results() throws -> [[String]] {
+            try terms.map { term in
+                try db.matches(term).map { "\($0.id) \($0.late) \($0.excerpt) \($0.highlighted)" }
+            }
+        }
+        let fresh = try results()
+        XCTAssertEqual(try db.query("SELECT 1 FROM search_text WHERE simple=2"), 3)
+        XCTAssertEqual(try db.query("SELECT 1 FROM search_text WHERE simple=0"), 2)
+        for word in ["！？", "😊", "→", "哈哈"] { XCTAssertEqual(try rows(word), 3, word) }
+        let filter = JournalQuery("-😊").statement(media: .all, dates: nil, missing: "0")
+        XCTAssertEqual(try db.query("SELECT 1 FROM (\(filter.sql)) WHERE spelling>=0", parameters: filter.values), 3)
+        XCTAssertEqual(try rows("-加班"), 73)
+        XCTAssertEqual(try db.matches("-加班").count, 73)
+        XCTAssertEqual(try db.matches("12公里").count, 4)
+        try db.execute("UPDATE search_text SET simple=0; DELETE FROM meta WHERE key='search.spelling.2'")
+        let unfiltered = try results()
+        for i in terms.indices { XCTAssertEqual(unfiltered[i], fresh[i], terms[i]) }
+        XCTAssertTrue(try db.upgradeSpelling())
+        XCTAssertEqual(try db.query("SELECT 1 FROM search_text WHERE simple<>0"), 62)
+        db.close()
+        let reopened = try JournalDatabase(folder: root)
+        XCTAssertFalse(try reopened.upgradeSpelling())
+        XCTAssertEqual(try reopened.query("SELECT 1 FROM search_text WHERE simple=0"), 2)
+        XCTAssertEqual(try reopened.matches("12公里").count, 4)
+        XCTAssertEqual(try reopened.query("SELECT 1 FROM days WHERE dirty=1"), 0)
+        XCTAssertEqual(try reopened.query("SELECT 1 FROM search_media"), 75)
+    }
+
+    func testLongRepetitionsRespectThreeGapsBoundariesAndCancellation() async throws {
+        let word = String(repeating: "哈", count: 1000) + "嗯"
+        let body = String(repeating: "哈", count: 5_000) + "。嗯"
+        let db = try JournalDatabase(folder: Sample.root(), memoryOnly: true)
+        let day = Day(Sample.midday, zone: .gmt)
+        try db.put(JournalEntry(day: day, passages: [Sample.note(body)]))
+        let start = ContinuousClock.now
+        XCTAssertTrue(try db.matches(word).isEmpty)
+        print("[BENCH] 重复汉字 5002×1001 含首尾字 \(ContinuousClock.now - start)")
+        XCTAssertTrue(try db.matches("“\(word)”").isEmpty)
+        XCTAssertEqual(try db.matches("-\(word)").map(\.id), [day])
+        let prefix = String(repeating: "哈", count: 1000)
+        XCTAssertEqual(try db.matches("“\(prefix)”").map(\.id), [day])
+        XCTAssertTrue(try db.matches("-\(prefix)").isEmpty)
+        let query = JournalQuery.Word(word, exact: false)
+        for count in 0...4 {
+            let suffix = String(repeating: "甲", count: count)
+            let text = body + String(repeating: "哈", count: 1000) + suffix + "嗯"
+            let hit = try query.nearbyStart(in: text, simple: true)
+            XCTAssertEqual(hit.map { text.distance(from: text.startIndex, to: $0) }, count <= 3 ? body.count : nil)
+            XCTAssertEqual(try query.range(in: text, simple: true) != nil, count == 0)
+        }
+        let long = String(repeating: "哈", count: 250_000)
+        let cancelled = Task.detached {
+            try withUnsafeCurrentTask { task in
+                task?.cancel()
+                return try query.nearbyStart(in: long, simple: true)
+            }
+        }
+        do { _ = try await cancelled.value; XCTFail() } catch is CancellationError {}
+    }
+
+    func testBlockedProximityAgreesWithScalarScanAcrossWindows() throws {
+        var seed: UInt64 = 7129
+        func roll(_ stop: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1
+            return Int(seed >> 32) % stop
+        }
+        // Small direct reference implementation, including the original indices.
+        func reference(_ letters: [Unicode.Scalar], _ text: String) -> String.Index? {
+            let chars = text.unicodeScalars
+            for start in chars.indices where Character(chars[start]) == Character(letters[0]) {
+                var next = 0, gap = 0
+                for letter in chars[start...] where letter.properties.generalCategory != .nonspacingMark {
+                    if Character(letter) == Character(letters[next]) {
+                        next += 1
+                        if next == letters.count { return start }
+                    } else {
+                        if gap == 3 || !letter.properties.isIdeographic { break }
+                        gap += 1
+                    }
+                }
+            }
+            return nil
+        }
+        let alphabet = Array("海雨天海山海")
+        for i in 0..<100 {
+            let literal = i.isMultiple(of: 2)
+            let count = [33, 63, 64, 65, 130, 256, 257][i % 7]
+            let word = (0..<count).map { _ in alphabet[roll(alphabet.count)] }
+            let query = Array(String(word).unicodeScalars)
+            var candidate = word
+            for _ in 0..<roll(6) { candidate.insert(roll(8) == 0 ? "。" : "风", at: 1 + roll(count - 1)) }
+            let body = String(repeating: "天雨海", count: 335 + roll(20))
+                + (literal ? String(candidate) : candidate.map { String($0) + "\u{FE00}" }.joined())
+            let hit = try HanProximity(query, literal: literal).first(in: body)
+            XCTAssertEqual(hit, reference(query, body), "case \(i)")
+        }
+    }
+
     func testMixedWordsMatchTheUnfilteredSearchIncludingComplexSpelling() throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -28,7 +148,7 @@ final class SearchTests: XCTestCase {
         XCTAssertEqual(try db.matches("Café馆").map(\.id), Array(days.prefix(3)))
         let inputs = ["B站", "“b站”", "3月 京都 -加班2次", "2026年 第3站", "5公里", "Café馆",
                       "CAFE馆", "Cafe\u{301}馆", "𠀀野外", "100%_天", "洗\u{FE00}脚", "洗脚", "🚶‍♀️走",
-                      "B站 -加班2次", "-B站", "第3站 京都 b站 3月 2026年", "iPhone拍照 B站"]
+                      "B站 -加班2次", "-B站", "-🚶‍♀️", "-B站 -🚶", "第3站 京都 b站 3月 2026年", "iPhone拍照 B站"]
         func results() throws -> [[String]] {
             try inputs.map { input in
                 try db.matches(input, media: .photo, dates: days[5]...days[0]).map {

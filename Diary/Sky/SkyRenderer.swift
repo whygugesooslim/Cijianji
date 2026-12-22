@@ -19,6 +19,7 @@ final class SkyRenderer {
     private let previousField = CALayer()
     private let water: WaterSurface?
     private let clouds: CloudSurface?
+    var backedUp: Bool { water?.backedUp == true || clouds?.backedUp == true }
     private var sites: [Int: CGPoint] = [:]
     private var lightSettled = false
     private let dust = CALayer()
@@ -37,6 +38,7 @@ final class SkyRenderer {
     private var prepared: [Int: SkyBeaconPaint] = [:]
     private var destination: Range<Int>?
     private(set) var preparation: Task<Void, Never>?
+    private(set) var lighting: Task<Void, Never>?
 
     init(art: SkyArt) {
         self.art = art
@@ -149,9 +151,11 @@ final class SkyRenderer {
         lettering.layer.add(fade, forKey: "returnToMonth")
     }
 
-    deinit { preparation?.cancel() }
+    deinit { preparation?.cancel(); lighting?.cancel() }
 
     func stopPreparing() {
+        lighting?.cancel()
+        lighting = nil
         preparation?.cancel()
         preparation = nil
         destination = nil
@@ -284,6 +288,7 @@ final class SkyRenderer {
         } else {
             for beacon in beacons.values { beacon.body.isHidden = true }
         }
+        if art.theme == .nebula || art.theme == .fragments { prepareLights(frame, spots: spots) }
         if art.theme.collectsDust { drawDust(frame, days: spots) }
         drawField(frame)
         for mote in debris {
@@ -303,6 +308,37 @@ final class SkyRenderer {
             for globe in globes[count..<previous] { globe.isHidden = true }
         }
         return spots
+    }
+
+    // Only the current visible lights, after a sustained press. The flight
+    // provides about 0.7 s of lead time. Draw synchronously if a frame jumps
+    // straight to illumination, so there is never an incomplete glow.
+    private func prepareLights(_ frame: SkyFrame, spots: [SkySpot]) {
+        guard frame.motion && !frame.dragging && frame.zoom == 2 && frame.dustPhase < 0.43 &&
+              (frame.dustPhase > 0 || (frame.finger != nil && frame.reveal > 0)) else {
+            lighting?.cancel()
+            lighting = nil
+            return
+        }
+        guard lighting == nil else { return }
+        let needed = spots.compactMap { spot -> (Int, SkyBeaconPaint)? in
+            guard let beacon = beacons[spot.index], beacon.needsAfterglow else { return nil }
+            return (spot.index, beacon.paint)
+        }
+        guard !needed.isEmpty else { return }
+        lighting = Task { [weak self] in
+            for (index, paint) in needed {
+                let image = await Self.afterglow(paint)
+                guard !Task.isCancelled else { return }
+                if let image { self?.beacons[index]?.receiveAfterglow(image, for: paint) }
+            }
+            self?.lighting = nil
+        }
+    }
+
+    @concurrent private static func afterglow(_ paint: SkyBeaconPaint) async -> CGImage? {
+        guard !Task.isCancelled, let surface = paint.surface else { return nil }
+        return SkyTexture.afterglow(surface, warm: paint.rank.isMultiple(of: 3))
     }
 
     private func clearDust() {
