@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import ImageIO
 import Synchronization
 
 private final class WriteTracker: Sendable {
@@ -10,11 +9,25 @@ private final class WriteTracker: Sendable {
 struct MediaVault: Sendable {
     let directory: URL
     let session: VaultSession
-    private let writes = WriteTracker()
+    private let writes: WriteTracker
 
     init(directory: URL, session: VaultSession = VaultSession()) {
         self.directory = directory
         self.session = session
+        writes = WriteTracker()
+    }
+
+    private init(borrowing vault: MediaVault, session: VaultSession) {
+        directory = vault.directory
+        self.session = session
+        writes = vault.writes
+    }
+
+    // A transfer must stop even if the same key is unlocked again immediately.
+    func borrowing(_ access: UUID) throws -> MediaVault {
+        let permit = VaultSession(try session.read(), authorizedBy: session)
+        guard session.openID == access else { throw CancellationError() }
+        return MediaVault(borrowing: self, session: permit)
     }
 
     var hasActiveWrites: Bool { writes.count.withLock { $0 > 0 } }
@@ -55,82 +68,6 @@ struct MediaVault: Sendable {
         try MediaSliceReader(url: url(for: file), session: session, maxCachedChunks: maxCachedChunks)
     }
 
-    private final class ImageProviderContext {
-        let reader: MediaSliceReader
-        let error = Mutex<Error?>(nil)
-        var failure: Error? { error.withLock { $0 } }
-        init(reader: MediaSliceReader) { self.reader = reader }
-    }
-
-    func withImageSource<T>(_ file: MediaFile, _ body: (CGImageSource) throws -> T) throws -> T {
-        let initialKey = try session.read()
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        if initialKey == nil {
-            guard let _ = try? FileFrames.regularSize(url(for: file)) else { throw JournalFailure.unavailableMedia }
-            guard let source = CGImageSourceCreateWithURL(url(for: file) as CFURL, options) else {
-                throw JournalFailure.invalid
-            }
-            let result = try body(source)
-            try Task.checkCancellation()
-            guard try session.read() == nil else { throw JournalFailure.busy }
-            return result
-        }
-        let slice = try reader(for: file, maxCachedChunks: 1)
-        defer { slice.close() }
-        guard slice.mediaSize > 0, slice.mediaSize <= UInt64(off_t.max) else { throw JournalFailure.invalid }
-        let context = ImageProviderContext(reader: slice)
-        let retained = Unmanaged.passRetained(context).toOpaque()
-        var callbacks = CGDataProviderDirectCallbacks(
-            version: 0,
-            getBytePointer: nil,
-            releaseBytePointer: nil,
-            getBytesAtPosition: { info, buffer, position, count in
-                guard let info, count > 0, position >= 0 else { return 0 }
-                let ctx = Unmanaged<ImageProviderContext>.fromOpaque(info).takeUnretainedValue()
-                if ctx.failure != nil { return 0 }
-                do {
-                    var copied = 0
-                    while copied < count {
-                        let offset = UInt64(position) + UInt64(copied)
-                        guard offset < ctx.reader.mediaSize else { break }
-                        let length = min(count - copied, FileFrames.chunk - Int(offset % UInt64(FileFrames.chunk)))
-                        let bytes = try ctx.reader.read(offset: offset, count: length)
-                        guard !bytes.isEmpty else { break }
-                        bytes.copyBytes(to: buffer.advanced(by: copied).assumingMemoryBound(to: UInt8.self), count: bytes.count)
-                        copied += bytes.count
-                    }
-                    return copied
-                } catch {
-                    ctx.error.withLock { $0 = error }
-                    return 0
-                }
-            },
-            releaseInfo: { info in
-                guard let info else { return }
-                Unmanaged<ImageProviderContext>.fromOpaque(info).release()
-            }
-        )
-        guard let provider = CGDataProvider(directInfo: retained, size: off_t(slice.mediaSize), callbacks: &callbacks) else {
-            Unmanaged<ImageProviderContext>.fromOpaque(retained).release()
-            throw JournalFailure.invalid
-        }
-        guard let source = CGImageSourceCreateWithDataProvider(provider, options) else {
-            if let failure = context.failure { throw failure }
-            throw JournalFailure.invalid
-        }
-        let result: T
-        do {
-            result = try body(source)
-        } catch {
-            if let failure = context.failure { throw failure }
-            throw error
-        }
-        if let failure = context.failure { throw failure }
-        try Task.checkCancellation()
-        guard try session.read() == initialKey else { throw JournalFailure.busy }
-        return result
-    }
-
     func withInput(_ source: URL, _ body: (UInt64, (Int) throws -> Data) throws -> Void) throws {
         let key = try session.read()
         guard let bytes = try? FileFrames.regularSize(source) else { throw JournalFailure.unavailableMedia }
@@ -151,11 +88,11 @@ struct MediaVault: Sendable {
     }
 
     /// Publish only a completely written file. Bind to the final name even in a restore stage.
-    func write(_ target: URL, size: UInt64, replacing: Bool = false,
+    func write(_ target: URL, size: UInt64, replacing: Bool = false, durable: Bool = true,
                progress: Progress? = nil, validate: () throws -> Void = {}, read: (Int) throws -> Data) throws {
         let key = try session.read()
         try FileFrames.MediaWriter(target: target, key: key).write(
-            size: size, replacing: replacing, progress: progress, validate: {
+            size: size, replacing: replacing, durable: durable, progress: progress, validate: {
                 try validate()
                 guard try session.read() == key else { throw JournalFailure.busy }
             }, read: read)
@@ -238,7 +175,8 @@ struct MediaVault: Sendable {
             }
             discardTemporary(input)
         } else {
-            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true,
+                                   attributes: [.protectionKey: FileProtectionType.complete])
             try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: input.path)
             try fm.moveItem(at: input, to: url(for: file))
         }

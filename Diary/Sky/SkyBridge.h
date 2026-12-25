@@ -32,8 +32,11 @@ void sky_scatter_dust(SkyGrain *field, int grains, int width, int height,
 int sky_dust_can_light(const SkyDustAnchor *anchors, int count, const SkyGrain *field, int grains, float phase);
 void sky_paint_dust(uint8_t *rgba, int width, int height, const SkyDustAnchor *anchors,
                     int count, const SkyGrain *field, int grains, float phase);
+// The caller clears RGBA for each frame and may reuse the mask for the whole flight.
+int sky_dust_mask_words(int width, int height);
 void sky_paint_white_dust(uint8_t *rgba, int width, int height, const SkyDustAnchor *anchors,
-                          int count, const SkyGrain *field, int grains, float phase);
+                          int count, const SkyGrain *field, int grains, float phase,
+                          uint64_t *mask, int capacity);
 void sky_white_dust(uint8_t *rgba, int count);
 void sky_paint_rim(uint8_t *rgba, int side, const uint8_t *source, int width, SkyRim stamp);
 void sky_paint_trace(uint8_t *rgba, int side, const uint8_t *field, int width, int height,

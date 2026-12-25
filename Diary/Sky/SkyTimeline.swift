@@ -1,5 +1,9 @@
 import Foundation
 
+extension Day {
+    func lightKey(seed: UInt64) -> UInt64 { SkyIdentity.mix(seed ^ UInt64((year * 100 + month) * 100 + number)) }
+}
+
 enum SkyIdentity {
     static let local = load(from: .standard)
 
@@ -121,7 +125,7 @@ struct SkyTimeline {
         var opening = 0
         var cloudTone: CloudOpening.Tone = .noon
         var period: Int { year * 100 + month }
-        func lightKey(seed: UInt64) -> UInt64 { SkyIdentity.mix(seed ^ UInt64(period * 100 + day)) }
+        func lightKey(seed: UInt64) -> UInt64 { civil.lightKey(seed: seed) }
         var spoken: String { "\(year)年\(month)月\(day)日" }
     }
 

@@ -1,6 +1,14 @@
 import Foundation
 import Synchronization
 
+// Bookmarks and synchronous NSFileCoordinator access can wait on a remote
+// provider. Keep them off the Swift cooperative pool, including setup.
+@globalActor actor FolderOperations {
+    static let shared = FolderOperations()
+    private let queue = DispatchSerialQueue(label: "Diary.folder.setup", qos: .utility)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+}
+
 /// Device-local. Never serialize a bookmark into a journal, backup, or shared file.
 struct FolderLink: Codable, Equatable, Sendable {
     let bookmark: Data
@@ -225,13 +233,36 @@ final class FolderAccess: Sendable {
         }
     }
 
+    // A crash can leave publish's hidden staging file behind. Never fetch a
+    // placeholder or treat a UUID suffix alone as permission to remove a file.
+    func retirePartial(_ name: String, before cutoff: Date, marker: String, expected: Data,
+                       checking: () throws -> Void) throws {
+        let file = try child(name)
+        guard MediaVault.isPartial(file), (try? Self.ready(file)) != nil,
+              let stamp = try? LocalMediaStamp(file), stamp.modified < cutoff,
+              let created = try? file.resourceValues(forKeys: [.creationDateKey]).creationDate,
+              created < cutoff else { return }
+        try coordinate(file, writing: true, verifying: (try child(marker), expected), deleting: true) { target in
+            guard (try? Self.ready(target)) != nil, (try? LocalMediaStamp(target)) == stamp else { return }
+            let input = try FileHandle(forReadingFrom: target)
+            defer { try? input.close() }
+            guard let prefix = try input.read(upToCount: 4096),
+                  prefix.starts(with: FileFrames.magic) ||
+                  (prefix.starts(with: "bplist00".utf8) && prefix.range(of: Data("entry-".utf8)) != nil &&
+                   prefix.range(of: SyncCipher.header) != nil) else { return }
+            try checking()
+            guard (try? LocalMediaStamp(target)) == stamp else { return }
+            try FileManager.default.removeItem(at: target)
+        }
+    }
+
     func requireUnchanged(_ name: String, stamp: LocalMediaStamp) throws {
         let url = try child(name)
         try Self.ready(url)
         guard try LocalMediaStamp(url) == stamp else { throw FolderFailure.waiting }
     }
 
-    @concurrent static func observe(_ link: FolderLink, observer: Observer? = nil,
+    @FolderOperations static func observe(_ link: FolderLink, observer: Observer? = nil,
                                     changed: @Sendable () async -> Void) async throws {
         let access = try FolderAccess(resolving: link)
         let (stream, events) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))

@@ -173,7 +173,11 @@ class Interop(unittest.TestCase):
     def test_invalid_entry_metadata(self):
         entry = dict(day="2026-12-01", passages=[], late=[], removals=[])
         item = "0D2F2344-A2C4-41D1-89FD-9FB2187526D7"
-        for change in [dict(day="2026-02-30"), dict(day="../../other"), dict(removals=[1]),
+        for declared, timed in [(item.lower(), item), (item, item.lower())]:
+            render(dict(entry, fixedIDs=[declared], fixedAt=[timed, 20], sealedAt=10), {})
+        for change in [dict(sealedAt=10, late=[None]), dict(sealedAt=10, late=[{}]),
+                       dict(sealedAt=10, late=[dict(id=item, offsetSeconds=0, blocks=[], beganAt="oops")]),
+                       dict(day="2026-02-30"), dict(day="../../other"), dict(removals=[1]),
                        dict(restored=["invalid", 1]), dict(fixedIDs=["bad"]), dict(fixedAt=[1]),
                        dict(fixedIDs=[item]), dict(fixedAt=[], sealedAt=10), dict(late=[{}]),
                        dict(fixedIDs=[], fixedAt=[item, 20], sealedAt=10),

@@ -30,34 +30,108 @@ enum ExportKind: String, CaseIterable, Identifiable, Sendable {
     var id: Self { self }
 }
 
-private func readArchive<T>(_ file: URL, _ body: (URL) throws -> T) throws -> T {
-    try Task.checkCancellation()
-    let scope = file.startAccessingSecurityScopedResource()
-    defer { if scope { file.stopAccessingSecurityScopedResource() } }
-    let coordinator = NSFileCoordinator()
-    var failure: NSError?
-    var result: Result<T, Error>?
-    coordinator.coordinate(readingItemAt: file, options: .withoutChanges, error: &failure) { source in
-        result = Result {
+private extension LibraryIO {
+    func readArchive<T: Sendable>(_ file: URL, restoring: Bool = false,
+                                  _ body: @Sendable (URL) throws -> T) async throws -> T {
+        // Only cancel() can cross executors. Foundation explicitly permits it
+        // from any thread, including while a file provider has not replied.
+        nonisolated(unsafe) let coordinator = NSFileCoordinator()
+        func read() throws -> T {
             try Task.checkCancellation()
-            return try body(source)
+            let scope = file.startAccessingSecurityScopedResource()
+            defer { if scope { file.stopAccessingSecurityScopedResource() } }
+            var failure: NSError?
+            var result: Result<T, Error>?
+            coordinator.coordinate(readingItemAt: file, options: .withoutChanges, error: &failure) { source in
+                result = Result {
+                    try Task.checkCancellation()
+                    return try body(source)
+                }
+            }
+            // A committed restore wins a cancellation that arrives after the accessor.
+            if let result { return try result.get() }
+            try Task.checkCancellation()
+            if let failure { throw failure }
+            throw JournalFailure.invalid
         }
+        return try await withTaskCancellationHandler {
+            try restoring ? LibraryLog.restore.recordFailure(read) : read()
+        } onCancel: { coordinator.cancel() }
     }
-    if let result { return try result.get() }
-    if let failure { throw failure }
-    throw JournalFailure.invalid
 }
 
 extension JournalStore {
-    @concurrent nonisolated func verifyBackup(_ file: URL, password: String,
-                                              progress: Progress? = nil) async throws -> BackupSummary {
-        try readArchive(file) {
-            try DiaryBackup.verify(from: $0, password: password, session: media.session, progress: progress)
+    func verifyBackup(_ file: URL, password: String, progress: Progress? = nil) async throws -> BackupSummary {
+        try db.checkAccess()
+        guard let access = media.session.openID else { throw CancellationError() }
+        return try await transferIO.readArchive(file) { [media] source in
+            let permit = try media.borrowing(access)
+            return try DiaryBackup.verify(from: source, password: password, session: permit.session, progress: progress)
         }
     }
 
-    // The store stays on its actor throughout the write. Retain the dates
-    // for a consistent snapshot and load just one day's content at a time.
+    func backup(password: String, progress: Progress? = nil) async throws -> TransferFile {
+        try requireMergedWriting()
+        return try await makeDocument { try $0.backup(password: password, progress: progress) }
+    }
+
+    func export(_ kind: ExportKind, days: Set<Day>, progress: Progress? = nil) async throws -> TransferFile {
+        try await makeDocument { try $0.export(kind, days: days, progress: progress) }
+    }
+
+    private func makeDocument(_ write: @Sendable (TransferLibrary) throws -> TransferFile) async throws -> TransferFile {
+        try db.checkAccess()
+        guard session == nil, writing == nil, !db.writesReserved, !media.hasActiveWrites,
+              let access = media.session.openID else { throw JournalFailure.busy }
+        let source = db, version = db.contentVersion
+        beginTransfer()
+        defer { endTransfer() }
+        let file: TransferFile
+        do {
+            file = try await transferIO.run { [folder, media] in
+                let library = try TransferLibrary(folder: folder, media: media, access: access, writing: false)
+                defer { library.db.close() }
+                return try write(library)
+            }
+        } catch {
+            guard media.session.openID == access else { throw CancellationError() }
+            throw error
+        }
+        // A foreground edit always wins. Never deliver days from two versions.
+        guard !Task.isCancelled, media.session.openID == access, source === db,
+              db.contentVersion == version else {
+            file.discardInBackground()
+            if Task.isCancelled || media.session.openID != access { throw CancellationError() }
+            throw JournalFailure.busy
+        }
+        return file
+    }
+
+    func restore(_ file: URL, password: String, progress: Progress? = nil,
+                 repairOnly: Bool = false) async throws -> RestoreReport {
+        try db.checkAccess()
+        guard writing == nil, canMaintainLibrary, !synchronizing, let access = media.session.openID else {
+            throw JournalFailure.busy
+        }
+        let source = db
+        beginTransfer()
+        source.writesReserved = true
+        defer { source.writesReserved = false; endTransfer() }
+        let report = try await transferIO.readArchive(file, restoring: true) { [folder, media] url in
+            let library = try TransferLibrary(folder: folder, media: media, access: access, writing: !repairOnly)
+            defer { library.db.close() }
+            let stage = try TransferFile(name: "Records", directory: true)
+            defer { stage.discard() }
+            let staging = MediaVault(directory: stage.file, session: library.media.session)
+            return try library.restoreContents(of: url, password: password, staging: staging,
+                                               progress: progress, repairOnly: repairOnly)
+        }
+        if report.added > 0 { db.didRestore() }
+        return report
+    }
+}
+
+private extension TransferLibrary {
     private func transferEntry(_ day: Day) throws -> JournalEntry {
         try Task.checkCancellation()
         guard let entry = try db.entry(day) else { throw JournalFailure.invalid }
@@ -66,8 +140,6 @@ extension JournalStore {
 
     func backup(password: String, progress: Progress? = nil) throws -> TransferFile {
         try LibraryLog.backup.recordFailure {
-            try requireMergedWriting()
-            guard session == nil else { throw JournalFailure.busy }
             let days = Array(try db.days().reversed())
             let result = try TransferFile(name: "日记-\(Day(.now)).diary")
             do {
@@ -85,22 +157,7 @@ extension JournalStore {
         }
     }
 
-    func restore(_ file: URL, password: String, progress: Progress? = nil,
-                 repairOnly: Bool = false) throws -> RestoreReport {
-        try LibraryLog.restore.recordFailure {
-            guard writing == nil, canMaintainLibrary, !synchronizing else { throw JournalFailure.busy }
-            beginTransfer()
-            defer { endTransfer() }
-            let stage = try TransferFile(name: "Records", directory: true)
-            defer { stage.discard() }
-            let staging = MediaVault(directory: stage.file, session: media.session)
-            return try readArchive(file) { source in
-                try restoreContents(of: source, password: password, staging: staging, progress: progress, repairOnly: repairOnly)
-            }
-        }
-    }
-
-    private func restoreContents(of source: URL, password: String, staging: MediaVault,
+    func restoreContents(of source: URL, password: String, staging: MediaVault,
                                  progress: Progress?, repairOnly: Bool) throws -> RestoreReport {
         var report = RestoreReport()
         var created = [URL]()
@@ -157,7 +214,8 @@ extension JournalStore {
                     if let digest = expected[name], try Data(staging.digest(from)) != digest {
                         throw JournalFailure.invalid
                     }
-                    try fm.createDirectory(at: media.directory, withIntermediateDirectories: true)
+                    try fm.createDirectory(at: media.directory, withIntermediateDirectories: true,
+                                           attributes: [.protectionKey: FileProtectionType.complete])
                     try media.checkDirectory()
                     try fm.moveItem(at: from, to: to)
                     created.append(to)
@@ -167,7 +225,7 @@ extension JournalStore {
             try check()
         }
         do {
-            // Repair holds the store actor but never opens a database write transaction.
+            // Repair only replaces missing files. It uses a read-only connection.
             if repairOnly { try perform() }
             else { try db.transaction(perform) }
         } catch {
@@ -198,7 +256,7 @@ extension JournalStore {
                 let target = folder.appending(path: String(format: "%03d.", index + 1) + suffix)
                 try media.withInput(media.url(for: asset)) { size, read in
                     guard size > 0 else { throw JournalFailure.unavailableMedia }
-                    try output.write(target, size: size, progress: part?.transferPart(Int64(clamping: size))) { count in
+                    try output.write(target, size: size, durable: false, progress: part?.transferPart(Int64(clamping: size))) { count in
                         if progress?.isCancelled == true { throw CancellationError() }
                         return try read(count)
                     }
@@ -214,7 +272,6 @@ extension JournalStore {
             try db.checkAccess()
         }
         try check()
-        guard session == nil else { throw JournalFailure.busy }
         let selected = try db.days().reversed().filter(days.contains)
         guard let first = selected.first, let last = selected.last else { throw JournalFailure.invalid }
         let title = selected.count == 1 ? first.description : "\(first) 至 \(last)"

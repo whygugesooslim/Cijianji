@@ -333,30 +333,30 @@ def render(entry, media, *, markdown=True):
     fixed = entry.get("fixedIDs")
     if fixed is not None:
         require(isinstance(fixed, list) and type(sealed) in (int, float))
-        for value in fixed:
-            uuid_text(value)
+        fixed_set = {uuid_text(value) for value in fixed}
     if times is not None:
         require(fixed is not None and type(sealed) in (int, float))
-        fixed_set = set(fixed)
-        require(all(times[i] in fixed_set and times[i + 1] > sealed for i in range(0, len(times), 2)))
+        require(all(uuid_text(times[i]) in fixed_set and times[i + 1] > sealed for i in range(0, len(times), 2)))
     entry["manualSeal"] = fixed is not None and sealed is not None
     if sealed is not None:
         lines.append(("主动封存" if entry["manualSeal"] else "自动封存") + " · " + instant(sealed))
     for page in ("passages", "late"):
         require(isinstance(entry[page], list))
         seen = set()
-        if page == "late" and entry[page]:
-            earlier = any(p["beganAt"] <= sealed for p in entry[page])
-            lines.append("## 另存的落笔" if earlier else "## 封存后")
+        heading = len(lines)
+        earlier = False
         for part in entry[page]:
+            require(isinstance(part, dict) and "id" in part and "offsetSeconds" in part)
             identifier(part, seen)
             offset = part["offsetSeconds"]
             require(type(offset) is int and abs(offset) <= 64800)
-            require(type(part.get("dateOnly", False)) is bool and isinstance(part["blocks"], list))
+            require(type(part.get("dateOnly", False)) is bool and isinstance(part.get("blocks"), list))
             require(all(isinstance(part.get(k, ""), str) for k in ("place", "city")))
             if "modifiedAt" in part:
                 instant(part["modifiedAt"])
-            stamp = instant(part["beganAt"], offset)
+            stamp = instant(part.get("beganAt"), offset)
+            if page == "late" and part["beganAt"] <= sealed:
+                earlier = True
             part["localTime"] = stamp[:10] if part.get("dateOnly") else stamp
             nonempty = False
             for block in part["blocks"]:
@@ -386,6 +386,8 @@ def render(entry, media, *, markdown=True):
             require(nonempty)
             lines.append("　".join([part["localTime"]] + [literal(x) for x in
                                   (part.get("city"), part.get("place")) if x]))
+        if page == "late" and entry[page]:
+            lines.insert(heading, "## 另存的落笔" if earlier else "## 封存后")
     if late_times is not None:
         require(fixed is not None and type(sealed) in (int, float))
         late_ids = {uuid_text(part["id"]) for part in entry["late"]}

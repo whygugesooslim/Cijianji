@@ -668,7 +668,9 @@ final class SkyTests: XCTestCase {
                        SkyDustAnchor(x: 168, y: 355, angle: 0.1, weight: 0.09, day: 1)]
         var grains = Array(repeating: SkyGrain(), count: Int(count))
         sky_scatter_dust(&grains, count, width, height, anchors, 2, 7351)
-        for phase: Float in [0.062, 0.31, 0.62, 0.93] {
+        let words = sky_dust_mask_words(width, height)
+        var mask = Array(repeating: UInt64.max, count: Int(words))
+        for phase: Float in [0.062, 0.31, 0.62, 0.93, 0.12] {
             var expected = Data(count: Int(width * height) * 4)
             var result = Data(count: expected.count)
             expected.withUnsafeMutableBytes { bytes in
@@ -678,7 +680,7 @@ final class SkyTests: XCTestCase {
             }
             result.withUnsafeMutableBytes { bytes in
                 sky_paint_white_dust(bytes.bindMemory(to: UInt8.self).baseAddress, width, height,
-                                     anchors, 2, grains, count, phase)
+                                     anchors, 2, grains, count, phase, &mask, phase == 0.12 ? words - 1 : words)
             }
             XCTAssertEqual(result, expected)
         }

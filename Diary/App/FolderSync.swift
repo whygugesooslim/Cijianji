@@ -15,6 +15,8 @@ final class FolderSync {
     private let store: JournalStore
     private let keys: any SyncSecrets
     private(set) var link: FolderLink?
+    private(set) var savedFolders = Set<String>()
+    private(set) var lastFolder: String?
     private(set) var pairing: Pairing?
     private(set) var message: String?
     private(set) var running = false
@@ -142,6 +144,8 @@ final class FolderSync {
         try await store.chooseSync(folderID: id, link: selected, recoverGaps: request.returning)
         try check(ticket)
         link = selected
+        savedFolders = []
+        lastFolder = nil
         pairing = nil
         lastCheck = nil
         message = nil
@@ -155,12 +159,51 @@ final class FolderSync {
         let ticket = revision
         do {
             guard let plan = try await store.agreement() else { return }
+            let saved = try? await keys.savedFolders()
             try check(ticket)
             try await store.chooseSync(folderID: plan.folderID, link: nil)
             link = nil
+            savedFolders = saved ?? []
+            lastFolder = plan.folderID
             canArchive = false
             message = nil
             lastCheck = nil
+        } catch {
+            if ticket == revision { message = Self.explanation(error) }
+        }
+    }
+
+    // Fetch attributes while the parent drawer opens, before measuring the
+    // folder page. Never load recovery material just to lay out a button.
+    func prepareKeyOptions() async {
+        guard active, !enabled, !configuring, pairing == nil else { return }
+        let ticket = revision
+        do {
+            let plan = try await store.agreement()
+            guard plan?.link == nil else { return }
+            let saved = try await keys.savedFolders()
+            try check(ticket)
+            guard !enabled, !configuring else { return }
+            savedFolders = saved
+            lastFolder = plan?.folderID
+        } catch {
+            if ticket == revision && !Task.isCancelled { message = Self.explanation(error) }
+        }
+    }
+
+    func forget(_ confirmed: Set<String>) async {
+        guard active, !enabled, !running, !restoring, !configuring, pairing == nil, !confirmed.isEmpty else { return }
+        configuring = true
+        defer { configuring = false }
+        let ticket = revision
+        do {
+            guard try await store.agreement()?.link == nil else { return }
+            for id in confirmed {
+                try check(ticket)
+                try await keys.remove(id)
+                savedFolders.remove(id)
+            }
+            message = nil
         } catch {
             if ticket == revision { message = Self.explanation(error) }
         }

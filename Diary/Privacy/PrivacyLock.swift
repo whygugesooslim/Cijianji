@@ -91,25 +91,24 @@ enum LockProof: Sendable {
     case recovery(String)
 }
 
+// The lock owns authentication. Only its current presentation knows which
+// pages are mounted or how to prepare them before removing the cover.
+@MainActor protocol LockPresentation: AnyObject {
+    func concealForLock()
+    func commitBeforeReview() async throws
+    func restoreSkyHistory() async
+    func prepareReview(_ target: PrivacyLock.Review, validate: () throws -> Void) async throws -> Bool
+}
+
 @MainActor @Observable
 final class PrivacyLock {
     enum Status { case starting, unavailable, locked, open }
     enum Review: Equatable {
         case overview, search, random, settings, entry(Day, passage: UUID? = nil), latest
-
-        func destination(in days: [Day]) -> (day: Day, passage: UUID?)? {
-            guard let first = days.first else { return nil }
-            switch self {
-            case .overview, .settings, .search: return nil
-            case .random: return (days.dropFirst().randomElement() ?? first, nil)
-            case .latest: return (first, nil)
-            case .entry(let day, let passage): return days.contains(day) ? (day, passage) : (first, nil)
-            }
-        }
     }
     private(set) var review: Review?
-    @ObservationIgnored weak var capture: Notebook?
-    @ObservationIgnored weak var notebook: Notebook?
+    @ObservationIgnored weak var capture: (any LockPresentation)?
+    @ObservationIgnored weak var notebook: (any LockPresentation)?
 
     func requestReview(_ target: Review) {
         guard status == .locked, !busy, review == nil, !concealed else { return }
@@ -305,8 +304,7 @@ final class PrivacyLock {
             unlockNotice = notice
             status = .locked
             access.lock()
-            notebook?.pausePredictions(true)
-            notebook?.firstScreen?.clear()
+            notebook?.concealForLock()
             DiaryImages.purgeAll()
             for view in visibleMedia.values { view.clear() }
             if let store { Task { await store.closeIfLocked() } }
@@ -338,24 +336,12 @@ final class PrivacyLock {
             access.activate(master)
             try await store?.resume()
             let replacingPage = entering && review != nil && notebook != nil && store != nil
-            if replacingPage, let store, let notebook, let target = review {
-                try await notebook.commitBeforeReview()
-                // The last private page may still be mounted behind the curtain.
-                // Replace it before revealing the new destination, including when
-                // the user wrote on an already sealed day.
-                if notebook.page != nil { notebook.close() }
-                if let notice = try await store.receiveWriting() { notebook.notice = notice }
-                try await notebook.refresh()
+            if replacingPage, let notebook, let target = review {
+                let consumed = try await notebook.prepareReview(target) { try self.validate(ticket) }
                 try validate(ticket)
-                if let item = target.destination(in: notebook.days) {
-                    do { try await notebook.read(item.day, containing: item.passage) }
-                    catch {
-                        try validate(ticket)
-                        if notebook.notice == nil { notebook.notice = error.localizedDescription }
-                    }
-                    try validate(ticket)
-                    review = nil
-                }
+                if consumed { review = nil }
+            } else {
+                await notebook?.restoreSkyHistory()
             }
             try validate(ticket)
             if status == .locked && mounted && !replacingPage {
@@ -753,6 +739,7 @@ final class PrivacyLock {
         if let retired { await faceKeys.remove(retired) }
         do {
             try await store?.resume()
+            await notebook?.restoreSkyHistory()
             open()
         } catch {
             mounted = false

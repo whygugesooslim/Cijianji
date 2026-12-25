@@ -66,6 +66,15 @@ final class ReaderTurnTests: XCTestCase {
         try await book.load()
         let middle = try XCTUnwrap(Day("2026-06-14"))
         try await book.read(middle)
+        weak var released: ReaderTurn?
+        do {
+            let leaving = ReaderTurn()
+            leaving.begin(book, day: middle, width: 400)
+            leaving.move(-55)
+            leaving.end(velocity: 0, cancelled: true)
+            released = leaving
+        }
+        XCTAssertNil(released, "离开页面后回弹计时器不应持有阅读页")
         let turn = ReaderTurn()
         defer { turn.reset(); book.close() }
         func begin() {

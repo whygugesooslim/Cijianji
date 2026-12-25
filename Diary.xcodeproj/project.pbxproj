@@ -1,8 +1,9 @@
 // !$*UTF8*$!
 {
 	archiveVersion = 1;
-	classes = {};
-	objectVersion = 77;
+	classes = {
+	};
+	objectVersion = 71;
 	objects = {
 		DA7A00000000000000000400 /* SQLCipher.swift */ = {
 			isa = XCRemoteSwiftPackageReference;
@@ -21,88 +22,8 @@
 			productName = SQLCipher;
 		};
 		DA7A00000000000000000412 /* SQLCipher in Frameworks */ = {isa = PBXBuildFile; productRef = DA7A00000000000000000402 /* SQLCipher */; };
-		DA7A00000000000000000001 = {
-			isa = PBXProject;
-			attributes = {BuildIndependentTargetsInParallel = 1; LastSwiftUpdateCheck = 2630; LastUpgradeCheck = 2630; TargetAttributes = { DA7A00000000000000000011 = {CreatedOnToolsVersion = 26.3; }; DA7A00000000000000000012 = {CreatedOnToolsVersion = 26.3; TestTargetID = DA7A00000000000000000011;}; DA7A00000000000000000013 = {CreatedOnToolsVersion = 26.3; TestTargetID = DA7A00000000000000000011;}; }; };
-			buildConfigurationList = DA7A00000000000000000100;
-			compatibilityVersion = "Xcode 16.0";
-			developmentRegion = "zh-Hans";
-			hasScannedForEncodings = 0;
-			knownRegions = ("zh-Hans",en,Base,);
-			mainGroup = DA7A00000000000000000002;
-			minimizedProjectReferenceProxies = 1;
-			preferredProjectObjectVersion = 77;
-			productRefGroup = DA7A00000000000000000003;
-			projectDirPath = "";
-			packageReferences = (DA7A00000000000000000400,);
-			projectRoot = "";
-			targets = (DA7A00000000000000000011, DA7A00000000000000000012, DA7A00000000000000000013,);
-		};
-		DA7A00000000000000000002 = {
-			isa = PBXGroup;
-			children = (DA7A00000000000000000021, DA7A00000000000000000022, DA7A00000000000000000023, DA7A00000000000000001999, DA7A00000000000000000004, DA7A00000000000000000005, DA7A00000000000000000003,);
-			sourceTree = "<group>";
-		};
-		DA7A00000000000000000003 = {
-			isa = PBXGroup;
-			children = (DA7A00000000000000000031, DA7A00000000000000000032, DA7A00000000000000000033,);
-			name = Products;
-			sourceTree = "<group>";
-		};
-		DA7A00000000000000000004 = {
-			isa = PBXFileSystemSynchronizedRootGroup;
-			path = Config;
-			sourceTree = "<group>";
-		};
-		DA7A00000000000000000005 = {
-			isa = PBXFileReference;
-			lastKnownFileType = net.daringfireball.markdown;
-			path = "README.md";
-			sourceTree = "<group>";
-		};
-		DA7A00000000000000000006 = {
-			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
-			additionalCompilerFlagsByRelativePath = { "Sky/SkyDaylight.c" = "-O3"; "Sky/SkyMarks.c" = "-O3"; "Sky/SkyPaint.c" = "-O3"; };
-			target = DA7A00000000000000000011;
-		};
-		DA7A00000000000000000011 = {
-			isa = PBXNativeTarget;
-			buildConfigurationList = DA7A00000000000000000101;
-			buildPhases = (DA7A00000000000000000041, DA7A00000000000000000051, DA7A00000000000000000061,);
-			buildRules = ();
-			dependencies = ();
-			fileSystemSynchronizedGroups = (DA7A00000000000000000021,);
-			name = Diary;
-			packageProductDependencies = (DA7A00000000000000000401,);
-			productName = Diary;
-			productReference = DA7A00000000000000000031;
-			productType = "com.apple.product-type.application";
-		};
-		DA7A00000000000000000021 = {
-			isa = PBXFileSystemSynchronizedRootGroup;
-			exceptions = (DA7A00000000000000000006,);
-			path = Diary;
-			sourceTree = "<group>";
-		};
-		DA7A00000000000000000031 = {
-			isa = PBXFileReference;
-			explicitFileType = wrapper.application;
-			includeInIndex = 0;
-			path = Diary.app;
-			sourceTree = BUILT_PRODUCTS_DIR;
-		};
-		DA7A00000000000000000041 = {
-			isa = PBXSourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = ();
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		DA7A00000000000000000051 = {
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = (DA7A00000000000000000411,);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
+
+/* Begin PBXBuildFile section */
 		DA7A00000000000000003000 /* ArcCloud.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002000 /* ArcCloud.jpg */; };
 		DA7A00000000000000003001 /* ArcCloudTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002001 /* ArcCloudTile.jpg */; };
 		DA7A00000000000000003002 /* ArcCrystal.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002002 /* ArcCrystal.jpg */; };
@@ -120,6 +41,30 @@
 		DA7A00000000000000003014 /* ArcWater.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002014 /* ArcWater.jpg */; };
 		DA7A00000000000000003015 /* ArcWater.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002015 /* ArcWater.mp4 */; };
 		DA7A00000000000000003016 /* ArcWaterTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002016 /* ArcWaterTile.jpg */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		DA7A00000000000000000082 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = DA7A00000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = DA7A00000000000000000011;
+			remoteInfo = Diary;
+		};
+		DA7A00000000000000000083 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = DA7A00000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = DA7A00000000000000000011;
+			remoteInfo = Diary;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		DA7A00000000000000000005 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "README.md"; sourceTree = "<group>"; };
+		DA7A00000000000000000031 /* Diary.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Diary.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		DA7A00000000000000000032 /* DiaryTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = DiaryTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		DA7A00000000000000000033 /* DiaryUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = DiaryUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		DA7A00000000000000002000 /* ArcCloud.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcCloud.jpg; sourceTree = "<group>"; };
 		DA7A00000000000000002001 /* ArcCloudTile.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcCloudTile.jpg; sourceTree = "<group>"; };
 		DA7A00000000000000002002 /* ArcCrystal.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcCrystal.jpg; sourceTree = "<group>"; };
@@ -137,7 +82,75 @@
 		DA7A00000000000000002014 /* ArcWater.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcWater.jpg; sourceTree = "<group>"; };
 		DA7A00000000000000002015 /* ArcWater.mp4 */ = {isa = PBXFileReference; lastKnownFileType = video.mp4; path = ArcWater.mp4; sourceTree = "<group>"; };
 		DA7A00000000000000002016 /* ArcWaterTile.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ArcWaterTile.jpg; sourceTree = "<group>"; };
-		DA7A00000000000000001999 = {
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		DA7A00000000000000000006 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			additionalCompilerFlagsByRelativePath = {
+				Sky/SkyDaylight.c = "-O3";
+				Sky/SkyEmblems.c = "-O3";
+				Sky/SkyMarks.c = "-O3";
+				Sky/SkyPaint.c = "-O3";
+			};
+			target = DA7A00000000000000000011 /* Diary */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		DA7A00000000000000000004 /* Config */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = Config; sourceTree = "<group>"; };
+		DA7A00000000000000000021 /* Diary */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (DA7A00000000000000000006 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); path = Diary; sourceTree = "<group>"; };
+		DA7A00000000000000000022 /* Tests */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = Tests; sourceTree = "<group>"; };
+		DA7A00000000000000000023 /* UITests */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = UITests; sourceTree = "<group>"; };
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		DA7A00000000000000000051 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (DA7A00000000000000000411,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DA7A00000000000000000052 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (DA7A00000000000000000412,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DA7A00000000000000000053 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		DA7A00000000000000000002 = {
+			isa = PBXGroup;
+			children = (
+				DA7A00000000000000000021 /* Diary */,
+				DA7A00000000000000000022 /* Tests */,
+				DA7A00000000000000000023 /* UITests */,
+				DA7A00000000000000001999 /* Scenery */,
+				DA7A00000000000000000004 /* Config */,
+				DA7A00000000000000000005 /* README.md */,
+				DA7A00000000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		DA7A00000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				DA7A00000000000000000031 /* Diary.app */,
+				DA7A00000000000000000032 /* DiaryTests.xctest */,
+				DA7A00000000000000000033 /* DiaryUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		DA7A00000000000000001999 /* Scenery */ = {
 			isa = PBXGroup;
 			children = (
 				DA7A00000000000000002000 /* ArcCloud.jpg */,
@@ -162,7 +175,123 @@
 			path = .build/Diary/Scenery;
 			sourceTree = SOURCE_ROOT;
 		};
-		DA7A00000000000000000061 = {
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		DA7A00000000000000000011 /* Diary */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = DA7A00000000000000000101 /* Build configuration list for PBXNativeTarget "Diary" */;
+			buildPhases = (
+				DA7A00000000000000000041 /* Sources */,
+				DA7A00000000000000000051 /* Frameworks */,
+				DA7A00000000000000000061 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				DA7A00000000000000000021 /* Diary */,
+			);
+			name = Diary;
+			packageProductDependencies = (DA7A00000000000000000401,);
+			productName = Diary;
+			productReference = DA7A00000000000000000031 /* Diary.app */;
+			productType = "com.apple.product-type.application";
+		};
+		DA7A00000000000000000012 /* DiaryTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = DA7A00000000000000000102 /* Build configuration list for PBXNativeTarget "DiaryTests" */;
+			buildPhases = (
+				DA7A00000000000000000042 /* Sources */,
+				DA7A00000000000000000052 /* Frameworks */,
+				DA7A00000000000000000062 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				DA7A00000000000000000072 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				DA7A00000000000000000022 /* Tests */,
+			);
+			name = DiaryTests;
+			packageProductDependencies = (DA7A00000000000000000402,);
+			productName = DiaryTests;
+			productReference = DA7A00000000000000000032 /* DiaryTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		DA7A00000000000000000013 /* DiaryUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = DA7A00000000000000000103 /* Build configuration list for PBXNativeTarget "DiaryUITests" */;
+			buildPhases = (
+				DA7A00000000000000000043 /* Sources */,
+				DA7A00000000000000000053 /* Frameworks */,
+				DA7A00000000000000000063 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				DA7A00000000000000000073 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				DA7A00000000000000000023 /* UITests */,
+			);
+			name = DiaryUITests;
+			packageProductDependencies = (
+			);
+			productName = DiaryUITests;
+			productReference = DA7A00000000000000000033 /* DiaryUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		DA7A00000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2630;
+				LastUpgradeCheck = 2630;
+				TargetAttributes = {
+					DA7A00000000000000000011 = {
+						CreatedOnToolsVersion = 26.3;
+					};
+					DA7A00000000000000000012 = {
+						CreatedOnToolsVersion = 26.3;
+						TestTargetID = DA7A00000000000000000011;
+					};
+					DA7A00000000000000000013 = {
+						CreatedOnToolsVersion = 26.3;
+						TestTargetID = DA7A00000000000000000011;
+					};
+				};
+			};
+			buildConfigurationList = DA7A00000000000000000100 /* Build configuration list for PBXProject "Diary" */;
+			compatibilityVersion = "Xcode 16.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				"zh-Hans",
+				en,
+				Base,
+			);
+			mainGroup = DA7A00000000000000000002;
+			minimizedProjectReferenceProxies = 1;
+			productRefGroup = DA7A00000000000000000003 /* Products */;
+			projectDirPath = "";
+			packageReferences = (DA7A00000000000000000400,);
+			projectRoot = "";
+			targets = (
+				DA7A00000000000000000011 /* Diary */,
+				DA7A00000000000000000012 /* DiaryTests */,
+				DA7A00000000000000000013 /* DiaryUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		DA7A00000000000000000061 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -186,300 +315,286 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		DA7A00000000000000000012 = {
-			isa = PBXNativeTarget;
-			buildConfigurationList = DA7A00000000000000000102;
-			buildPhases = (DA7A00000000000000000042, DA7A00000000000000000052, DA7A00000000000000000062,);
-			buildRules = ();
-			dependencies = (DA7A00000000000000000072,);
-			fileSystemSynchronizedGroups = (DA7A00000000000000000022,);
-			name = DiaryTests;
-			packageProductDependencies = (DA7A00000000000000000402,);
-			productName = DiaryTests;
-			productReference = DA7A00000000000000000032;
-			productType = "com.apple.product-type.bundle.unit-test";
-		};
-		DA7A00000000000000000022 = {
-			isa = PBXFileSystemSynchronizedRootGroup;
-			path = Tests;
-			sourceTree = "<group>";
-		};
-		DA7A00000000000000000032 = {
-			isa = PBXFileReference;
-			explicitFileType = wrapper.cfbundle;
-			includeInIndex = 0;
-			path = DiaryTests.xctest;
-			sourceTree = BUILT_PRODUCTS_DIR;
-		};
-		DA7A00000000000000000042 = {
-			isa = PBXSourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = ();
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		DA7A00000000000000000052 = {
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = (DA7A00000000000000000412,);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		DA7A00000000000000000062 = {
+		DA7A00000000000000000062 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		DA7A00000000000000000072 = {
-			isa = PBXTargetDependency;
-			target = DA7A00000000000000000011;
-			targetProxy = DA7A00000000000000000082;
-		};
-		DA7A00000000000000000082 = {
-			isa = PBXContainerItemProxy;
-			containerPortal = DA7A00000000000000000001;
-			proxyType = 1;
-			remoteGlobalIDString = DA7A00000000000000000011;
-			remoteInfo = Diary;
-		};
-		DA7A00000000000000000013 = {
-			isa = PBXNativeTarget;
-			buildConfigurationList = DA7A00000000000000000103;
-			buildPhases = (DA7A00000000000000000043, DA7A00000000000000000053, DA7A00000000000000000063,);
-			buildRules = ();
-			dependencies = (DA7A00000000000000000073,);
-			fileSystemSynchronizedGroups = (DA7A00000000000000000023,);
-			name = DiaryUITests;
-			packageProductDependencies = ();
-			productName = DiaryUITests;
-			productReference = DA7A00000000000000000033;
-			productType = "com.apple.product-type.bundle.ui-testing";
-		};
-		DA7A00000000000000000023 = {
-			isa = PBXFileSystemSynchronizedRootGroup;
-			path = UITests;
-			sourceTree = "<group>";
-		};
-		DA7A00000000000000000033 = {
-			isa = PBXFileReference;
-			explicitFileType = wrapper.cfbundle;
-			includeInIndex = 0;
-			path = DiaryUITests.xctest;
-			sourceTree = BUILT_PRODUCTS_DIR;
-		};
-		DA7A00000000000000000043 = {
-			isa = PBXSourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = ();
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		DA7A00000000000000000053 = {
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = ();
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		DA7A00000000000000000063 = {
+		DA7A00000000000000000063 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		DA7A00000000000000000073 = {
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		DA7A00000000000000000041 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DA7A00000000000000000042 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DA7A00000000000000000043 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		DA7A00000000000000000072 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
-			target = DA7A00000000000000000011;
-			targetProxy = DA7A00000000000000000083;
+			target = DA7A00000000000000000011 /* Diary */;
+			targetProxy = DA7A00000000000000000082 /* PBXContainerItemProxy */;
 		};
-		DA7A00000000000000000083 = {
-			isa = PBXContainerItemProxy;
-			containerPortal = DA7A00000000000000000001;
-			proxyType = 1;
-			remoteGlobalIDString = DA7A00000000000000000011;
-			remoteInfo = Diary;
+		DA7A00000000000000000073 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = DA7A00000000000000000011 /* Diary */;
+			targetProxy = DA7A00000000000000000083 /* PBXContainerItemProxy */;
 		};
-		DA7A00000000000000000100 = {
-			isa = XCConfigurationList;
-			buildConfigurations = (DA7A00000000000000000110, DA7A00000000000000000120,);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		};
-		DA7A00000000000000000110 = {
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		DA7A00000000000000000110 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = DA7A00000000000000000004 /* Config */;
+			baseConfigurationReferenceRelativePath = Diary.xcconfig;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ENABLE_MODULES = YES;
 				CLANG_ENABLE_OBJC_ARC = YES;
-				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN_EMPTY_BODY = YES;
 				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_OPTIMIZATION_LEVEL = 0;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				GCC_C_LANGUAGE_STANDARD = gnu17;
-				ENABLE_STRICT_OBJC_MSGSEND = YES;
-				ENABLE_USER_SCRIPT_SANDBOXING = YES;
-				DEBUG_INFORMATION_FORMAT = dwarf;
-				ENABLE_TESTABILITY = YES;
-				GCC_OPTIMIZATION_LEVEL = 0;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
-				OTHER_SWIFT_FLAGS = ("$(inherited)", "-Xcc", "-DSQLITE_HAS_CODEC",);
-				SWIFT_VERSION = 6.0;
-				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
-				SWIFT_COMPILATION_MODE = singlefile;
-				SWIFT_STRICT_CONCURRENCY = complete;
-				TARGETED_DEVICE_FAMILY = 1;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
-				DIARY_BUNDLE_ID = com.example.Cijianji;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_COMPILATION_MODE = singlefile;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				OTHER_SWIFT_FLAGS = ("$(inherited)", "-Xcc", "-DSQLITE_HAS_CODEC",);
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Debug;
 		};
-		DA7A00000000000000000120 = {
+		DA7A00000000000000000111 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 47;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Config/Diary.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.14.7;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_OBJC_BRIDGING_HEADER = Diary/Sky/SkyBridge.h;
+			};
+			name = Debug;
+		};
+		DA7A00000000000000000112 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 47;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.14.7;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Diary.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Diary";
+			};
+			name = Debug;
+		};
+		DA7A00000000000000000113 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 47;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.14.7;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).uitests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				TEST_TARGET_NAME = Diary;
+			};
+			name = Debug;
+		};
+		DA7A00000000000000000120 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = DA7A00000000000000000004 /* Config */;
+			baseConfigurationReferenceRelativePath = Diary.xcconfig;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ENABLE_MODULES = YES;
 				CLANG_ENABLE_OBJC_ARC = YES;
-				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN_EMPTY_BODY = YES;
 				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_OPTIMIZATION_LEVEL = s;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				GCC_C_LANGUAGE_STANDARD = gnu17;
-				ENABLE_STRICT_OBJC_MSGSEND = YES;
-				ENABLE_USER_SCRIPT_SANDBOXING = YES;
-				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
-				ENABLE_TESTABILITY = NO;
-				GCC_OPTIMIZATION_LEVEL = s;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				ONLY_ACTIVE_ARCH = NO;
 				SDKROOT = iphoneos;
-				OTHER_SWIFT_FLAGS = ("$(inherited)", "-Xcc", "-DSQLITE_HAS_CODEC",);
-				SWIFT_VERSION = 6.0;
-				SWIFT_OPTIMIZATION_LEVEL = "-O";
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
-				SWIFT_COMPILATION_MODE = wholemodule;
-				SWIFT_STRICT_CONCURRENCY = complete;
-				TARGETED_DEVICE_FAMILY = 1;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
-				DIARY_BUNDLE_ID = com.example.Cijianji;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				OTHER_SWIFT_FLAGS = ("$(inherited)", "-Xcc", "-DSQLITE_HAS_CODEC",);
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;
 		};
-		DA7A00000000000000000101 = {
-			isa = XCConfigurationList;
-			buildConfigurations = (DA7A00000000000000000111, DA7A00000000000000000121,);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		};
-		DA7A00000000000000000111 = {
+		DA7A00000000000000000121 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				PRODUCT_NAME = "$(TARGET_NAME)";
-				CODE_SIGN_STYLE = Automatic;
-				GENERATE_INFOPLIST_FILE = NO;
-				CURRENT_PROJECT_VERSION = 46;
-				MARKETING_VERSION = 1.14.6;
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID)";
-				SWIFT_OBJC_BRIDGING_HEADER = "Diary/Sky/SkyBridge.h";
-				INFOPLIST_FILE = Config/Diary.plist;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-			};
-			name = Debug;
-		};
-		DA7A00000000000000000121 = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				PRODUCT_NAME = "$(TARGET_NAME)";
 				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 47;
 				GENERATE_INFOPLIST_FILE = NO;
-				CURRENT_PROJECT_VERSION = 46;
-				MARKETING_VERSION = 1.14.6;
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID)";
-				SWIFT_OBJC_BRIDGING_HEADER = "Diary/Sky/SkyBridge.h";
 				INFOPLIST_FILE = Config/Diary.plist;
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.14.7;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_OBJC_BRIDGING_HEADER = Diary/Sky/SkyBridge.h;
 			};
 			name = Release;
 		};
-		DA7A00000000000000000102 = {
+		DA7A00000000000000000122 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 47;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.14.7;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Diary.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Diary";
+			};
+			name = Release;
+		};
+		DA7A00000000000000000123 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 47;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.14.7;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).uitests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				TEST_TARGET_NAME = Diary;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		DA7A00000000000000000100 /* Build configuration list for PBXProject "Diary" */ = {
 			isa = XCConfigurationList;
-			buildConfigurations = (DA7A00000000000000000112, DA7A00000000000000000122,);
+			buildConfigurations = (
+				DA7A00000000000000000110 /* Debug */,
+				DA7A00000000000000000120 /* Release */,
+			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		DA7A00000000000000000112 = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				PRODUCT_NAME = "$(TARGET_NAME)";
-				CODE_SIGN_STYLE = Automatic;
-				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 46;
-				MARKETING_VERSION = 1.14.6;
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).tests";
-				BUNDLE_LOADER = "$(TEST_HOST)";
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Diary.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Diary";
-				SKIP_INSTALL = YES;
-			};
-			name = Debug;
-		};
-		DA7A00000000000000000122 = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				PRODUCT_NAME = "$(TARGET_NAME)";
-				CODE_SIGN_STYLE = Automatic;
-				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 46;
-				MARKETING_VERSION = 1.14.6;
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).tests";
-				BUNDLE_LOADER = "$(TEST_HOST)";
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Diary.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Diary";
-				SKIP_INSTALL = YES;
-			};
-			name = Release;
-		};
-		DA7A00000000000000000103 = {
+		DA7A00000000000000000101 /* Build configuration list for PBXNativeTarget "Diary" */ = {
 			isa = XCConfigurationList;
-			buildConfigurations = (DA7A00000000000000000113, DA7A00000000000000000123,);
+			buildConfigurations = (
+				DA7A00000000000000000111 /* Debug */,
+				DA7A00000000000000000121 /* Release */,
+			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		DA7A00000000000000000113 = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				PRODUCT_NAME = "$(TARGET_NAME)";
-				CODE_SIGN_STYLE = Automatic;
-				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 46;
-				MARKETING_VERSION = 1.14.6;
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).uitests";
-				TEST_TARGET_NAME = Diary;
-				SKIP_INSTALL = YES;
-			};
-			name = Debug;
+		DA7A00000000000000000102 /* Build configuration list for PBXNativeTarget "DiaryTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				DA7A00000000000000000112 /* Debug */,
+				DA7A00000000000000000122 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
 		};
-		DA7A00000000000000000123 = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				PRODUCT_NAME = "$(TARGET_NAME)";
-				CODE_SIGN_STYLE = Automatic;
-				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 46;
-				MARKETING_VERSION = 1.14.6;
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = "$(DIARY_BUNDLE_ID).uitests";
-				TEST_TARGET_NAME = Diary;
-				SKIP_INSTALL = YES;
-			};
-			name = Release;
+		DA7A00000000000000000103 /* Build configuration list for PBXNativeTarget "DiaryUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				DA7A00000000000000000113 /* Debug */,
+				DA7A00000000000000000123 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
 		};
+/* End XCConfigurationList section */
 	};
-	rootObject = DA7A00000000000000000001;
+	rootObject = DA7A00000000000000000001 /* Project object */;
 }

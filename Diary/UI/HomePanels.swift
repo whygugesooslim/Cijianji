@@ -487,6 +487,9 @@ private struct SettingsPanel: View {
                         LabeledContent("文件夹同步", value: book.sync.enabled ? "已开启" : "关闭")
                     }
                     .accessibilityIdentifier("settings.folder")
+                    .task {
+                        if !measuring { await book.sync.prepareKeyOptions() }
+                    }
                     NavigationLink("加密备份与恢复", value: Destination.backup)
                         .accessibilityIdentifier("settings.backup")
                     NavigationLink("导出日记", value: Destination.export)

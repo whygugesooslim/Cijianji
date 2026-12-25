@@ -75,7 +75,6 @@ extension SkyRenderer {
         private let theme: SkyTheme
         private let form: Form
         private let angle, phase: CGFloat
-        private let riverKey: UInt64?
         private var touch: CGFloat = 0
         private var guideLight: CGFloat = 0
         private var radiance: CGFloat = 0
@@ -84,7 +83,6 @@ extension SkyRenderer {
         init(art: SkyArt, paint: SkyBeaconPaint, entry: SkyTimeline.Entry) {
             self.paint = paint
             let index = paint.rank
-            riverKey = art.theme.isRiver ? entry.lightKey(seed: art.seed) : nil
             glint = art.theme.isRiver || art.theme == .whiteNebula ? CAGradientLayer() : nil
             theme = art.theme
             phase = SkyFrame.phase(index)
@@ -208,7 +206,7 @@ extension SkyRenderer {
                 return (max(touch, illuminate(f, visible: visible, dt: dt)), 0, 0, 0)
             }
             // A remembered pearl keeps its face lit. Its edge still answers a passing finger.
-            let held = riverKey.map(SkyCache.brightRiverDays.contains) ?? false
+            let held = theme.isRiver && f.riverLights.contains(f.timeline.entries[spot.index].civil)
             let hover = held ? Self.focusedEdge : max(touch, f.dragging ? 0 : Self.focusedEdge * f.innerLight)
             let peak = max(hover / Self.focusedEdge, guideLight * 0.50)
             let accent = theme.isRiver ? touch / Self.focusedEdge : 0

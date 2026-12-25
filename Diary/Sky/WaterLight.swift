@@ -39,18 +39,14 @@ final class WaterLight: @unchecked Sendable {
     private let prism: MTLTexture
     #if os(iOS)
     var cost: Int { waves.skyBytes + prism.skyBytes }
+    private static let program = SkyProgram<(MTLRenderPipelineState, MTLRenderPipelineState)>()
     #endif
     private let surface: MTLRenderPipelineState
     private let finish: MTLRenderPipelineState
 
     private enum Failure: Error { case device, texture }
 
-    init() throws {
-        guard let gpu = MTLCreateSystemDefaultDevice(), let commands = gpu.makeCommandQueue() else {
-            throw Failure.device
-        }
-        device = gpu
-        queue = commands
+    private static func compile(_ gpu: MTLDevice) throws -> (MTLRenderPipelineState, MTLRenderPipelineState) {
         #if os(macOS)
         // Only the build-time renderer makes a six-second loop. On iPhone
         // the live river continues with absolute time and the user's seed.
@@ -66,14 +62,23 @@ final class WaterLight: @unchecked Sendable {
             descriptor.colorAttachments[0].pixelFormat = format
             return try gpu.makeRenderPipelineState(descriptor: descriptor)
         }
-        surface = try pipeline("water", .rgba8Unorm)
-        finish = try pipeline("sun", .bgra8Unorm)
+        return try (pipeline("water", .rgba8Unorm), pipeline("sun", .bgra8Unorm))
+    }
+
+    init() throws {
+        guard let gpu = MTLCreateSystemDefaultDevice(), let commands = gpu.makeCommandQueue() else {
+            throw Failure.device
+        }
+        device = gpu
+        queue = commands
         #if os(macOS)
+        (surface, finish) = try Self.compile(gpu)
         var cuts = [UInt8](repeating: 0, count: 1728 * 4608 * 4)
         arc_prism(&cuts)
         guard let texture = Self.upload(gpu, 1728, 4608, cuts) else { throw Failure.texture }
         prism = texture
         #else
+        (surface, finish) = try Self.program.load(on: gpu) { try Self.compile(gpu) }
         func read(_ file: String) throws -> MTLTexture {
             guard let source = Daylight.image(file), let decoded = Daylight.decode(source), let data = decoded.data,
                   let texture = Self.upload(gpu, source.width, source.height, data)

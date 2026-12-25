@@ -290,7 +290,8 @@ struct JournalTypography: Hashable {
     // so UIKit reads the stored points even for RTF written on a Mac.
     nonisolated static func legacyText(_ block: DiaryBlock) -> NSAttributedString? {
         let scale = NSTextScalingType.standard.rawValue
-        guard block.styles == nil, let data = block.legacyRTF,
+        // Same import budget as the portable reader. Keep oversized originals intact.
+        guard block.styles == nil, let data = block.legacyRTF, data.count <= 4 * 1024 * 1024,
               let rich = try? NSAttributedString(data: data,
                     options: [.documentType: NSAttributedString.DocumentType.rtf,
                               .sourceTextScaling: scale, .targetTextScaling: scale], documentAttributes: nil),

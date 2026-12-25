@@ -7,6 +7,8 @@ private actor MemorySecrets: SyncSecrets {
     private var keys = [String: SyncCipher]()
     func load(_ folderID: String) -> SyncCipher? { keys[folderID] }
     func save(_ cipher: SyncCipher) { keys[cipher.folderID] = cipher }
+    func savedFolders() -> Set<String> { Set(keys.keys) }
+    func remove(_ folderID: String) { keys[folderID] = nil }
 }
 
 @MainActor
@@ -161,6 +163,36 @@ final class FolderSyncTests: XCTestCase {
         try await run(newcomer)
         let final = try await c.entry(updated.day)
         XCTAssertEqual(final, changed)
+    }
+
+    func testTidyOnlyRetiresOldRecognizablePartials() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let writer = try JournalStore(folder: root.appending(path: "手机"))
+        let source = FolderSync(store: writer, keys: MemorySecrets())
+        let key = try await create(dir, using: source)
+        let vault = try await FolderVault.open(XCTUnwrap(source.link))
+        try await Sample.write(writer, [Sample.note("留在原处")])
+        try await run(source)
+        let page = try await vault.inventory().pages
+        let original = dir.appending(path: "page-" + (try XCTUnwrap(page.first)) + ".cij")
+        func hidden() -> URL { dir.appending(path: ".\(UUID().uuidString).partial") }
+        let copy = hidden(), media = hidden(), foreign = hidden(), directory = hidden(), link = hidden()
+        try fm.copyItem(at: original, to: copy)
+        try FileFrames.magic.write(to: media)
+        try Data("bplist00".utf8).write(to: foreign)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        try fm.createSymbolicLink(at: link, withDestinationURL: original)
+        let request = FolderCleanup(archive: nil)
+        _ = try await writer.tidy(vault, cipher: key, request: request)
+        XCTAssertTrue(fm.fileExists(atPath: copy.path))
+        XCTAssertTrue(fm.fileExists(atPath: media.path))
+        _ = try await writer.tidy(vault, cipher: key, request: FolderCleanup(archive: nil),
+                                  at: .now.addingTimeInterval(31 * 86_400))
+        XCTAssertFalse(fm.fileExists(atPath: copy.path))
+        XCTAssertFalse(fm.fileExists(atPath: media.path))
+        for url in [foreign, original, directory, link] { XCTAssertTrue(fm.fileExists(atPath: url.path)) }
     }
 
     func testManualCleanupResumesAndOfflineReplicaKeepsItsEdits() async throws {
@@ -505,6 +537,29 @@ final class FolderSyncTests: XCTestCase {
         XCTAssertTrue(try fm.contentsOfDirectory(atPath: dir.path).contains { $0.hasPrefix("page-") })
     }
 
+    func testKeychainForgetsOnlyTheRequestedFolderAndAllowsRetry() async throws {
+        let keys = SyncKeychain()
+        let a = SyncCipher(folderID: UUID().uuidString)
+        let b = SyncCipher(folderID: UUID().uuidString)
+        do {
+            try await keys.save(a)
+            try await keys.save(b)
+            let saved = try await keys.savedFolders()
+            XCTAssertTrue(saved.isSuperset(of: [a.folderID, b.folderID]))
+            try await keys.remove(a.folderID)
+            try await keys.remove(a.folderID)
+            let removed = try await keys.load(a.folderID)
+            let retained = try await keys.load(b.folderID)
+            XCTAssertNil(removed)
+            XCTAssertEqual(retained?.groups, b.groups)
+            try await keys.remove(b.folderID)
+        } catch {
+            try? await keys.remove(a.folderID)
+            try? await keys.remove(b.folderID)
+            throw error
+        }
+    }
+
     func testPairingReopenMergeAndStopWithoutChangingTheOriginals() async throws {
         let root = Sample.root()
         defer { try? fm.removeItem(at: root) }
@@ -599,6 +654,25 @@ final class FolderSyncTests: XCTestCase {
         try await run(second)
         let days = try await b.days()
         XCTAssertEqual(days.count, 2)
+        await again.forget([secret.folderID])
+        let activeKey = await keys.load(secret.folderID)
+        XCTAssertNotNil(activeKey)
+        await again.stop()
+        let confirmed = again.savedFolders
+        XCTAssertEqual(confirmed, [secret.folderID])
+        let otherFolder = SyncCipher(folderID: UUID().uuidString)
+        await keys.save(otherFolder)
+        await again.forget(confirmed)
+        await again.forget(confirmed)
+        let remaining = await keys.savedFolders()
+        XCTAssertEqual(remaining, [otherFolder.folderID])
+        await again.prepareKeyOptions()
+        XCTAssertEqual(again.savedFolders, remaining)
+        await again.select(dir)
+        let rejoin = try XCTUnwrap(again.pairing)
+        XCTAssertFalse(rejoin.returning)
+        try await again.confirm(rejoin, input: secret.groups.joined())
+        for file in files { XCTAssertEqual(try reopened.media.load(file), bytes) }
     }
 
     func testCaptionEditRepairsMissingOriginalAndLatePageCannotUndoIt() async throws {

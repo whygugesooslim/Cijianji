@@ -16,14 +16,21 @@ final class VaultSession: Sendable {
     // A temporary plaintext recovery session must be revoked together with
     // the authenticated session that authorized it.
     private let authorization: VaultSession?
+    private let authorizationID: UUID?
+
+    private var revoked: Bool {
+        guard let authorization else { return false }
+        return authorizationID == nil || authorization.openID != authorizationID
+    }
 
     init(_ key: SymmetricKey? = nil, authorizedBy authorization: VaultSession? = nil) {
         self.authorization = authorization
+        authorizationID = authorization?.openID
         state = Mutex(.open(key))
     }
 
     func read() throws -> SymmetricKey? {
-        guard authorization?.locked != true else { throw JournalFailure.busy }
+        guard !revoked else { throw JournalFailure.busy }
         return try state.withLock {
             guard case let .open(key, _) = $0 else { throw JournalFailure.storage("请先解锁此间集。") }
             return key
@@ -51,7 +58,7 @@ final class VaultSession: Sendable {
     // Reopening even the same library with the same key starts a new lifetime.
     // A delayed read can check it without keeping any key material alive.
     var openID: UUID? {
-        if authorization?.locked == true { return nil }
+        if revoked { return nil }
         return state.withLock {
             if case let .open(_, id) = $0 { return id }
             return nil

@@ -7,6 +7,20 @@ final class SearchTests: XCTestCase {
         String(hit.excerpt.enumerated().compactMap { hit.highlighted.contains($0.offset) ? $0.element : nil })
     }
 
+    func testHighlightsKeepCharacterOffsetsAcrossLineEndings() throws {
+        for end in ["\n", "\r\n", "\r", "\u{2028}"] {
+            let text = "前🪶" + end + "京与都" + end + "命中"
+            for term in ["命中", "京 都", "京都"] {
+                var day = SearchDay(key: "2026-12-01", query: JournalQuery(term), media: .all,
+                                    ordinary: 0, additional: 0)
+                try day.consider(text, part: 0, late: false, simple: false)
+                let hit = try XCTUnwrap(day.result())
+                XCTAssertFalse(hit.excerpt.contains(where: \.isNewline))
+                XCTAssertEqual(marked(hit), term == "命中" ? term : "京都")
+            }
+        }
+    }
+
     func testYearSpellingAndMultilingualPrefiltersKeepOriginalHits() throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }

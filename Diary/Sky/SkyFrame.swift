@@ -22,6 +22,7 @@ struct SkyFrame {
     var touched: Int?
     let swipe: CGFloat
     var finger: CGPoint?
+    var riverLights = Set<Day>()
     var dustPhase: CGFloat = 0
     var innerLight: CGFloat = 0
     var constrained = false

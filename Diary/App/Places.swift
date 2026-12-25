@@ -11,9 +11,12 @@ final class Places: NSObject, CLLocationManagerDelegate {
     private struct NearbyRequest {
         let id: UUID
         let waiter: CheckedContinuation<[NearbyPlace]?, Never>
+        let timeout: Task<Void, Never>
         var search: MKLocalSearch?
     }
     private var nearbyRequest: NearbyRequest?
+
+    isolated deinit { cancelNearby() }
 
     override init() {
         super.init()
@@ -91,7 +94,13 @@ final class Places: NSObject, CLLocationManagerDelegate {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { waiter in
                 guard !Task.isCancelled else { waiter.resume(returning: nil); return }
-                nearbyRequest = NearbyRequest(id: id, waiter: waiter)
+                // A missing location or map callback must not strand the waiter.
+                let timeout = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                    guard self?.nearbyRequest?.id == id else { return }
+                    self?.cancelNearby()
+                }
+                nearbyRequest = NearbyRequest(id: id, waiter: waiter, timeout: timeout)
                 if let last, abs(last.timestamp.timeIntervalSinceNow) < 90 {
                     search(at: last, id: id)
                 } else {
@@ -122,6 +131,7 @@ final class Places: NSObject, CLLocationManagerDelegate {
     private func finishNearby(_ places: [NearbyPlace]?) {
         guard let pending = nearbyRequest else { return }
         nearbyRequest = nil
+        pending.timeout.cancel()
         if places == nil {
             pending.search?.cancel()
             // A first-stroke city request may still need the same one-shot fix.

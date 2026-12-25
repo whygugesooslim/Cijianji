@@ -1,5 +1,21 @@
 import UIKit
 import Metal
+import Synchronization
+
+/// Compiled pipelines survive a change of theme. Atlases, command buffers
+/// and textures still belong to the evictable sky. Retry a failed build.
+final class SkyProgram<State: Sendable>: Sendable {
+    private let saved = Mutex<(UInt64, State)?>(nil)
+
+    func load(on device: MTLDevice, build: () throws -> State) rethrows -> State {
+        try saved.withLock { current in
+            if let (id, state) = current, id == device.registryID { return state }
+            let state = try build()
+            current = (device.registryID, state)
+            return state
+        }
+    }
+}
 
 /// Both animated materials share one presentation policy. Weak references
 /// observe queue pressure without keeping drawables or their textures alive.

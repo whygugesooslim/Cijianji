@@ -69,6 +69,14 @@ struct PageGlide {
 /// A new contact can take over the last *displayed* offset, even during a return.
 @MainActor @Observable
 final class ReaderTurn {
+    @MainActor private final class Clock {
+        weak var owner: ReaderTurn?
+        @objc func refresh(_ link: CADisplayLink) {
+            guard let owner else { link.invalidate(); return }
+            owner.tick(link)
+        }
+    }
+
     private(set) var offset: CGFloat = 0
     private(set) var incoming: Notebook.Reading?
     private(set) var engaged = false
@@ -225,7 +233,9 @@ final class ReaderTurn {
     private func startClock() {
         guard clock == nil else { return }
         elapsed = 0
-        let link = CADisplayLink(target: self, selector: #selector(tick))
+        let target = Clock()
+        target.owner = self
+        let link = CADisplayLink(target: target, selector: #selector(Clock.refresh(_:)))
         if !DiaryImages.constrained && !DiaryImages.powerLimited {
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         }
@@ -233,7 +243,7 @@ final class ReaderTurn {
         clock = link
     }
 
-    @objc private func tick(_ link: CADisplayLink) {
+    private func tick(_ link: CADisplayLink) {
         guard link === clock else { return }
         guard let book, access == book.store.media.session.openID else { reset(); return }
         elapsed += PageGlide.frameStep(link.targetTimestamp - link.timestamp)

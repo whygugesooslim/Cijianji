@@ -321,23 +321,6 @@ enum SkyCache {
         }
     }
     private static var loading: Paint?
-    // Use the civil day and sky seed so reordering
-    // rows or switching themes cannot transfer a highlight to a different day.
-    private static let highlightsKey = "riverHighlights"
-    private static let remember = !ProcessInfo.processInfo.arguments.contains("-DiaryUI")
-        && NSClassFromString("XCTestCase") == nil
-    static var brightRiverDays: Set<UInt64> = {
-        guard remember else { return [] }
-        return Set((UserDefaults.standard.stringArray(forKey: highlightsKey) ?? []).compactMap { UInt64($0, radix: 16) })
-    }()
-
-    static func keepLights(_ days: [UInt64]) {
-        let previous = brightRiverDays.count
-        brightRiverDays.formUnion(days)
-        guard remember, previous != brightRiverDays.count else { return }
-        UserDefaults.standard.set(brightRiverDays.map { String($0, radix: 16) }, forKey: highlightsKey)
-    }
-
     static var camera = (scroll: CGFloat.zero, scale: CGFloat(1), pivot: UnitPoint.center)
 
     static func ready(_ theme: SkyTheme, at position: CGFloat? = nil) -> SkyArt? {

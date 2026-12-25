@@ -4,7 +4,7 @@
 
 > Of all the vastness of heaven and earth, I claim this small corner. Never intending a book, the days gather into a volume.
 
-**Cijianji** is a local-first personal journal app for iPhone (iOS 26+) supporting text, photos, voice recordings, and hand-drawn sketches. Six procedurally rendered skies and landscapes hold your days in place. Everything stays on your device by default, syncs across devices through an end-to-end encrypted folder you control, and exports to an open `.diary` archive format that can be verified and unpacked offline on any computer—forever.
+**Cijianji** is an iPhone app (iOS 26 or later) for text, photos, voice recordings, and sketches. Browse by date across six landscapes or search by text, caption, or place. Entries stay on your device by default. You can sync them through an encrypted folder and verify or unpack an encrypted `.diary` backup offline on a computer.
 
 [Core Experience](#core-experience) · [Privacy, Sync & Backup](#privacy-sync--backup) · [Build from Source](#build-from-source) · [Performance Baseline](#performance-baseline) · [License](#license) · [Developer's Note](#developers-note) · [Releases](https://github.com/whygugesooslim/Cijianji/releases)
 
@@ -51,7 +51,7 @@ Multiple notes written on the same day flow together chronologically, each closi
 - **No regrets (sealing)**: Today and yesterday remain editable; older days seal automatically into read-only pages. Press and hold **Done** until the ring completes to seal an entry early. Any passages added later after sealing are kept alongside the original for comparison.
 - **Text, photos, voice & sketches**: Tap `+` to weave in—or post standalone—photos, voice notes, and drawings.
   - **Text**: Tap `Aa` for headings, ink tones, font sizes, and inline styles. Short text-only notes automatically scale up with generous breathing room when read.
-  - **Photos**: Adjacent uncaptioned photos in the same passage automatically tile in their original order and aspect ratios. Long-press to caption, reorder, split, or merge groups; tap for full-screen high-resolution zoom.
+  - **Photos** — Adjacent photos without captions in the same passage keep their order and aspect ratios in the layout. Long-press to add a caption, reorder photos, or split and merge groups. Tap for a full-screen view, then zoom and pan to see details.
   - **Audio**. Drag along the waveform to seek or swipe vertically to scroll. Calls and headphone disconnections pause playback. Tap the waveform to resume. If saving is interrupted after a recording ends, Cijianji adds it to the original day the next time you open and unlock the app. If recovery is incomplete, the app keeps the available files separately on the device and lets you know.
   - **Sketches**: Dedicated canvas with color, stroke width, eraser, and undo; long-press to add or edit captions.
 
@@ -98,7 +98,7 @@ Two ways back into your past—serendipity and precision:
 
 - Tap the calendar icon to pick a full year or an inclusive start–end date range.
 - Leave the search field empty and pick **Photos** or **Sketches** to browse each day's first caption without decoding full images.
-- Longer searches show a progress message below the search field. Each result highlights the matching text in context.
+- Longer searches show a progress message below the search field. Each result condenses line breaks into spaces and highlights the matching text.
 
 </details>
 
@@ -141,7 +141,7 @@ Long-press **Themes** from the home menu—or tap the gear icon in the theme pic
 
 ## Privacy, Sync & Backup
 
-Cijianji requires no account and no proprietary cloud service. Local storage, cross-device sync, and long-term archival keep clean security boundaries:
+You can use Cijianji without an account. App Lock and encrypted backups share one recovery key. Folder Sync uses its own recovery key.
 
 | Layer | Storage / Transport | Encryption & Credentials | Highlights |
 | --- | --- | --- | --- |
@@ -156,6 +156,7 @@ Cijianji requires no account and no proprietary cloud service. Local storage, cr
 <summary>App Lock, unlock modes & writing while locked</summary>
 
 - **Unlock modes**: Choose a journal passcode (6-digit, custom numeric, or alphanumeric), Face ID quick unlock (with passcode fallback), or Face ID + passcode dual verification. The screen masks immediately on backgrounding and locks after 1 minute by default (configurable in Settings).
+- **Viewing history** — The device stores the dates lit up on the river and the date you last opened **On This Day** in your local library. App Lock encrypts these details with your entries and clears them from memory when the app locks.
 - **Writing while locked**: When locked, past entries disappear from the home screen, yet anyone holding the unlocked iPhone can still spread two fingers to write a new entry. Tapping **Done** lets you review and edit only the current session; leaving hides it until unlock, when the separately encrypted inbox merges into the proper day (or saves alongside if that day is sealed).
 - **Emergency access & reset**: After re-enrolling Face ID, unlock once with your journal passcode and re-authorize Face ID. If biometrics fail or you forget your passcode, iOS device authentication paired with your full recovery key grants access or resets the passcode.
 
@@ -184,11 +185,14 @@ To read and write the same journal across multiple devices, place the dedicated 
 - Sync checks run automatically on launch, foregrounding, unlock, and finishing an entry, or manually via **Sync Now**. Delivery latency between devices depends on your cloud drive provider.
 - Passages written on different devices for the same day appear in the order you wrote them. After you seal an entry, later edits from another device are kept separately for comparison. If two sealed versions conflict, Cijianji keeps both the local copy and the copy in the sync folder and defers merging that day.
 - Sync runs in batches of complete days. A missing attachment or a damaged batch can wait while other entries sync. Once the files are repaired or restored, sync again to bring in the remaining entries.
-- Turning sync off keeps your entries on the device and in the folder. Turn sync off before switching folders.
+- Turning sync off keeps your entries on the device and in the folder. The device keeps the sync key so you can reconnect to the same folder. Turn sync off before switching folders.
+- To remove saved keys, turn sync off and tap **忘记本机保存的同步密钥**. You can forget the most recent folder’s key or all sync keys on this device. To reconnect, enter the corresponding Sync Recovery Key.
 
 **Organizing the sync folder**
 
-Under Folder Sync, choose **整理同步文件夹** and then **整理旧批次**. Cijianji verifies the replacement batches before removing the ones they supersede. For attachments that no entry has referenced in over 30 days, choose **同时移出未引用附件…** and select a separate empty folder. Cijianji copies the encrypted files there and verifies them before removing them from the sync folder.
+Under Folder Sync, choose **整理同步文件夹** and then **整理旧批次**. Cijianji verifies the replacement batches before removing the ones they supersede. It also removes temporary sync files it recognizes, provided both the creation date and the last modification date are more than 30 days old.
+
+For attachments that no entry has referenced in over 30 days, choose **同时移出未引用附件…** and select a separate empty folder. Cijianji copies the encrypted files there and verifies them before removing them from the sync folder.
 
 </details>
 
@@ -206,6 +210,8 @@ Open **Settings → Encrypted Backup & Restore** to export, verify, or restore a
 Under **Local Storage**, run **Check Integrity** and use **Repair Missing Attachments** to recover missing originals from a backup. Both restore and repair report differences in seal times and deletion history even when the text is identical.
 
 In **Export Journal**, select one entry, several entries, a date range, or your entire collection. **Journal PDF** shows each recording as a waveform with its duration. Choose **Text & Original Media** to keep playable audio, or **Plain Text** for text alone. Exports are unencrypted, and original photos retain their capture metadata.
+
+Backups and exports read one day at a time in the background. If you save changes during the process, Cijianji keeps your edits and discards the unfinished output. You can cancel a PDF export while Cijianji is laying out long passages or rows of photos.
 
 **Unpack offline on any computer (no app, Apple ID, or internet required)**
 
@@ -235,7 +241,11 @@ cd Cijianji
 
 Open [Diary.xcodeproj](Diary.xcodeproj) in Xcode, choose the `Diary` scheme and an iPhone Simulator, and press `⌘R`. The first build fetches [SQLCipher.swift 4.22.0](https://github.com/sqlcipher/SQLCipher.swift/tree/4.22.0) and runs [Tools/Scenery/bake.sh](Tools/Scenery/bake.sh) to pre-render scenery assets locally with Metal.
 
-- **Running on a physical iPhone**: Change `DIARY_BUNDLE_ID` in project build settings to your own identifier and pick your Development Team under `Diary → Signing & Capabilities` (free Personal Team profiles require re-signing every 7 days).
+**Run on an iPhone**
+
+Sign in to your Apple account in Xcode. Copy the [signing template](Config/Local.xcconfig.example) to `Config/Local.xcconfig`. Enter your bundle identifier as `DIARY_BUNDLE_ID` and your Team ID as `DEVELOPMENT_TEAM`. Connect your iPhone, select it in Xcode, and press `⌘R`.
+
+The [project configuration](Config/Diary.xcconfig) reads your local settings automatically. Git ignores `Config/Local.xcconfig`. The simulator works without this file.
 
 ### Project Layout
 
@@ -267,12 +277,13 @@ The following measurements use sample data on the iPhone Simulator and on a Mac.
 
 | Scenario | Dataset & Setup | Measured Result | Test Reference |
 | --- | --- | --- | --- |
+| **Encrypted photo preview and zoom (1.14.7)** | iPhone Simulator, 48 MP JPEG. Loaded a 1,170-pixel-wide preview followed by a 1,600 × 1,200 crop. | About 43 ms for the preview and 18 ms for the crop. The test process peaked at about 68 MiB. | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
 | **Multilingual search (1.14.6)** | iPhone Simulator, 3,650 encrypted days with 2,048 characters plus common symbols per day. Three runs per query. | Median query time was 73 ms for `二〇二六` and 79 ms for `café`. | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
 | **Scrolling through photos (1.14.4)** | Scrolled to the end of an entry with 200 photos and back to the top | Photos were ready all 384 times they came into view. Peak bitmap cache size was `31.5 MiB` | [ComposerTests.swift](Tests/ComposerTests.swift) |
 | **Mixed search (1.14.2)** | 3,650 encrypted days with 2,048 characters plus common symbols per day. Ten queries including `iPhone拍照`, `5公里`, `！？` and `😊`, three runs each | Median database query times ranged from `66 to 77 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
 | **First-batch search latency** | 3,650 days × 2,048 chars (locked), 24 runs (incl. debounce) | Single term p95 `~154 ms`, combined `~187 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
 | **Folder Sync** | Two locked Mac libraries, 3,650 days + 730 assets (115 batches) | Entry- & byte-identical; 0 extra files on repeat sync | [FolderSyncTests.swift](Tests/FolderSyncTests.swift) · [SynchronizationTests.swift](Tests/SynchronizationTests.swift) |
-| **High-res photo zoom peak RAM** | 48 MP encrypted photo / 16,384 × 3,800 panorama (serial decode) | `98 MiB` / `111 MiB` | — |
+| **High-resolution photo zoom (1.12.4)** | Two detail tiles loaded in sequence for each image, an 8,064 × 6,048 encrypted photo and a 16,384 × 3,800 panorama | Peak process memory of `98 MiB` and `111 MiB`, respectively | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
 | **Home screen glow draw** | All 6 themes, 7 visible entries, pre-rendered cache hit | Main-thread median `0.09–0.28 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
 | **Backup verify & integrity check** | 64 MiB encrypted assets (1 MiB chunks) / 3,650-day archive | `123–129 ms` / `~275 ms`, RAM delta `< 3 MiB` | [test_archive.py](Tools/test_archive.py) |
 

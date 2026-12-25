@@ -53,7 +53,7 @@ struct SyncSnapshot: Codable, Equatable, Sendable {
 
 struct SyncCipher: Sendable {
     private static let verifierID = "folder-identity"
-    private static let header = Data("CIJIAN-FOLDER".utf8) + [1]
+    static let header = Data("CIJIAN-FOLDER".utf8) + [1]
     let folderID: String
     private let secret: SymmetricKey
     private let key: SymmetricKey
@@ -70,7 +70,8 @@ struct SyncCipher: Sendable {
         guard code.utf8.count == 64, code.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
             throw FolderFailure.invalidSecret
         }
-        var data = Data()
+        var data = Data(capacity: 32)
+        defer { data.resetBytes(in: data.indices) }
         var cursor = code.startIndex
         while cursor < code.endIndex {
             let end = code.index(cursor, offsetBy: 2)
@@ -185,14 +186,35 @@ struct SyncCipher: Sendable {
 protocol SyncSecrets: Actor {
     func load(_ folderID: String) throws -> SyncCipher?
     func save(_ cipher: SyncCipher) throws
+    func savedFolders() throws -> Set<String>
+    func remove(_ folderID: String) throws
 }
 
 actor SyncKeychain: SyncSecrets {
-    private func query(_ folderID: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecUseDataProtectionKeychain as String: true,
-         kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "Diary") + ".folder-sync.v1",
-         kSecAttrAccount as String: folderID]
+    private func query(_ folderID: String? = nil) -> [String: Any] {
+        var request: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "Diary") + ".folder-sync.v1"
+        ]
+        request[kSecAttrAccount as String] = folderID
+        return request
+    }
+
+    func savedFolders() throws -> Set<String> {
+        var request = query()
+        request[kSecReturnAttributes as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let items = result as? [[String: Any]] else { throw LockIssue.unavailable }
+        return Set(items.compactMap { $0[kSecAttrAccount as String] as? String })
+    }
+
+    func remove(_ folderID: String) throws {
+        let status = SecItemDelete(query(folderID) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw LockIssue.unavailable }
     }
 
     func load(_ folderID: String) throws -> SyncCipher? {
@@ -202,14 +224,23 @@ actor SyncKeychain: SyncSecrets {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data, data.count == 32 else { throw LockIssue.unavailable }
+        guard status == errSecSuccess, var data = result as? Data else { throw LockIssue.unavailable }
+        result = nil
+        defer { data.resetBytes(in: data.indices) }
+        guard data.count == 32 else { throw LockIssue.unavailable }
         return SyncCipher(folderID: folderID, secret: SymmetricKey(data: data))
     }
 
     func save(_ cipher: SyncCipher) throws {
-        let request = query(cipher.folderID)
+        var bytes = cipher.deviceSecret
+        defer { bytes.resetBytes(in: bytes.indices) }
+        try save(bytes, for: cipher.folderID)
+    }
+
+    private func save(_ bytes: Data, for folderID: String) throws {
+        let request = query(folderID)
         let values: [String: Any] = [kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-                                     kSecValueData as String: cipher.deviceSecret]
+                                     kSecValueData as String: bytes]
         let result = SecItemUpdate(request as CFDictionary, values as CFDictionary)
         if result == errSecItemNotFound {
             let item = request.merging(values) { _, new in new }

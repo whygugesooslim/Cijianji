@@ -637,21 +637,6 @@ struct DiaryComposer: View {
         return rows.filter { $0.minY < first.minY + viewport.height || $0.maxY > last.maxY - viewport.height }
     }
 
-    // Ask only for the selected original. Keep the provider's iCloud transfer
-    // cancellable when the page closes or the user stops a batch.
-    static func photoData(_ provider: NSItemProvider) async throws -> Data {
-        let transfer = Progress(totalUnitCount: 1)
-        return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { continuation in
-                let child = provider.loadTransferable(type: Data.self) { continuation.resume(with: $0) }
-                transfer.addChild(child, withPendingUnitCount: 1)
-            }
-        } onCancel: {
-            transfer.cancel()
-        }
-    }
-
     private func importPhotos(_ request: ImportRequest, began: Date, viewport: CGSize) async {
         guard !Task.isCancelled else { return }
         guard editing, let anchor = insertion else { finishImport(); return }
@@ -666,11 +651,7 @@ struct DiaryComposer: View {
         let items = request.items
         for offset in items.indices.dropFirst(request.stopping ? items.count : current.completed) {
             guard !Task.isCancelled, batch?.id == current.id else { return }
-            var file: MediaFile?
-            if let bytes = try? await Self.photoData(items[offset].itemProvider) {
-                guard !Task.isCancelled else { return }
-                file = try? await DiaryImages.store(bytes, in: media)
-            }
+            let file = try? await DiaryImages.importPhoto(items[offset].itemProvider, in: media)
             // A completed write can race suspension or the user stopping the picker.
             // Only the first completion for this slot may enter the live draft.
             guard !stoppingImport, batch?.id == current.id, batch?.completed == offset else {

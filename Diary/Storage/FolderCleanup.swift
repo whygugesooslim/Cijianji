@@ -27,7 +27,7 @@ extension JournalStore {
         let version = db.contentVersion
         let candidates: [UUID: AttachmentProof] = try request.archive == nil ? [:] : db.transaction { try db.proofs(for: db.orphanCandidates(at: now)) }
         let result = try await remote.tidy(known: db.knownPages(), candidates: candidates, cipher: cipher,
-                                           request: request) {
+                                           request: request, at: now) {
             try await self.checkCleanup(plan: plan, version: version)
         }
         try checkCleanup(plan: plan, version: version)
@@ -65,9 +65,12 @@ extension FolderVault {
     /// Never retain the history's payloads in memory. Keep the latest digest
     /// per owner and one bounded pack, including tombstones and independent seals.
     func tidy(known: Set<String>, candidates: [UUID: AttachmentProof], cipher: SyncCipher,
-              request: FolderCleanup, check: @Sendable () async throws -> Void) async throws -> CleanupResult {
+              request: FolderCleanup, at now: Date = .now,
+              check: @Sendable () async throws -> Void) async throws -> CleanupResult {
         try verify(cipher)
-        guard try inventory().completePages == known else { throw FolderFailure.waiting }
+        let initial = try access.names()
+        guard try inventory(initial).completePages == known else { throw FolderFailure.waiting }
+        let partials = initial.filter { $0.hasSuffix(".partial") }
         let archive = try request.archive.map { try FolderAccess($0) }
         let marker = "Cijian.retired"
         if let archive {
@@ -174,6 +177,15 @@ extension FolderVault {
                                pages: remaining, progress: progress)
                 archived.insert(id)
                 progress.completedUnitCount += 1
+            }
+        }
+        if !partials.isEmpty {
+            try await check()
+            let cutoff = now.addingTimeInterval(-30 * 86_400)
+            for name in partials {
+                try live()
+                try access.retirePartial(name, before: cutoff, marker: Self.marker, expected: markerData,
+                                         checking: live)
             }
         }
         progress.completedUnitCount = progress.totalUnitCount

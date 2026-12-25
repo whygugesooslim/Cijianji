@@ -28,6 +28,12 @@ extension MediaFilter {
 /// State for just the day under the SQLite cursor. Copy short snippets, never
 /// keep slices pointing at a full passage while looking for the other words.
 struct SearchDay {
+    // Highlights use Character offsets. CRLF occupies a single Character.
+    private func singleLine(_ text: String) -> String {
+        guard text.contains(where: \.isNewline) else { return text }
+        return String(text.map { $0.isNewline ? " " : $0 })
+    }
+
     let key: String
     let query: JournalQuery
     let media: MediaFilter
@@ -79,7 +85,7 @@ struct SearchDay {
         guard media == .all && !hasPreview else { return }
         let sample = String(text.prefix(66)).trimmingCharacters(in: .whitespacesAndNewlines)
         if !sample.isEmpty {
-            fallback = (sample.replacingOccurrences(of: "\n", with: " "), late)
+            fallback = (singleLine(sample), late)
             hasPreview = true
         }
     }
@@ -111,7 +117,7 @@ struct SearchDay {
         guard let day = Day(key) else { throw JournalFailure.invalid }
         guard !fragments.isEmpty else { return Match(id: day, excerpt: fallback.0, late: fallback.1) }
         if fragments.count == 1, let first = fragments[0] {
-            return Match(id: day, excerpt: first.text.replacingOccurrences(of: "\n", with: " "),
+            return Match(id: day, excerpt: singleLine(first.text),
                          late: first.late, highlighted: first.marks)
         }
         let hits = fragments.compactMap { $0 }.sorted { ($0.part, $0.offset) < ($1.part, $1.offset) }
@@ -135,7 +141,7 @@ struct SearchDay {
             previous = hit.part
             end = hit.offset + max(overlapBytes, hit.text.utf8.count)
         }
-        return Match(id: day, excerpt: String(text.prefix(66)).replacingOccurrences(of: "\n", with: " "),
+        return Match(id: day, excerpt: singleLine(String(text.prefix(66))),
                      late: hits[0].late, highlighted: marks)
     }
 

@@ -114,6 +114,28 @@ final class PDFTests: XCTestCase {
         }
     }
 
+    func testCancellationBetweenPhotoRowsNeverOpensTheMissingNextPhoto() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = MediaVault(directory: root)
+        let files = ["首张", "缺件", "末张"].map { MediaFile(name: $0 + ".png") }
+        try vault.save(sampleImage(), as: files[0])
+        let note = Passage(beganAt: start, blocks: [DiaryBlock(kind: .photo, assets: files)])
+        let url = root.appending(path: "原文件.pdf")
+        let original = Data("保留旧版".utf8)
+        try original.write(to: url)
+        let progress = Progress(totalUnitCount: 1)
+        let watcher = progress.observe(\.fractionCompleted) { value, _ in
+            if value.fractionCompleted > 0 { value.cancel() }
+        }
+        defer { watcher.invalidate() }
+        XCTAssertThrowsError(try DiaryPDF.write(count: 1, media: vault, to: url, progress: progress) { _ in
+            JournalEntry(day: Day(start), passages: [note])
+        }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: root.path).contains { $0.hasSuffix(".partial") })
+    }
+
     func testAudioOnPaperNeedsAValidLengthButDoesNotReadAudioFrames() throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }

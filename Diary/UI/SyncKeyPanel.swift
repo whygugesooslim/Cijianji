@@ -4,6 +4,8 @@ struct FolderSyncPanel: View {
     let book: Notebook
     @Environment(PrivacyLock.self) private var lock
     @Environment(\.measuringDrawer) private var measuring
+    private var saved: Set<String> { sync.savedFolders }
+    @State private var confirmingForget = false
     private var sync: FolderSync { book.sync }
 
     var body: some View {
@@ -41,6 +43,24 @@ struct FolderSyncPanel: View {
             } else {
                 Section {
                     SyncFolderButton(book: book)
+                    if !saved.isEmpty {
+                        Button("忘记本机保存的同步密钥") { confirmingForget = true }
+                            .disabled(sync.running || sync.configuring)
+                            .confirmationDialog("忘记本机保存的 \(saved.count) 份同步密钥？",
+                                                isPresented: $confirmingForget, titleVisibility: .visible,
+                                                presenting: saved) { confirmed in
+                                if confirmed.count > 1, let id = sync.lastFolder, confirmed.contains(id) {
+                                    Button("仅忘记上次连接的文件夹", role: .destructive) {
+                                        Task { await sync.forget([id]) }
+                                    }
+                                }
+                                Button(confirmed.count > 1 ? "忘记全部同步密钥" : "忘记密钥", role: .destructive) {
+                                    Task { await sync.forget(confirmed) }
+                                }
+                            } message: { _ in
+                                Text("日记和文件夹都会保留。再次连接时需要另存的同步恢复密钥，请确认已妥善保管。")
+                            }
+                    }
                 } footer: {
                     if let message = sync.message { Text(message) }
                     Text("在 iCloud 云盘新建一个专用空文件夹。其他设备选择同一文件夹，输入同步恢复密钥。选「我的 iPhone」只能在本机保存。")

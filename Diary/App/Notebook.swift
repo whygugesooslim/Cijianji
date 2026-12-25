@@ -13,8 +13,12 @@ final class Notebook {
     let store: JournalStore
     let places = Places()
     let sync: FolderSync
+    let skyHistory = SkyHistory()
     private(set) var days = [Day]() {
-        didSet { updatePastYears() }
+        didSet {
+            updatePastYears()
+            if oldValue != days { skyHistory.retain(in: days, pastYears: pastYears, today: window.today) }
+        }
     }
     private(set) var pastYears = [Day]()
     private(set) var revisit: Revisit?
@@ -128,6 +132,8 @@ final class Notebook {
         window = WritingWindow()
         try await store.settle()
         let index = try await store.skyIndex()
+        guard current() else { return }
+        await restoreSkyHistory()
         guard current() else { return }
         (days, cloudHours) = index
         if let day = page?.day, !writing {
@@ -320,6 +326,7 @@ final class Notebook {
         entryCache[entry.day] = entry
         readingLayouts[entry.day] = reading.layout
         self.revisit = revisit
+        if let revisit { skyHistory.visit(revisit.today) }
         if let bookmark = revisit?.bookmark {
             skyOrigin = bookmark
             focus = bookmark.day
@@ -354,7 +361,7 @@ final class Notebook {
         if paused {
             stopPreloading()
             entryCache.removeAll()
-            if store.media.session.locked { cancelRead() }
+            if store.media.session.locked { skyHistory.clear(); cancelRead() }
         } else if !writing {
             if let page { scheduleNeighborPreload(around: page.day) }
             else { scheduleHomePreload() }

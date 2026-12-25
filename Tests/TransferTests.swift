@@ -476,6 +476,94 @@ final class TransferTests: XCTestCase {
         XCTAssertEqual(try b.media.load(items[1]), Data([9]))
     }
 
+    func testCancelRestoreReleasesAWaitingProviderBeforeTheFileArrives() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root.appending(path: "原库"))
+        let held = root.appending(path: "尚未下载.diary")
+        try Data().write(to: held)
+        let occupied = expectation(description: "文件服务持有写权限")
+        let released = expectation(description: "文件服务退出")
+        let allow = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            defer { released.fulfill() }
+            var error: NSError?
+            NSFileCoordinator().coordinate(writingItemAt: held, options: .forReplacing, error: &error) { _ in
+                occupied.fulfill()
+                _ = allow.wait(timeout: .now() + 5)
+            }
+            XCTAssertNil(error)
+        }
+        await fulfillment(of: [occupied], timeout: 2)
+        let cancelled = expectation(description: "文件服务仍占用时可以退出恢复")
+        let restore = Task {
+            defer { cancelled.fulfill() }
+            do {
+                _ = try await store.restore(held, password: "样本")
+                XCTFail("未取得文件")
+            } catch is CancellationError {} catch { XCTFail(String(describing: error)) }
+        }
+        let deadline = ContinuousClock.now + .seconds(1)
+        while await store.canMaintainLibrary && ContinuousClock.now < deadline { await Task.yield() }
+        // The provider still holds the file. Let the reader enter coordination.
+        try await Task.sleep(for: .milliseconds(50))
+        let available = await store.canMaintainLibrary
+        XCTAssertFalse(available)
+        restore.cancel()
+        await fulfillment(of: [cancelled], timeout: 2)
+        allow.signal()
+        await fulfillment(of: [released], timeout: 2)
+        let idle = await store.canMaintainLibrary
+        XCTAssertTrue(idle)
+    }
+
+    func testPausedExportLeavesStoreUsableAndRejectsAnOldGeneration() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let access = VaultSession()
+        let store = try JournalStore(folder: root, access: access)
+        var entry = try await Sample.write(store, [Sample.note("第一版")])
+        for lock in [false, true] {
+            let paused = expectation(description: "正在导出")
+            let resume = DispatchSemaphore(value: 0)
+            let progress = Progress(totalUnitCount: -1)
+            // Pause the dedicated transfer queue after reading one complete day.
+            let watcher = progress.observe(\.completedUnitCount) { value, _ in
+                guard value.completedUnitCount == 1 else { return }
+                paused.fulfill()
+                XCTAssertEqual(resume.wait(timeout: .now() + 3), .success)
+            }
+            defer { watcher.invalidate() }
+            let day = entry.day
+            let export = Task { try await store.export(.text, days: [day], progress: progress) }
+            await fulfillment(of: [paused], timeout: 3)
+            let visible = try await store.entryForReading(day)
+            XCTAssertEqual(visible, entry)
+            let canPrune = await store.canMaintainLibrary
+            XCTAssertFalse(canPrune)
+            if lock {
+                access.lock()
+                await store.closeIfLocked()
+                access.activate(nil)
+                try await store.resume()
+            } else {
+                entry = try await Sample.write(store, [Sample.note("第二版")])
+            }
+            resume.signal()
+            do {
+                let stale = try await export.value
+                stale.discard()
+                XCTFail("不可交付过期文件")
+            } catch is CancellationError {
+                XCTAssertTrue(lock)
+            } catch JournalFailure.busy {
+                XCTAssertFalse(lock)
+            }
+            let canMaintain = await store.canMaintainLibrary
+            XCTAssertTrue(canMaintain)
+        }
+    }
+
     func testCancelledExportAndInterruptedPickerHandoff() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }

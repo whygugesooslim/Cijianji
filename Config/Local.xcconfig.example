@@ -1,0 +1,3 @@
+// Copy to Local.xcconfig. Keep your existing identifier when updating an installed app.
+DIARY_BUNDLE_ID = com.example.Cijianji
+DEVELOPMENT_TEAM =

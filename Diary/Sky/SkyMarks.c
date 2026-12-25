@@ -1,5 +1,6 @@
 #include "SkyBridge.h"
 #include "SkyBrush.h"
+#include <limits.h>
 #include <string.h>
 
 static Pixel star(float x, float y, uint32_t seed) {
@@ -191,10 +192,18 @@ void sky_paint_rim(uint8_t *rgba,int side,const uint8_t *source,int width,SkyRim
     }
 }
 
+// One bit per eight consecutive pixels, or about 20 KiB for the full phone
+// canvas. A grain can touch several groups, and several grains may overlap.
+enum { dustGroup = 8, dustWord = 64*dustGroup };
+
+int sky_dust_mask_words(int w,int h) {
+    return w>0 && h>0 && w<=INT_MAX/h ? 1+(w*h-1)/dustWord : 0;
+}
+
 // Deposit a soft point in premultiplied sRGB. Subpixel coverage keeps the
 // finest grains moving continuously. Only the brightest grains have a bloom.
 static inline void dustPoint(Pixel *out,int width,int height,float x,float y,
-                             float radius,float energy,float warmth,int white) {
+                             float radius,float energy,float warmth,uint64_t *mask) {
     // A tap can change any 8-bit channel by at most 255 * energy * q².
     // Stay just below half a step to allow for float rounding at the edge.
     const float cutoff=.49f/255.f;
@@ -216,7 +225,12 @@ static inline void dustPoint(Pixel *out,int width,int height,float x,float y,
             Pixel *p=out+j*width+i;
             float a=unit(energy*q*q), remain=1-a, ink=255*a;
             // The sunlit pass replaces all four channels from final alpha.
-            if (white) { p->a=byte(p->a*remain+ink); continue; }
+            if (mask) {
+                unsigned group=(j*width+i)/dustGroup;
+                mask[group/64]|=UINT64_C(1)<<(group%64);
+                p->a=byte(p->a*remain+ink);
+                continue;
+            }
             *p=(Pixel){byte(p->r*remain+red*ink),byte(p->g*remain+green*ink),
                        byte(p->b*remain+blue*ink),byte(p->a*remain+ink)};
         }
@@ -287,7 +301,7 @@ int sky_dust_can_light(const SkyDustAnchor *anchors,int count,const SkyGrain *fi
 // Each grain eases along its own cubic arc. Both velocity endpoints are
 // zero and the projection onto the chord always advances toward the day.
 static inline void paintDust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
-                             int count,const SkyGrain *field,int grains,float phase,int white) {
+                             int count,const SkyGrain *field,int grains,float phase,uint64_t *mask) {
     if (!rgba || w<1 || h<1 || !anchors || count<1 || count>7 || !field || phase<=0 || phase>=1) return;
     Pixel *out=(Pixel *)rgba;
     const float pixel=w/768.f;
@@ -312,35 +326,59 @@ static inline void paintDust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anch
         if (g.fire>.12f) {
             float tangent=4*g.bend*((1-2*travel)*slope+2*g.bias*span);
             float trail=.016f*span;
-            dustPoint(out,w,h,x,y,radius*3.74f,power*.15f,g.warmth,white);
+            dustPoint(out,w,h,x,y,radius*3.74f,power*.15f,g.warmth,mask);
             dustPoint(out,w,h,x-trail*(dx-tangent*dy),y-trail*(dy+tangent*dx),
-                      radius*1.11f,power*.37f,g.warmth,white);
+                      radius*1.11f,power*.37f,g.warmth,mask);
         }
-        dustPoint(out,w,h,x,y,radius,power,g.warmth,white);
+        dustPoint(out,w,h,x,y,radius,power,g.warmth,mask);
     }
 }
 
 void sky_paint_dust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
                     int count,const SkyGrain *field,int grains,float phase) {
-    paintDust(rgba,w,h,anchors,count,field,grains,phase,0);
-}
-
-void sky_paint_white_dust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
-                          int count,const SkyGrain *field,int grains,float phase) {
-    paintDust(rgba,w,h,anchors,count,field,grains,phase,1);
-    sky_white_dust(rgba,w*h);
+    paintDust(rgba,w,h,anchors,count,field,grains,phase,NULL);
 }
 
 // Screen white light over a sunlit field. R=G=B=alpha is premultiplied
 // white, so even the edge of a grain can only brighten what lies below.
-void sky_white_dust(uint8_t *rgba, int count) {
-    if (!rgba || count<=0) return;
-    Pixel table[256];
+static void whiteTable(Pixel table[256]) {
     for (unsigned a=0; a<256; ++a) {
         unsigned d=255-a;
         uint8_t energy=(uint8_t)(255-(d*d*d+32512)/65025);
         table[a]=(Pixel){energy,energy,energy,energy};
     }
+}
+
+void sky_paint_white_dust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
+                          int count,const SkyGrain *field,int grains,float phase,
+                          uint64_t *mask,int capacity) {
+    const int words=sky_dust_mask_words(w,h);
+    if (!rgba || !words) return;
+    if (!mask || capacity<words) {
+        sky_paint_dust(rgba,w,h,anchors,count,field,grains,phase);
+        sky_white_dust(rgba,w*h);
+        return;
+    }
+    memset(mask,0,words*sizeof(*mask));
+    paintDust(rgba,w,h,anchors,count,field,grains,phase,mask);
+    Pixel table[256];
+    whiteTable(table);
+    Pixel *pixels=(Pixel *)rgba;
+    // Apply the transfer curve exactly once, after all overlapping alpha
+    // deposits. Clear the lowest set bit on each step, skipping empty groups.
+    for (int i=0;i<words;++i) {
+        for (uint64_t bits=mask[i];bits;bits&=bits-1) {
+            unsigned start=i*dustWord+__builtin_ctzll(bits)*dustGroup;
+            for (unsigned k=start;k<start+dustGroup && k<(unsigned)(w*h);++k)
+                pixels[k]=table[pixels[k].a];
+        }
+    }
+}
+
+void sky_white_dust(uint8_t *rgba, int count) {
+    if (!rgba || count<=0) return;
+    Pixel table[256];
+    whiteTable(table);
     // Most of the sky stays transparent. Skip eight empty pixels at once
     // without assuming aligned storage or a width divisible by eight.
     Pixel *pixels=(Pixel *)rgba;

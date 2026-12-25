@@ -26,6 +26,7 @@ final class SkyRenderer {
     private(set) var dustBuffers: DustBuffers?
     private var lastDust: CGFloat = 0
     private var grains: [SkyGrain] = []
+    private var dustMask: [UInt64] = []
     private var destinations: [SkyDustAnchor] = []
     private var fieldSeed: UInt32 = 7351
     private let debris: [Mote]
@@ -253,7 +254,7 @@ final class SkyRenderer {
         frame.landings = sites
     }
 
-    func draw(_ input: SkyFrame) -> [SkySpot] {
+    func draw(_ input: SkyFrame, history: SkyHistory? = nil) -> [SkySpot] {
         var frame = input
         if frame.landings.isEmpty { locate(&frame) }
         layer.frame = CGRect(origin: .zero, size: frame.size)
@@ -262,11 +263,11 @@ final class SkyRenderer {
         let calendar = frame.overview
         // Record only the visible pieces, once, as they reach their hover brightness.
         let lit = art.theme.isRiver && frame.innerLight == 1 && !frame.dragging && frame.zoom == 2
-        if lit && !lightSettled {
-            let keys = frame.targets(for: art.theme).map {
-                frame.timeline.entries[$0.index].lightKey(seed: art.seed)
+        if art.theme.isRiver, let history {
+            if lit && !lightSettled {
+                history.keep(frame.targets(for: art.theme).map { frame.timeline.entries[$0.index].civil })
             }
-            SkyCache.keepLights(keys)
+            frame.riverLights = history.lights
         }
         lightSettled = lit
         for (index, beacon) in beacons where !visible.contains(index) {
@@ -363,6 +364,7 @@ final class SkyRenderer {
         dustBuffers = nil
         dust.contents = nil
         grains = []
+        dustMask = []
         destinations = []
     }
 
@@ -414,8 +416,16 @@ final class SkyRenderer {
         }
         if dustBuffers == nil { dustBuffers = DustBuffers() }
         let map = SkyTexture(width: width, height: height, dust: dustBuffers) { pixels in
-            let paint = art.theme == .whiteNebula ? sky_paint_white_dust : sky_paint_dust
-            paint(pixels, Int32(width), Int32(height), destinations, Int32(destinations.count), grains, Int32(grains.count), phase)
+            let w = Int32(width), h = Int32(height)
+            if art.theme == .whiteNebula {
+                let words = sky_dust_mask_words(w, h)
+                if dustMask.count != words { dustMask = .init(repeating: 0, count: Int(words)) }
+                sky_paint_white_dust(pixels, w, h, destinations, Int32(destinations.count),
+                                     grains, Int32(grains.count), phase, &dustMask, words)
+            } else {
+                sky_paint_dust(pixels, w, h, destinations, Int32(destinations.count),
+                               grains, Int32(grains.count), phase)
+            }
         }
         dust.frame = CGRect(x: 0, y: 0, width: f.width, height: CGFloat(height) / scale)
         dust.contents = map?.image

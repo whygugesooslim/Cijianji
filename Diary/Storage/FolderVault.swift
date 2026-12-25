@@ -67,6 +67,9 @@ struct FolderSelection: Sendable {
 /// Only opaque, encrypted snapshots and encrypted originals cross the folder boundary.
 /// No shared database, mutable global manifest, timestamps, or per-device paths.
 actor FolderVault: SyncRepository {
+    private let queue = DispatchSerialQueue(label: "Diary.folder.access", qos: .utility)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
     private struct Marker: Codable {
         let version: Int
         let id: String
@@ -88,7 +91,7 @@ actor FolderVault: SyncRepository {
         identity = marker
     }
 
-    @concurrent static func inspect(_ url: URL) async throws -> FolderSelection {
+    @FolderOperations static func inspect(_ url: URL) async throws -> FolderSelection {
         let access = try FolderAccess(url)
         let names = try access.names()
         if names.isEmpty {
@@ -99,7 +102,7 @@ actor FolderVault: SyncRepository {
         return FolderSelection(link: access.link, folderID: identity.id, verifier: identity.verifier)
     }
 
-    @concurrent static func connect(_ choice: FolderSelection, cipher: SyncCipher) async throws -> FolderLink {
+    @FolderOperations static func connect(_ choice: FolderSelection, cipher: SyncCipher) async throws -> FolderLink {
         guard choice.folderID == cipher.folderID else { throw FolderFailure.changedFolder }
         let access = try FolderAccess(resolving: choice.link)
         if choice.verifier == nil {
@@ -126,7 +129,7 @@ actor FolderVault: SyncRepository {
         return access.link
     }
 
-    @concurrent static func open(_ link: FolderLink, observer: FolderAccess.Observer? = nil) async throws -> FolderVault {
+    @FolderOperations static func open(_ link: FolderLink, observer: FolderAccess.Observer? = nil) async throws -> FolderVault {
         try FolderVault(FolderAccess(resolving: link, observer: observer))
     }
 
@@ -162,7 +165,10 @@ actor FolderVault: SyncRepository {
     }
 
     func inventory() throws -> SyncInventory {
-        let names = try access.names()
+        try inventory(access.names())
+    }
+
+    func inventory(_ names: Set<String>) throws -> SyncInventory {
         guard names.contains(Self.marker) else { throw FolderFailure.changedFolder }
         var pages = Set<String>()
         var originals = Set<String>()

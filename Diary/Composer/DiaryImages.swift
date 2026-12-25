@@ -1,7 +1,6 @@
 import SwiftUI
 import ImageIO
 import Synchronization
-import UniformTypeIdentifiers
 
 private struct BitmapKey: Hashable, Sendable {
     let id: UUID
@@ -399,24 +398,6 @@ enum DiaryImages {
         return max(1, min(4096, Int(ceil(pixels))))
     }
 
-    /// Keep the provider's bytes, including the original orientation and color profile.
-    @concurrent static func store(_ data: Data, in vault: MediaVault, drawing: Bool = false) async throws -> MediaFile {
-        try Task.checkCancellation()
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let type = CGImageSourceGetType(source) as String?,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0 else { throw CocoaError(.fileReadCorruptFile) }
-        let rotated = ((properties[kCGImagePropertyOrientation] as? Int) ?? 1) >= 5
-        let suffix = UTType(type)?.preferredFilenameExtension ?? "img"
-        let file = MediaFile(name: (drawing ? "手绘." : "照片.") + suffix,
-                             width: rotated ? height : width, height: rotated ? width : height)
-        try Task.checkCancellation()
-        try vault.save(data, as: file)
-        return file
-    }
-
     static func load(_ file: MediaFile, in vault: MediaVault, pixels: Int,
                      priority: Int = 2, cacheResult: Bool = true) async throws -> CGImage {
         try Task.checkCancellation()
@@ -517,7 +498,8 @@ enum DiaryImages {
     }
 
     @concurrent static func loadRegion(_ file: MediaFile, in vault: MediaVault,
-                           normalizedRect: CGRect, maxPixels: Int) async throws -> CGImage {
+                           normalizedRect: CGRect, maxPixels: Int,
+                           reader: ImageRegionReader = ImageRegionReader()) async throws -> CGImage {
         let clamped = normalizedRect.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
         guard !clamped.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
         let startEpoch = cache.currentEpoch
@@ -528,7 +510,7 @@ enum DiaryImages {
         #endif
         try Task.checkCancellation()
         guard startEpoch == cache.currentEpoch else { throw CancellationError() }
-        let result = try vault.withImageSource(file) { source in
+        let result = try await reader.read(file, in: vault, chunks: constrained ? 1 : 2) { source in
             try Task.checkCancellation()
             guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let full = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCache: false] as CFDictionary)
@@ -752,6 +734,7 @@ final class PhotoPresentation: Identifiable {
     private(set) var image: CGImage?
     private(set) var tile: (image: CGImage, rect: CGRect)?
     private(set) var failed = false
+    @ObservationIgnored private var regionReader: ImageRegionReader?
     private var lastScale: CGFloat = 1
     private var lastRect = CGRect(x: 0, y: 0, width: 1, height: 1)
 
@@ -763,7 +746,10 @@ final class PhotoPresentation: Identifiable {
         basePixels = max(image.width, image.height)
     }
 
+    func releaseSource() { regionReader = nil }
+
     func clear() {
+        releaseSource()
         image = nil
         tile = nil
     }
@@ -783,12 +769,12 @@ final class PhotoPresentation: Identifiable {
     }
 
     func prepare(in vault: MediaVault, size: CGSize, scale: CGFloat,
-                 zoom: CGFloat, rect: CGRect) async throws {
+                 zoom: CGFloat, rect: CGRect, visible: CGRect? = nil) async throws {
         try Task.checkCancellation()
-        guard let image, !vault.session.locked else { throw CancellationError() }
+        guard let image, let access = vault.session.openID else { throw CancellationError() }
         lastScale = zoom
         lastRect = rect
-        guard zoom > 1.01 else { tile = nil; failed = false; return }
+        guard zoom > 1.01 else { releaseSource(); tile = nil; failed = false; return }
         let source: CGSize
         if file.width > 0 && file.height > 0 {
             source = CGSize(width: file.width, height: file.height)
@@ -799,21 +785,31 @@ final class PhotoPresentation: Identifiable {
         let factor = min(1, fit * max(1, scale) * zoom)
         let pixels = Int(ceil(max(source.width, source.height) * factor))
         if pixels <= max(image.width, image.height) + 1 {
+            releaseSource()
             tile = nil
         } else if pixels <= 4096 && source.width * source.height * factor * factor <= 7_000_000 {
+            releaseSource()
             let detailed = try await DiaryImages.load(file, in: vault, pixels: pixels,
                                                        priority: 3, cacheResult: false)
             try Task.checkCancellation()
-            guard !vault.session.locked else { throw CancellationError() }
+            guard vault.session.openID == access, self.image != nil else { throw CancellationError() }
             self.image = detailed
             tile = nil
         } else {
             let longest = max(source.width * rect.width, source.height * rect.height)
             let required = min(4096, max(1, Int(ceil(longest * factor))))
-            if let tile, tile.rect == rect, max(tile.image.width, tile.image.height) >= required { return }
-            let slice = try await DiaryImages.loadRegion(file, in: vault, normalizedRect: rect, maxPixels: required)
+            // The view already requests 15% of extra detail. Reuse it until
+            // the visible area (plus a small lead) reaches the edge.
+            let density = min(factor, CGFloat(required) / max(1, longest))
+            if let tile, tile.rect.contains(visible ?? rect),
+               CGFloat(tile.image.width) + 1 >= source.width * tile.rect.width * density,
+               CGFloat(tile.image.height) + 1 >= source.height * tile.rect.height * density { return }
+            let reader = regionReader ?? ImageRegionReader()
+            regionReader = reader
+            let slice = try await DiaryImages.loadRegion(file, in: vault, normalizedRect: rect,
+                                                        maxPixels: required, reader: reader)
             try Task.checkCancellation()
-            guard !vault.session.locked else { throw CancellationError() }
+            guard vault.session.openID == access, regionReader === reader else { throw CancellationError() }
             tile = (slice, rect)
         }
         failed = false
@@ -895,15 +891,15 @@ final class PhotoZoomView: UIScrollView, UIScrollViewDelegate {
         tile.isHidden = true
     }
 
-    func visibleNormalizedRect(for target: CGRect? = nil) -> CGRect {
+    func visibleNormalizedRect(for target: CGRect? = nil, margin: CGFloat = 0.15) -> CGRect {
         guard let fitted = fittedImageRect(), !fitted.isEmpty else {
             return CGRect(x: 0, y: 0, width: 1, height: 1)
         }
         let visibleInPhoto = target ?? convert(bounds, to: photo)
         let clipped = visibleInPhoto.intersection(fitted)
         guard !clipped.isEmpty else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
-        let padX = (clipped.width / fitted.width) * 0.15
-        let padY = (clipped.height / fitted.height) * 0.15
+        let padX = (clipped.width / fitted.width) * margin
+        let padY = (clipped.height / fitted.height) * margin
         let rect = CGRect(
             x: (clipped.minX - fitted.minX) / fitted.width - padX,
             y: (clipped.minY - fitted.minY) / fitted.height - padY,
@@ -1001,7 +997,12 @@ struct ImageViewer: View {
                     await photo.restore(in: vault, size: size, scale: scale)
                 }
             }
-            .onChange(of: active) { _, value in if !value { detailTask?.cancel() } }
+            .onChange(of: active) { _, value in
+                if !value { detailTask?.cancel(); photo.releaseSource() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                photo.releaseSource()
+            }
             .onDisappear {
                 lock?.forgetMedia(registration)
                 detailTask?.cancel()
@@ -1014,9 +1015,10 @@ struct ImageViewer: View {
         guard active else { return }
         detailTask?.cancel()
         let size = view.bounds.size
+        let visible = view.visibleNormalizedRect(for: target, margin: 0.04)
         detailTask = Task { [weak view] in
             do {
-                try await photo.prepare(in: vault, size: size, scale: scale, zoom: zoom, rect: rect)
+                try await photo.prepare(in: vault, size: size, scale: scale, zoom: zoom, rect: rect, visible: visible)
                 try Task.checkCancellation()
                 guard active, let view, !vault.session.locked else { return }
                 detailFailed = false

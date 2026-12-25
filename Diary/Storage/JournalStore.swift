@@ -54,6 +54,7 @@ actor JournalStore {
     private var writingDay: Day?
     private var closing: Closing?
     private var activeTransfers = 0
+    let transferIO = LibraryIO()
     private(set) var transferRevision = 0
     var synchronizing = false
 
@@ -163,7 +164,7 @@ actor JournalStore {
     }
 
     func begin(_ requested: Day? = nil, at now: Date = .now, zone: TimeZone = .current) throws -> EditSession {
-        guard session == nil else { throw JournalFailure.busy }
+        guard session == nil, !db.writesReserved else { throw JournalFailure.busy }
         try settle(at: now, zone: zone)
         let window = WritingWindow(now: now, zone: zone)
         let first = requested ?? window.preferred

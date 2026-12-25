@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 import SQLCipher
 
-/// Owned exclusively by JournalStore. Each write updates one civil day, never the full diary.
+/// A connection stays on one executor. Only the main connection owns schema changes.
 final class JournalDatabase {
     private let db: OpaquePointer
     private(set) var closed = false
@@ -17,19 +17,36 @@ final class JournalDatabase {
     private(set) var reusedPassages = 0
     #endif
 
-    init(folder: URL, key: SymmetricKey? = nil, memoryOnly: Bool = false) throws {
+    enum Role { case library, reader, maintenance }
+    var writesReserved = false
+
+    func didRestore() {
+        draftParts.removeAll()
+        cloudHours = nil
+        contentVersion &+= 1
+    }
+
+    init(folder: URL, key: SymmetricKey? = nil, memoryOnly: Bool = false, role: Role = .library) throws {
         let file = folder.appendingPathComponent("Journal.sqlite")
         let attributes: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.complete]
-        if !memoryOnly { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: attributes) }
+        if role == .library && !memoryOnly {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: attributes)
+        }
         let existing = !memoryOnly && FileManager.default.fileExists(atPath: file.path)
         if existing, try FileFrames.regularSize(file) == 0 { throw JournalFailure.invalid }
+        guard existing || role == .library else { throw JournalFailure.invalid }
         var connection: OpaquePointer?
-        let status = sqlite3_open_v2(memoryOnly ? ":memory:" : file.path, &connection, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
+        let flags = role == .reader ? SQLITE_OPEN_READONLY :
+            (role == .maintenance ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        let status = sqlite3_open_v2(memoryOnly ? ":memory:" : file.path, &connection, flags, nil)
         guard status == SQLITE_OK, let connection else {
             sqlite3_close(connection)
             throw JournalFailure.storage("无法打开本机日记库。")
         }
         db = connection
+        // A transfer may briefly hold a shared lock while copying one row.
+        // Give its cursor time to close before reporting a failed autosave.
+        sqlite3_busy_timeout(db, role == .library ? 100 : 500)
         if let key {
             let result = Self.withRawKey(key) { sqlite3_key(db, $0, $1) }
             guard result == SQLITE_OK, try query("PRAGMA cipher_version") == 1 else { throw JournalFailure.invalid }
@@ -39,8 +56,15 @@ final class JournalDatabase {
             throw JournalFailure.invalid
         }
         // Bound the decrypted page cache independently of the library size.
-        if key != nil { try execute("PRAGMA cache_size=-16384") }
         encoder.outputFormatting = .sortedKeys
+        if role != .library {
+            // No migrations or journal changes on a transfer connection. Its
+            // page cache is independent of the active reader's working set.
+            try execute("PRAGMA cache_size=-2048; PRAGMA temp_store=MEMORY")
+            if role == .maintenance { try execute("PRAGMA secure_delete=ON") }
+            return
+        }
+        if key != nil { try execute("PRAGMA cache_size=-16384") }
         if !memoryOnly { try FileManager.default.setAttributes(attributes, ofItemAtPath: file.path) }
         try execute("""
             PRAGMA secure_delete=ON;
@@ -169,6 +193,7 @@ final class JournalDatabase {
 
     func execute(_ statement: String) throws {
         try checkAccess()
+        guard !writesReserved else { throw JournalFailure.busy }
         guard sqlite3_exec(db, statement, nil, nil, nil) == SQLITE_OK else { throw failure }
     }
 
@@ -179,6 +204,7 @@ final class JournalDatabase {
         var handle: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &handle, nil) == SQLITE_OK, let handle else { throw failure }
         defer { sqlite3_finalize(handle) }
+        if writesReserved && sqlite3_stmt_readonly(handle) == 0 { throw JournalFailure.busy }
         for (index, value) in parameters.enumerated() {
             guard sqlite3_bind_text(handle, Int32(index + 1), value, Int32(value.utf8.count), transient) == SQLITE_OK else {
                 throw failure
@@ -308,13 +334,14 @@ final class JournalDatabase {
     }
 
     func entry(_ day: Day) throws -> JournalEntry? {
-        var result: JournalEntry?
-        try query("SELECT entry FROM days WHERE day=?", key: day.description) { handle in
-            let entry = try decoder.decode(JournalEntry.self, from: bytes(handle))
-            guard entry.day == day else { throw JournalFailure.invalid }
-            result = entry
-        }
-        return result
+        // Release the SQLite cursor before decoding a long day. A simultaneous
+        // backup must not hold a read lock for the duration of JSON decoding.
+        var data: Data?
+        try query("SELECT entry FROM days WHERE day=?", key: day.description) { data = try bytes($0) }
+        guard let data else { return nil }
+        let entry = try decoder.decode(JournalEntry.self, from: data)
+        guard entry.day == day else { throw JournalFailure.invalid }
+        return entry
     }
 
     func put(_ entry: JournalEntry, dirty: Bool = true, draft: Bool = false) throws {
@@ -380,7 +407,8 @@ final class JournalDatabase {
             """
         try query(sql, key: entry.day.description, data: encode(entry, draft: draft))
         contentVersion &+= 1
-        if !entry.isEmpty {
+        if entry.isEmpty { try forgetSkyDay(entry.day) }
+        else {
             if draft { try indexReferences(entry, draft: true) }
             else { try index(entry) }
         }

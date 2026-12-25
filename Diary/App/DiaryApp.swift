@@ -511,7 +511,6 @@ private struct Home: View {
     private var theme: SkyTheme { themes.current ?? .nebula }
     @AppStorage("fingerGlow") private var fingerGlow = true
     @AppStorage("learned") private var learned = false
-    @AppStorage("revisitOpenedOn") private var revisitOpenedOn = ""
     @State private var panel: HomePanel?
     @State private var readyTheme: SkyTheme?
     @State private var hint = false
@@ -669,11 +668,6 @@ private struct Home: View {
                 DiaryImages.trim(keeping: [], aggressive: true)
             }
         }
-        .onChange(of: book.revisit?.today) { _, date in
-            // Record only the local day of a successful visit, never the
-            // years available in the library or the entry the reader chose.
-            if let date { revisitOpenedOn = date.description }
-        }
         .task(id: !publicDesk && !covered && phase == .active && readyTheme == theme && lock.review != nil) {
             guard !publicDesk, !covered, phase == .active, readyTheme == theme,
                   let target = lock.takeReview() else { return }
@@ -721,7 +715,7 @@ private struct Home: View {
 
     private var revisitAction: ((SkyBookmark?) -> Void)? {
         guard !publicDesk, !covered, let day = book.pastYears.first,
-              revisitOpenedOn != book.window.today.description else { return nil }
+              book.skyHistory.visited != book.window.today else { return nil }
         return { bookmark in
             book.requestRead(day, revisit: .init(source: .home, today: book.window.today, bookmark: bookmark))
         }
@@ -763,7 +757,8 @@ private struct Home: View {
                  restoreMenu: book.returning && book.revisit?.source == .home,
                  protectedReview: review,
                  overview: $overview,
-                 layout: publicDesk || covered || limited || phase != .active ? nil : skyLayout)
+                 layout: publicDesk || covered || limited || phase != .active ? nil : skyLayout,
+                 history: publicDesk || covered ? nil : book.skyHistory)
         .disabled(panel != nil || book.busy || book.returning || book.notice != nil || covered)
         .task(id: needsHours) {
             if needsHours { try? await book.loadCloudHours() }

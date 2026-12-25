@@ -1,3 +1,4 @@
+import CryptoKit
 import Metal
 import UIKit
 import XCTest
@@ -252,11 +253,48 @@ final class RiverTests: XCTestCase {
         XCTAssertEqual(try halo(12, held: false), rest, accuracy: 0.001)
     }
 
+    func testLegacyLightsMigrateOnceAndFollowVisibleDays() throws {
+        let id = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        let root = Sample.root()
+        defer {
+            defaults.removePersistentDomain(forName: id)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let day = try XCTUnwrap(Day("2025-12-25"))
+        let today = try XCTUnwrap(Day("2026-12-25"))
+        let removed = try XCTUnwrap(Day("2025-12-24"))
+        let db = try JournalDatabase(folder: root, key: SymmetricKey(size: .bits256))
+        try db.put(JournalEntry(day: day, passages: [Sample.note("光")]))
+        defaults.set(String(seed, radix: 16), forKey: "personalSkySeed")
+        defaults.set([day, removed].map { String($0.lightKey(seed: seed), radix: 16) }, forKey: "riverHighlights")
+        defaults.set(today.description, forKey: "revisitOpenedOn")
+        db.writesReserved = true
+        XCTAssertThrowsError(try db.skyHistory(today: today, defaults: defaults))
+        XCTAssertNotNil(defaults.object(forKey: "riverHighlights"))
+        XCTAssertNotNil(defaults.object(forKey: "revisitOpenedOn"))
+        db.writesReserved = false
+        let saved = try db.skyHistory(today: today, defaults: defaults)
+        XCTAssertEqual(saved.0, [day])
+        XCTAssertEqual(saved.1, today)
+        XCTAssertNil(defaults.object(forKey: "riverHighlights"))
+        XCTAssertNil(defaults.object(forKey: "revisitOpenedOn"))
+        XCTAssertEqual(SkyIdentity.load(from: defaults), seed)
+        try db.put(JournalEntry(day: day))
+        try db.remember(lights: [day], visit: today)
+        try db.put(JournalEntry(day: day, passages: [Sample.note("新篇")]))
+        let fresh = try db.skyHistory(today: today, defaults: defaults)
+        XCTAssertTrue(fresh.0.isEmpty)
+        XCTAssertNil(fresh.1)
+    }
+
     @MainActor func testSettledPearlsStillRespondToTheNextDrag() throws {
-        let original = SkyCache.brightRiverDays
-        defer { SkyCache.brightRiverDays = original }
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
         for theme in [SkyTheme.mist, .glass] {
-            SkyCache.brightRiverDays = []
+            let history = SkyHistory()
+            history.restore(([], nil), from: store, access: try XCTUnwrap(store.media.session.openID))
             let art = try XCTUnwrap(SkyArt(theme: theme, seed: seed, at: frame(theme).worldScroll))
             let renderer = SkyRenderer(art: art)
             func halo(_ time: CGFloat, _ amount: CGFloat, dragging: Bool = false) throws -> Float {
@@ -265,19 +303,22 @@ final class RiverTests: XCTestCase {
                 f.innerLight = amount
                 f.dragging = dragging
                 if dragging { f.finger = f.spot(0, theme: theme).spot.center }
-                let mark = try XCTUnwrap(renderer.draw(f).first { $0.index == 0 })
+                let mark = try XCTUnwrap(renderer.draw(f, history: history).first { $0.index == 0 })
                 let body = renderer.layer.sublayers?.first { $0.position == mark.center }
                 return try XCTUnwrap(body?.sublayers?.first { $0.name == "sky.afterglow" }).opacity
             }
             let rest = try halo(0, 0)
             XCTAssertGreaterThan(try halo(1, 0.7), rest)
             _ = try halo(2, 1, dragging: true)
-            XCTAssertTrue(SkyCache.brightRiverDays.isEmpty)
+            XCTAssertTrue(history.lights.isEmpty)
             let settled = try halo(3, 1)
-            XCTAssertEqual(SkyCache.brightRiverDays.count, 3)
+            XCTAssertEqual(history.lights.count, 3)
             renderer.clearDays()
             XCTAssertEqual(try halo(90, 0), settled, accuracy: 0.001)
             XCTAssertGreaterThan(try halo(91, 0, dragging: true), settled)
+            history.clear()
+            _ = try halo(92, 1)
+            XCTAssertTrue(history.lights.isEmpty)
         }
     }
 

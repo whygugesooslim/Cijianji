@@ -38,11 +38,12 @@ final class FileFrames {
             }
         }
 
-        func write(size: UInt64, replacing: Bool = false, progress: Progress? = nil,
+        func write(size: UInt64, replacing: Bool = false, durable: Bool = true, progress: Progress? = nil,
                    validate: () throws -> Void = {}, read: (Int) throws -> Data) throws {
             let directory = target.deletingLastPathComponent()
             let fm = FileManager.default
-            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true,
+                                   attributes: [.protectionKey: FileProtectionType.complete])
             guard try fm.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType == .typeDirectory
             else { throw JournalFailure.invalid }
             let temp = directory.appending(path: ".\(UUID().uuidString).partial")
@@ -58,6 +59,10 @@ final class FileFrames {
                 try frames.write(data)
                 progress?.completedUnitCount += Int64(count)
             }
+            // Flush once at publication, never once per chunk. Preserve the
+            // previous original if storage reports an error during the flush.
+            try Task.checkCancellation()
+            if durable { try output.synchronize() }
             try output.close()
             try validate()
             try Task.checkCancellation()
@@ -122,6 +127,7 @@ final class FileFrames {
         var result = Data()
         while result.count < count {
             guard let next = try handle.read(upToCount: count - result.count), !next.isEmpty else { throw invalid }
+            if next.count == count { return next }
             result.append(next)
         }
         return result

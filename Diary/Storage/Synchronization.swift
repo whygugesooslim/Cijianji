@@ -60,7 +60,7 @@ extension JournalStore {
                      preparingCleanup: Bool = false, didMerge: @Sendable () async -> Void = {}) async throws {
         guard var plan = try agreement(), plan.link != nil else { return }
         guard plan.folderID == cipher.folderID else { throw FolderFailure.invalidSecret }
-        guard !synchronizing, writing == nil, session == nil else { throw JournalFailure.busy }
+        guard !db.writesReserved, !synchronizing, writing == nil, session == nil else { throw JournalFailure.busy }
         synchronizing = true
         beginTransfer()
         defer { endTransfer(); synchronizing = false }

@@ -13,11 +13,11 @@ enum DiaryPDF {
         let part = url.deletingLastPathComponent().appending(path: ".\(UUID().uuidString).partial")
         try Data().write(to: part, options: [.withoutOverwriting, .completeFileProtection])
         defer { try? fm.removeItem(at: part) }
-        let book = try Book(media: media, to: part)
+        let book = try Book(media: media, to: part, request: progress)
         do {
             for index in 0..<count {
                 try autoreleasepool {
-                    try Task.checkCancellation()
+                    try book.check()
                     let entry = try entryAt(index)
                     guard !entry.isEmpty else {
                         progress?.completedUnitCount += 1
@@ -35,7 +35,7 @@ enum DiaryPDF {
             throw error
         }
         book.finish()
-        try Task.checkCancellation()
+        try book.check()
         guard CGPDFDocument(part as CFURL)?.numberOfPages == book.pages else {
             throw JournalFailure.storage("无法完成 PDF，请检查可用空间。")
         }
@@ -64,8 +64,20 @@ enum DiaryPDF {
         private(set) var pages = 0
         var progress: Progress?
 
-        init(media: MediaVault, to url: URL) throws {
+        private let request: Progress?
+        private let access: UUID
+
+        func check() throws {
+            guard !Task.isCancelled, request?.isCancelled != true, access == media.session.openID else {
+                throw CancellationError()
+            }
+        }
+
+        init(media: MediaVault, to url: URL, request: Progress?) throws {
             self.media = media
+            self.request = request
+            guard let id = media.session.openID else { throw CancellationError() }
+            access = id
             var box = page
             guard let pdf = CGContext(url as CFURL, mediaBox: &box, nil) else {
                 throw JournalFailure.storage("无法创建 PDF。")
@@ -93,7 +105,7 @@ enum DiaryPDF {
                 let stamp = [note.signature, note.place].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "　")
                 let blocks = note.blocks.filter { !$0.isEmpty }
                 for (index, block) in blocks.enumerated() {
-                    try Task.checkCancellation()
+                    try check()
                     let tail: CGFloat = index == blocks.count - 1 && !stamp.isEmpty ? 23 : 0
                     try autoreleasepool {
                         switch block.kind {
@@ -102,7 +114,7 @@ enum DiaryPDF {
                         case .photo, .drawing:
                             try pictures(block, tail: tail)
                         case .audio:
-                            for file in block.assets { try audio(file, tail: tail) }
+                            for file in block.assets { try check(); try audio(file, tail: tail) }
                         }
                     }
                 }
@@ -213,7 +225,7 @@ enum DiaryPDF {
                 let flush = text.attribute(.paragraphStyle, at: start, effectiveRange: nil) as? NSParagraphStyle
                 let heading = flush.map(InkParagraph.isHeading) ?? false
                 while cursor < end {
-                    try Task.checkCancellation()
+                    try check()
                     let indent: CGFloat = cursor == start && flush == nil ? 2 * (font?.pointSize ?? bodyPoints) : 0
                     let space = width - indent
                     let count = min(end - cursor, CTTypesetterSuggestLineBreak(typesetter, cursor, space))
@@ -259,7 +271,7 @@ enum DiaryPDF {
             let typesetter = CTTypesetterCreateWithAttributedString(value)
             var index = 0
             while index < value.length {
-                try Task.checkCancellation()
+                try check()
                 let n = CTTypesetterSuggestLineBreak(typesetter, index, width)
                 guard n > 0 else { throw JournalFailure.invalid }
                 let line = CTTypesetterCreateLine(typesetter, CFRange(location: index, length: n))
@@ -309,10 +321,14 @@ enum DiaryPDF {
             let caption = block.caption
             var index = 0
             while index < block.assets.count {
-                try Task.checkCancellation()
+                try check()
                 try autoreleasepool {
                     let count = drawing || !(block.assets.count - index).isMultiple(of: 2) ? 1 : 2
-                    let images = try block.assets[index..<(index + count)].map { try picture($0, drawing: drawing) }
+                    let images = try block.assets[index..<(index + count)].map {
+                        try check()
+                        return try picture($0, drawing: drawing)
+                    }
+                    try check()
                     let ratios = images.map { CGFloat($0.width) / CGFloat($0.height) }
                     let total = ratios.reduce(0, +)
                     let gap: CGFloat = count == 1 ? 0 : 7

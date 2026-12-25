@@ -146,6 +146,8 @@ enum LibraryProtection {
                 flags.isExcludedFromBackup = true
                 try area.setResourceValues(flags)
                 try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: protection)
+                // The worker opens the source without SQLITE_OPEN_CREATE.
+                try Data().write(to: file, options: [.withoutOverwriting, .completeFileProtection])
                 try source.export(to: file, key: key)
                 try JournalDatabase(folder: stage, key: key).close()
                 let target = MediaVault(directory: stage.appending(path: "Media"), session: VaultSession(key))
@@ -202,6 +204,25 @@ enum LibraryProtection {
 }
 
 extension JournalStore {
+    // Keep only the short, irreversible exchange on the store. The worker
+    // owns a separate connection and never publishes the prepared folder.
+    private func prepareConversion(to key: SymmetricKey?, progress: Progress?) async throws -> URL {
+        try db.checkAccess()
+        guard let id = media.session.openID else { throw CancellationError() }
+        let source = db
+        let stage = try await transferIO.run { [folder, media] in
+            let library = try TransferLibrary(folder: folder, media: media, access: id, writing: true)
+            defer { library.db.close() }
+            return try LibraryProtection.prepare(folder, source: library.db, media: library.media,
+                                                 to: key, progress: progress)
+        }
+        guard media.session.openID == id, source === db, !Task.isCancelled, progress?.isCancelled != true else {
+            try? FileManager.default.removeItem(at: LibraryProtection.workArea(folder))
+            throw CancellationError()
+        }
+        return stage
+    }
+
     func protect(with key: SymmetricKey, progress: Progress? = nil, continuing: Bool = false,
                  persist: @Sendable () async throws -> Void) async throws {
         guard canMaintainLibrary, try media.session.read() == nil else { throw JournalFailure.busy }
@@ -214,11 +235,11 @@ extension JournalStore {
             try requireMergedWriting()
         }
         let access = media.session
-        let stage = try LibraryProtection.prepare(folder, source: db, media: media, to: key, progress: progress)
-        // Do not let actor reentrancy change either the source or the media
-        // between the verified copy and the Keychain acknowledgement.
+        let source = db
         beginTransfer()
-        defer { endTransfer() }
+        source.writesReserved = true
+        defer { source.writesReserved = false; endTransfer() }
+        let stage = try await prepareConversion(to: key, progress: progress)
         do {
             try access.freeze()
             defer { access.thaw() }
@@ -238,8 +259,13 @@ extension JournalStore {
     func removeProtection(progress: Progress? = nil, removingKey: @Sendable () async throws -> Void) async throws {
         guard canMaintainLibrary, try media.session.read() != nil else { throw JournalFailure.busy }
         try requireMergedWriting()
-        let plain = try LibraryProtection.convert(folder, source: db, media: media, to: nil,
-                                                  holdingOriginal: true, progress: progress)
+        let source = db
+        beginTransfer()
+        source.writesReserved = true
+        defer { source.writesReserved = false; endTransfer() }
+        let stage = try await prepareConversion(to: nil, progress: progress)
+        let plain = try LibraryProtection.commit(stage, folder: folder, source: db, media: media, to: nil,
+                                                 holdingOriginal: true, progress: progress)
         media.session.lock()
         do {
             try Task.checkCancellation()
@@ -260,7 +286,8 @@ extension JournalStore {
         if media.session.locked { db.close() }
     }
 
-    func resume() throws {
+    func resume() async throws {
+        if db.closed && db.writesReserved { await transferIO.barrier() }
         if db.closed {
             db = try LibraryProtection.open(folder, access: media.session)
             db.access = media.session

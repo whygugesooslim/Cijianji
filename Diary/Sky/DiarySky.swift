@@ -40,6 +40,7 @@ struct DiarySky: View {
     var protectedReview: ((PrivacyLock.Review) -> Void)? = nil
     var overview: Binding<Bool> = .constant(false)
     var layout: SkyLayout? = nil
+    var history: SkyHistory? = nil
 
     var body: some View {
         SkyHost(content: self).ignoresSafeArea()
@@ -641,7 +642,7 @@ final class SkySurface: UIView {
                 }
             }
         }
-        spots = ready ? (renderer?.draw(frame) ?? []) : []
+        spots = ready ? (renderer?.draw(frame, history: content.history) ?? []) : []
         if ready, active, level == .home, !zoom.moving, arrival == nil {
             if scroll.fast, !constrained { renderer?.prepareDays(timeline, at: scroll.ahead) }
             displayedScroll = frame.scroll

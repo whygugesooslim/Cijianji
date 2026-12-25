@@ -66,6 +66,7 @@ final class CloudLight: @unchecked Sendable {
 
     let device: MTLDevice
     private let queue: MTLCommandQueue
+    private static let program = SkyProgram<MTLRenderPipelineState>()
     private let pipeline: MTLRenderPipelineState
     private let openings: MTLTexture
 
@@ -86,14 +87,15 @@ final class CloudLight: @unchecked Sendable {
         queue = commands
         openings = texture
         do {
-            let library = try gpu.makeLibrary(source: Self.source, options: nil)
-            let descriptor = MTLRenderPipelineDescriptor()
-            descriptor.vertexFunction = library.makeFunction(name: "cloudVertex")
-            descriptor.fragmentFunction = library.makeFunction(name: "illuminate")
-            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-            pipeline = try gpu.makeRenderPipelineState(descriptor: descriptor)
+            pipeline = try Self.program.load(on: gpu) {
+                let library = try gpu.makeLibrary(source: Self.source, options: nil)
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = library.makeFunction(name: "cloudVertex")
+                descriptor.fragmentFunction = library.makeFunction(name: "illuminate")
+                descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+                return try gpu.makeRenderPipelineState(descriptor: descriptor)
+            }
         } catch {
-            print("朝暮 · Metal \(error)")
             return nil
         }
     }

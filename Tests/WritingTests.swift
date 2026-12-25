@@ -37,8 +37,15 @@ final class WritingTests: XCTestCase {
         let book = Notebook(store: main, locate: false)
         gate.store = main
         gate.notebook = book
+        try await main.remember(lights: [original.day], access: XCTUnwrap(gate.access.openID))
         try await book.load()
+        XCTAssertEqual(book.skyHistory.lights, [original.day])
         try await book.read(original.day)
+        gate.lockNow()
+        XCTAssertTrue(book.skyHistory.lights.isEmpty)
+        try await gate.unlock(password: "123456")
+        XCTAssertEqual(book.skyHistory.lights, [original.day])
+        XCTAssertEqual(book.page?.day, original.day)
         gate.lockNow()
         let visit = try WritingInbox.begin(beside: url, publicKey: XCTUnwrap(gate.writingKey))
         let note = Sample.note("刚刚写下的另存段")
@@ -46,6 +53,7 @@ final class WritingTests: XCTestCase {
         await visit.retireWriting()
         gate.requestReview(.entry(original.day, passage: note.id))
         try await gate.unlock(password: "123456")
+        XCTAssertEqual(book.skyHistory.lights, [original.day])
         XCTAssertNil(gate.takeReview())
         XCTAssertEqual(book.visible.map(\.id), [note.id])
         XCTAssertEqual(book.page?.passages, original.passages)

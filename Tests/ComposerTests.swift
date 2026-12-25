@@ -152,6 +152,11 @@ final class ComposerTests: XCTestCase {
         mismatch.text = "原文"
         XCTAssertNil(JournalTypography.legacyText(mismatch))
         XCTAssertEqual(JournalTypography.render(mismatch).string, "原文")
+        var large = block
+        large.legacyRTF?.append(Data(repeating: 32, count: 4 * 1024 * 1024))
+        XCTAssertNil(JournalTypography.legacyText(large))
+        XCTAssertEqual(JournalTypography.render(large).string, block.text)
+        XCTAssertNotNil(large.legacyRTF)
     }
 
     @MainActor func testSparseStylesPreserveUnicodeAndResizedHeadingRoles() throws {
@@ -1194,6 +1199,38 @@ final class ComposerTests: XCTestCase {
         }
     }
 
+    @MainActor func testMultiChunkPhotoImportFromProviderFilePreservesTheOriginal() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = MediaVault(directory: root.appending(path: "Media"),
+                               session: VaultSession(SymmetricKey(size: .bits256)))
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appending(path: "照片.tiff")
+        let image = try XCTUnwrap(CGContext(data: nil, width: 1024, height: 820, bitsPerComponent: 8,
+                                            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        image.setFillColor(UIColor.systemPurple.cgColor)
+        image.fill(CGRect(x: 0, y: 0, width: 1024, height: 820))
+        let type = UTType.tiff.identifier
+        let output = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, type as CFString, 1, nil))
+        let metadata = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 1]]
+        CGImageDestinationAddImage(output, try XCTUnwrap(image.makeImage()), metadata as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(output))
+        let size = try FileFrames.regularSize(url)
+        XCTAssertGreaterThan(size, UInt64(2 * FileFrames.chunk))
+        let provider = NSItemProvider()
+        provider.registerFileRepresentation(forTypeIdentifier: type, fileOptions: [], visibility: .all) { complete in
+            complete(url, false, nil)
+            return nil
+        }
+        let file = try await DiaryImages.importPhoto(provider, in: vault)
+        XCTAssertEqual(file.width, 1024)
+        XCTAssertEqual(file.height, 820)
+        XCTAssertEqual(try FileFrames.regularSize(vault.url(for: file)), try FileFrames.encryptedSize(size))
+        XCTAssertEqual(try vault.load(file), try Data(contentsOf: url))
+        XCTAssertFalse(vault.hasActiveWrites)
+    }
+
     @MainActor func testImageFormatsHighResRegionAndZoomPreservation() async throws {
         defer { DiaryImages.purgeAll() }
         let root = Sample.root()
@@ -1226,7 +1263,7 @@ final class ComposerTests: XCTestCase {
                 return mut as Data
             }()
 
-            if !locked {
+            do {
                 let samples: [(UTType, Data?)] = [(.png, png), (.jpeg, jpg), (.heic, heicData)]
                 for (type, bytes) in samples {
                     guard let bytes else { continue }
@@ -1235,8 +1272,8 @@ final class ComposerTests: XCTestCase {
                         completion(bytes, nil)
                         return nil
                     }
-                    let received = try await DiaryComposer.photoData(provider)
-                    XCTAssertEqual(received, bytes)
+                    let received = try await DiaryImages.importPhoto(provider, in: vault)
+                    XCTAssertEqual(try vault.load(received), bytes)
                 }
             }
             let storedPng = try await DiaryImages.store(png, in: vault, drawing: true)
@@ -1289,9 +1326,14 @@ final class ComposerTests: XCTestCase {
             return out as Data
         }
         let bigFile = try await DiaryImages.store(bigData, in: vault)
+        let reader = ImageRegionReader()
         let region = try await DiaryImages.loadRegion(bigFile, in: vault,
                                                       normalizedRect: CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2),
-                                                      maxPixels: 960)
+                                                      maxPixels: 960, reader: reader)
+        _ = try await DiaryImages.loadRegion(bigFile, in: vault, normalizedRect: CGRect(x: 0.35, y: 0.3, width: 0.1, height: 0.1),
+                                             maxPixels: 480, reader: reader)
+        let opens = await reader.openCount
+        XCTAssertEqual(opens, 1)
         XCTAssertLessThanOrEqual(max(region.width, region.height), 960)
         XCTAssertLessThan(region.bytesPerRow * region.height, 8 << 20)
         let providerData = try XCTUnwrap(region.dataProvider?.data) as Data
@@ -1332,6 +1374,11 @@ final class ComposerTests: XCTestCase {
         let prepared = try XCTUnwrap(presentation.tile)
         XCTAssertEqual(prepared.rect, area)
         XCTAssertEqual(prepared.image.width, 960)
+        try await presentation.prepare(in: vault, size: zoomView.bounds.size, scale: 3, zoom: 5,
+                                       rect: area.offsetBy(dx: 0.01, dy: 0),
+                                       visible: area.insetBy(dx: 0.015, dy: 0.015).offsetBy(dx: 0.01, dy: 0))
+        XCTAssertTrue(presentation.tile?.image === prepared.image)
+        try await presentation.prepare(in: vault, size: zoomView.bounds.size, scale: 3, zoom: 5, rect: area)
         NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
         defer { DiaryImages.setConstrained(false) }
         XCTAssertTrue(presentation.image === low)

@@ -1,0 +1,2 @@
+DIARY_BUNDLE_ID = com.example.Cijianji
+#include? "Local.xcconfig"

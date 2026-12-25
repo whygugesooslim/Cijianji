@@ -42,7 +42,7 @@ struct RecordingDraft: Sendable {
         func save(using writer: FileFrames.MediaWriter, replacing: Bool = false) throws {
             let bytes = try JSONEncoder().encode(self)
             guard bytes.count <= 65_536 else { throw JournalFailure.invalid }
-            try writer.write(size: UInt64(bytes.count), replacing: replacing) { _ in bytes }
+            try writer.write(size: UInt64(bytes.count), replacing: replacing, durable: replacing) { _ in bytes }
         }
     }
 
