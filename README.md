@@ -16,13 +16,22 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/许可协议-非商业使用许可%201.0-6B7B8C?style=flat-square" alt="此间集非商业使用许可协议 1.0"></a>
 </p>
 
-[三端体验](#三端体验) · [六景与手势](#六景与手势) · [书写与封存](#书写时间与封存) · [检索与那年今日](#那年今日与组合检索) · [隐私、同步与备份](#隐私同步与备份) · [从源码运行](#从源码运行) · [性能基线](#性能基线) · [开发者自述](#开发者自述)
+[快速获取](#快速获取) · [三端体验](#三端体验) · [六景与手势](#六景与手势) · [书写与封存](#书写时间与封存) · [检索与那年今日](#那年今日与组合检索) · [隐私与同步](#隐私同步与备份) · [从源码运行](#从源码运行) · [开发者自述](#开发者自述)
 
 </div>
 
 ![此间集 1.15.0 总览：天光初霁首页、初次选景、光尘汇聚、书写、图文与录音、月览、年览以及全部六款主题](Screenshots/overview.webp)
 
-> **当前分支说明**：本分支为 **1.15.0（49）三端源码预览**（[发布说明](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.2) · [从源码构建](#从源码运行)）。如需 iPhone 正式版，请前往 [Latest Release](https://github.com/whygugesooslim/Cijianji/releases/latest)。
+---
+
+## 快速获取
+
+> 当前 GitHub 仅发布源码（暂未附预编译安装包），需在 Mac 上用 **Xcode 26.3+** 编译运行；无需注册任何账号。
+
+| 版本 | 适用设备 | 直达入口 | Xcode 运行方式 |
+| --- | --- | --- | --- |
+| **iPhone 正式版（1.14.7）** | iPhone（iOS 26+） | [发布说明](https://github.com/whygugesooslim/Cijianji/releases/latest) · [源码 ZIP](https://github.com/whygugesooslim/Cijianji/archive/refs/tags/v1.14.7.zip) · [`main` 分支](https://github.com/whygugesooslim/Cijianji/tree/main) | 打开工程选 `Diary` → 选 iPhone 按 `⌘R` |
+| **三端预览版（1.15.0）** `当前分支` | **iPhone · iPad · Mac**（26+） | [发布说明](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.2) · [源码 ZIP](https://github.com/whygugesooslim/Cijianji/archive/refs/tags/v1.15.0-preview.2.zip) · [详细构建步骤](#从源码运行) | iPhone / iPad 选 `Diary`；**Mac 选 `DiaryMac`** → 按 `⌘R` |
 
 ---
 

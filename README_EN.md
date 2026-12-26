@@ -16,13 +16,22 @@ Keep words, photos, voice recordings, and sketches inside six living procedural 
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Non--Commercial%201.0-6B7B8C?style=flat-square" alt="Cijianji Non-Commercial License 1.0"></a>
 </p>
 
-[Three Platforms](#three-platforms) · [Six Worlds & Gestures](#six-worlds--gestures) · [Writing & Sealing](#writing-time--sealing) · [Search & On This Day](#on-this-day--combined-search) · [Privacy, Sync & Backup](#privacy-sync--backup) · [Build from Source](#build-from-source) · [Performance](#performance-baseline) · [Developer's Note](#developers-note)
+[Quick Start](#quick-start) · [Three Platforms](#three-platforms) · [Six Worlds & Gestures](#six-worlds--gestures) · [Writing & Sealing](#writing-time--sealing) · [Search & On This Day](#on-this-day--combined-search) · [Privacy & Sync](#privacy-sync--backup) · [Build from Source](#build-from-source) · [Developer's Note](#developers-note)
 
 </div>
 
 ![Overview of Cijianji 1.15.0: Daybreak Nebula home screen, theme arc, light dust, writing, photos & voice, month view, year view, and all six themes](Screenshots/overview.webp)
 
-> **Branch note**: This branch hosts the **1.15.0 (49) Three-Platform Source Preview** ([Release Notes](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.2) · [Build from Source](#build-from-source)). For the stable iPhone release, see the [Latest Release](https://github.com/whygugesooslim/Cijianji/releases/latest).
+---
+
+## Quick Start
+
+> GitHub currently distributes source code only (no prebuilt `.ipa` or `.dmg` binaries yet). Build on a Mac with **Xcode 26.3+**—no account required.
+
+| Release | Supported Devices | Direct Links | How to Run in Xcode |
+| --- | --- | --- | --- |
+| **iPhone Stable (1.14.7)** | iPhone (iOS 26+) | [Release Notes](https://github.com/whygugesooslim/Cijianji/releases/latest) · [Source ZIP](https://github.com/whygugesooslim/Cijianji/archive/refs/tags/v1.14.7.zip) · [`main` branch](https://github.com/whygugesooslim/Cijianji/tree/main) | Select scheme `Diary` → iPhone → `⌘R` |
+| **Three-Platform Preview (1.15.0)** `This branch` | **iPhone · iPad · Mac** (26+) | [Release Notes](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.2) · [Source ZIP](https://github.com/whygugesooslim/Cijianji/archive/refs/tags/v1.15.0-preview.2.zip) · [Build Guide](#build-from-source) | `Diary` for iPhone/iPad; **`DiaryMac` for Mac** → `⌘R` |
 
 ---
 
