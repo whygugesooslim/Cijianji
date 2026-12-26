@@ -7,6 +7,10 @@ struct EditSession: Sendable {
     var day: Day { entry.day }
 }
 
+struct EditConflict: LocalizedError {
+    var errorDescription: String? { "这一天在别处有了改动。本次编辑尚未保存。" }
+}
+
 enum SaveMode { case draft, finish, seal }
 enum MediaFilter: Int, CaseIterable, Sendable {
     case all = 0, photo = 1, audio = 2, drawing = 4
@@ -40,6 +44,16 @@ struct Match: Identifiable, Sendable {
     let excerpt: String
     let late: Bool
     var highlighted = IndexSet()
+    // In the order of this search snapshot, across both pages of the day.
+    // Date-only and media-only browsing do not have a text anchor.
+    var passageIndex: Int?
+
+    func passage(in entry: JournalEntry) -> Passage? {
+        guard id == entry.day, let passageIndex else { return nil }
+        let index = late ? passageIndex - entry.passages.count : passageIndex
+        let parts = late ? entry.late : entry.passages
+        return parts.indices.contains(index) ? parts[index] : nil
+    }
 }
 
 actor JournalStore {
@@ -51,6 +65,7 @@ actor JournalStore {
     private static let recoveryID = "local-recovery-v1"
     private(set) var session: EditSession?
     private var lastRevision = -1
+    private var conflicted = false
     private var writingDay: Day?
     private var closing: Closing?
     private var activeTransfers = 0
@@ -58,7 +73,7 @@ actor JournalStore {
     private(set) var transferRevision = 0
     var synchronizing = false
 
-    private struct Closing: Codable {
+    private struct Closing: Codable, Equatable {
         let day: Day
         let observed: Date
     }
@@ -81,6 +96,7 @@ actor JournalStore {
     // change. A failed write leaves the receipt intact for the next attempt.
     private static func finishClosing(_ prior: Closing, in db: JournalDatabase) throws {
         try db.transaction {
+            guard try db.metadata("closing", as: Closing.self) == prior else { return }
             if var entry = try db.entry(prior.day), entry.sealedAt == nil, !entry.isEmpty {
                 let last = entry.passages.compactMap(\.modifiedAt).max() ?? prior.observed
                 entry.seal(at: max(prior.observed, last), automatic: true)
@@ -132,7 +148,7 @@ actor JournalStore {
     private func noteExpiry(_ window: WritingWindow, at now: Date) throws {
         guard closing == nil, let day = session?.day, day < window.yesterday else { return }
         let expiry = Closing(day: day, observed: now)
-        try db.setMetadata("closing", expiry)
+        try edit { try db.setMetadata("closing", expiry) }
         closing = expiry
     }
 
@@ -148,12 +164,13 @@ actor JournalStore {
         try finishAbandonedOpening()
         let window = WritingWindow(now: now, zone: zone)
         try noteExpiry(window, at: now)
-        let expired = try db.pendingSeals(before: window.yesterday).filter { $0.day != session?.day }
+        let expired = try db.pendingSeals(before: window.yesterday).filter { $0 != session?.day }
         guard !expired.isEmpty else { return }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
         try db.transaction {
-            for var entry in expired {
+            for day in expired {
+                guard var entry = try db.entry(day), !entry.isEmpty, entry.sealedAt == nil else { continue }
                 let start = calendar.startOfDay(for: entry.day.date(in: zone))
                 let cutoff = calendar.date(byAdding: .day, value: 2, to: start) ?? now
                 let last = entry.passages.compactMap { $0.modifiedAt ?? $0.beganAt }.max() ?? cutoff
@@ -183,7 +200,29 @@ actor JournalStore {
         let ticket = EditSession(entry: entry)
         session = ticket
         lastRevision = -1
+        conflicted = false
         return ticket
+    }
+
+    private func edit<T>(_ change: () throws -> T) throws -> T {
+        guard let session else { throw JournalFailure.expired }
+        guard !conflicted else { throw EditConflict() }
+        // A locked visit owns a private encrypted snapshot. Its in-memory
+        // database is intentionally empty until the writer taps Done.
+        if writing != nil { return try db.transaction(change) }
+        do { return try db.editTransaction(session, change) }
+        catch let conflict as EditConflict {
+            conflicted = true
+            throw conflict
+        }
+    }
+
+    // Retain the live editor and its media until the user has copied or
+    // explicitly discarded the unsaved work. Never delete the other edit.
+    func discardConflictedEdit(_ ticket: EditSession) throws {
+        guard conflicted, session?.id == ticket.id else { throw JournalFailure.expired }
+        session = nil
+        closing = nil
     }
 
     // Recheck the exact destination after decoding. No suspension or
@@ -195,8 +234,8 @@ actor JournalStore {
         guard session?.id == ticket.id, target.day != ticket.day else { throw JournalFailure.expired }
         try settle(at: now, zone: zone)
         guard target.editable(in: WritingWindow(now: now, zone: zone)) else { throw JournalFailure.sealed }
-        guard (try db.entry(target.day) ?? JournalEntry(day: target.day)) == target else { throw JournalFailure.busy }
-        let previous = try save(parts, in: ticket, revision: revision, mode: .finish, at: now, zone: zone)
+        let previous = try save(parts, in: ticket, revision: revision, mode: .finish, at: now, zone: zone,
+                                checking: target)
         return (previous, openSession(for: target))
     }
 
@@ -215,12 +254,10 @@ actor JournalStore {
 
     // Only this live session may finish yesterday's work after midnight.
     func save(_ parts: [Passage], in ticket: EditSession, revision: Int, mode: SaveMode,
-              at now: Date = .now, zone: TimeZone = .current) throws -> JournalEntry {
+              at now: Date = .now, zone: TimeZone = .current, checking target: JournalEntry? = nil) throws -> JournalEntry {
         guard session?.id == ticket.id, revision > lastRevision else { throw JournalFailure.expired }
         if writing != nil && mode == .seal { throw JournalFailure.busy }
         try noteExpiry(WritingWindow(now: now, zone: zone), at: now)
-        // This actor serializes the live writer. Sync and imports cannot mutate
-        // its day until the session ends. Move updates both snapshots below.
         try db.checkAccess()
         guard let previousEntry = session?.entry else { throw JournalFailure.expired }
         var entry = previousEntry
@@ -262,17 +299,22 @@ actor JournalStore {
                 return entry
             }
         }
-        if expired && mode != .draft {
-            try db.transaction {
-                if !entry.isEmpty || !entry.removals.isEmpty { try db.put(entry) }
-                try db.clearClosing()
+        let originals = media.pendingProofs(for: entry)
+        try edit {
+            if let target, (try db.entry(target.day) ?? JournalEntry(day: target.day)) != target {
+                throw JournalFailure.busy
             }
-            closing = nil
-        } else if entry != previousEntry || writing != nil {
-            try db.put(entry, draft: mode == .draft)
-        } else if mode == .finish {
-            try db.finishIndex(entry)
+            if expired && mode != .draft {
+                if !entry.isEmpty || !entry.removals.isEmpty { try db.put(entry, originals: originals) }
+                try db.clearClosing()
+            } else if entry != previousEntry || writing != nil || !originals.isEmpty {
+                try db.put(entry, draft: mode == .draft, originals: originals)
+            } else if mode == .finish {
+                try db.finishIndex(entry)
+            }
         }
+        if expired && mode != .draft { closing = nil }
+        media.committed(originals)
         lastRevision = revision
         if mode == .draft { session?.entry = entry }
         else { session = nil }
@@ -281,37 +323,32 @@ actor JournalStore {
 
     func remove(_ ticket: EditSession, at now: Date = .now, zone: TimeZone = .current) throws {
         guard writing == nil else { throw JournalFailure.busy }
-        guard session?.id == ticket.id else { throw JournalFailure.expired }
-        var entry = try db.entry(ticket.day) ?? ticket.entry
+        guard let current = session, current.id == ticket.id else { throw JournalFailure.expired }
+        var entry = current.entry
         let window = WritingWindow(now: now, zone: zone)
         try noteExpiry(window, at: now)
         guard closing == nil, entry.editable(in: window) else { throw JournalFailure.sealed }
         entry.setContent([], at: now)
-        try db.put(entry)
+        try edit { try db.put(entry) }
         session = nil
     }
 
     func move(_ id: UUID, in ticket: EditSession, at now: Date = .now,
               zone: TimeZone = .current) throws -> JournalEntry {
         guard writing == nil else { throw JournalFailure.busy }
-        guard session?.id == ticket.id else { throw JournalFailure.expired }
+        guard let current = session, current.id == ticket.id else { throw JournalFailure.expired }
         let window = WritingWindow(now: now, zone: zone)
         try noteExpiry(window, at: now)
         guard closing == nil else { throw JournalFailure.sealed }
-        let other = window.other(than: ticket.day)
-        let updated = try db.transaction {
-            guard var from = try db.entry(ticket.day), from.editable(in: window),
-                  let part = from.passages.first(where: { $0.id == id }) else { throw JournalFailure.sealed }
-            var to = try db.entry(other) ?? JournalEntry(day: other)
-            guard to.editable(in: window) else { throw JournalFailure.sealed }
-            from.setContent(from.passages.filter { $0.id != id }, at: now)
-            var moved = part
-            moved.modifiedAt = from.removals[id]
-            to.setContent((to.passages.filter { $0.id != id } + [moved]).sorted {
-                ($0.beganAt ?? now) < ($1.beganAt ?? now)
-            }, at: now)
+        let other = window.other(than: current.day)
+        let updated = try edit {
+            var from = current.entry
+            let previous = try db.entry(other) ?? JournalEntry(day: other)
+            var to = previous
+            try from.move(id, to: &to, in: window)
+            if try agreement() != nil { try FolderHistory.noteMove(id, from: from, in: db) }
             try db.put(from)
-            try db.put(to)
+            if previous != to { try db.put(to) }
             return from
         }
         session?.entry = updated
@@ -418,7 +455,7 @@ actor JournalStore {
             }
             guard (try? FileFrames.regularSize(file)) != nil else { continue }
             guard canMaintainLibrary else { return }
-            try FileManager.default.removeItem(at: file)
+            try media.removeOriginal(at: file)
         }
     }
 }

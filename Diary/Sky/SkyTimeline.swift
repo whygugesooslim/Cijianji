@@ -80,6 +80,8 @@ enum SkyLevel: Int {
 /// One per open notebook. The paper can take the whole sky view off screen.
 /// Keep only the last screen's light masks, never the backdrop or its layers.
 @MainActor final class SkyLayout {
+    var camera = SkyCache.initialCamera
+    weak var scene: SkyArt?
     private var last: (days: [Day], hours: [Day: Int]?, timeline: SkyTimeline)?
     private weak var backdrop: SkyArt?
     private var lights: [Int: SkyBeaconPaint] = [:]
@@ -104,13 +106,72 @@ enum SkyLevel: Int {
     }
 
     func clear() {
+        camera = SkyCache.initialCamera
+        scene = nil
         last = nil
         lights.removeAll()
         backdrop = nil
     }
 }
 
-/// Distances use screen heights, so a turn of the wheel moves the same fraction on every iPhone.
+/// The civil date survives an insertion or removal anywhere in the timeline.
+/// Offsets use screen heights and remain independent of the number of entries.
+struct SkyBookmark {
+    let day: Day
+    let offset: CGFloat
+    let time: CGFloat
+    var fromMonth = false
+    var lightOffset: CGFloat?
+
+    func position(in timeline: SkyTimeline, days: [Day]) -> CGFloat? {
+        guard let index = days.firstIndex(of: day), timeline.entries.indices.contains(index) else { return nil }
+        return timeline.entries[index].distance + offset
+    }
+}
+
+/// Vertical travel in screen heights. Lifting at the same point or paging
+/// with VoiceOver moves the viewport without contributing a velocity sample.
+struct SkyScroll {
+    var position: CGFloat = 0
+    private var velocity: CGFloat = 0
+    private var direction: CGFloat = 1
+    var fast: Bool { abs(velocity) > 0.1 }
+    // At the speed cap this projects less than the smallest gap between days.
+    var ahead: CGFloat { position + velocity * 0.055 }
+
+    mutating func stop() { velocity = 0 }
+
+    mutating func move(to value: CGFloat, in timeline: SkyTimeline, sample: TimeInterval? = nil) {
+        let next = timeline.entries.isEmpty ? value : max(-0.32, min(timeline.last + 1.04, value))
+        if let sample {
+            let speed = (next - position) / max(0.008, sample)
+            velocity = max(-1.9, min(1.9, velocity * 0.65 + speed * 0.35))
+        }
+        position = next
+    }
+
+    /// Return true only on the frame that can drop back to the idle refresh rate.
+    mutating func advance(_ dt: CGFloat, theme: SkyTheme, in timeline: SkyTimeline) -> Bool {
+        let drift: CGFloat = switch theme {
+        case .nebula: 0.0044
+        case .galaxy: 0.0073
+        case .fragments: 0.011
+        case .glass, .mist: 0.0085
+        case .whiteNebula: 0.0068
+        case .cloudDream: 0.0054
+        }
+        if !timeline.entries.isEmpty {
+            if position > timeline.last + 0.17 { direction = -1 }
+            if position < -0.18 { direction = 1 }
+        }
+        let wasFast = fast
+        move(to: position + dt * (velocity + direction * drift), in: timeline)
+        velocity *= exp(-dt * 4.9)
+        return wasFast && !fast
+    }
+}
+
+/// Distances are measured along the long axis of the original painted strip.
 struct SkyTimeline {
     struct Entry {
         let civil: Day
@@ -225,6 +286,49 @@ struct SkyTimeline {
 
     var last: CGFloat { entries.last?.distance ?? 0 }
 
+    // The opening of First Light belongs to this window, not the shared strip.
+    // Keep its altitude when newer entries arrive. Inserting older days changes
+    // the altitude of the bookmarked day and the opening by the same amount.
+    private var openingAltitude: CGFloat?
+    var fieldOrigin: CGFloat { last - (openingAltitude ?? 0) }
+    var baseline: CGFloat { openingAltitude == nil ? Self.horizon : 0.5 }
+
+    mutating func frameFirstLight(_ enabled: Bool, keeping old: SkyTimeline? = nil,
+                                  from before: CGFloat = 0, to after: CGFloat = 0, worldScroll: CGFloat = 0) {
+        guard enabled else { openingAltitude = nil; return }
+        // A selector may already be showing a patch far from the first screen.
+        guard let old, let anchor = old.openingAltitude else {
+            openingAltitude = last - after + worldScroll
+            return
+        }
+        let shift = (last - after) - (old.last - before)
+        // Do not let subtraction noise move an existing light across a pixel row.
+        openingAltitude = abs(shift) < 1e-9 ? anchor : anchor + shift
+    }
+
+    // Cloud hours change the distance between days. Keep the fraction of
+    // the gap, even when the closest day would change in the other layout.
+    func matchingScroll(_ position: CGFloat, in previous: SkyTimeline) -> CGFloat {
+        guard entries.count == previous.entries.count, !entries.isEmpty else { return position }
+        let end = previous.lowerBound(position)
+        if end == 0 { return position }
+        if end == entries.count { return last + (position - previous.last) }
+        let start = previous.entries[end - 1].distance
+        let fraction = (position - start) / (previous.entries[end].distance - start)
+        return mix(entries[end - 1].distance, entries[end].distance, fraction)
+    }
+
+    func bookmark(_ index: Int, at scroll: CGFloat, time: CGFloat, fromMonth: Bool = false) -> SkyBookmark {
+        let day = entries[index]
+        return SkyBookmark(day: day.civil, offset: scroll - day.distance, time: time, fromMonth: fromMonth,
+                           lightOffset: openingAltitude.map { day.altitude - $0 })
+    }
+
+    mutating func restoreFirstLight(_ mark: SkyBookmark) {
+        guard openingAltitude != nil, let offset = mark.lightOffset, let index = focus(mark.day) else { return }
+        openingAltitude = entries[index].altitude - offset
+    }
+
     func rank(_ index: Int) -> Int { entries.count - 1 - index }
 
     // The same seed positions both visible lights and dates entering during a pinch.
@@ -241,7 +345,7 @@ struct SkyTimeline {
             if seed & 1 != 0 { x = 1 - x }
             x = min(0.79, max(0.21, x))
         }
-        return CGPoint(x: x, y: Self.horizon + entries[index].altitude)
+        return CGPoint(x: x, y: baseline + (entries[index].altitude - (openingAltitude ?? 0)))
     }
 
     func freedom(_ index: Int) -> ClosedRange<CGFloat> {
@@ -272,7 +376,7 @@ struct SkyTimeline {
 
     /// The seven-slot ceiling applies to interactive days, not decorative dust or the month overview.
     func visible(at scroll: CGFloat) -> Range<Int> {
-        let top = Self.horizon + scroll
+        let top = baseline + scroll
         let start = lowerBound(top - 1.01)
         let end = min(start + 7, lowerBound(top + 0.01))
         return start..<end

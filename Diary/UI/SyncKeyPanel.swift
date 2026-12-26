@@ -6,11 +6,12 @@ struct FolderSyncPanel: View {
     @Environment(\.measuringDrawer) private var measuring
     private var saved: Set<String> { sync.savedFolders }
     @State private var confirmingForget = false
+    @State private var reviewing = false
     private var sync: FolderSync { book.sync }
 
     var body: some View {
         Form {
-            if let request = sync.pairing, !measuring {
+            if let request = sync.pairing, !measuring, book.ownsSettings {
                 SyncKeyPanel(book: book, request: request).id(request.id)
             } else if let link = sync.link {
                 Section {
@@ -31,6 +32,11 @@ struct FolderSyncPanel: View {
                         Text("上次核对文件夹  \(last.formatted(date: .abbreviated, time: .shortened))")
                     }
                     if sync.limited { Text("自动同步已暂停，仍可手动同步。") }
+                }
+                if sync.hasConflicts {
+                    Button("核对异稿") { reviewing = true }
+                        .disabled(sync.running || sync.configuring || !book.ownsSettings)
+                        .accessibilityIdentifier("folder.review")
                 }
                 Section {
                     SyncFolderButton(book: book)
@@ -63,7 +69,7 @@ struct FolderSyncPanel: View {
                     }
                 } footer: {
                     if let message = sync.message { Text(message) }
-                    Text("在 iCloud 云盘新建一个专用空文件夹。其他设备选择同一文件夹，输入同步恢复密钥。选「我的 iPhone」只能在本机保存。")
+                    Text("在 iCloud 云盘新建一个专用空文件夹。其他设备选择同一文件夹，输入同步恢复密钥。选本机文件夹只能在这台设备上保存。")
                 }
                 Section {
                     Text("开启后，日记和附件在本机加密，再与文件夹中的记录合并。修改和删除也会同步。")
@@ -76,14 +82,24 @@ struct FolderSyncPanel: View {
         .privacySensitive()
         .navigationTitle("文件夹同步")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $reviewing) {
+            if book.ownsSettings, lock.status == .open, !lock.covered {
+                WritingReviewPanel(sync: sync) {
+                    do { try await book.refresh(afterLibraryChange: true) }
+                    catch { book.notice = error.localizedDescription }
+                    await book.syncFolder(manual: true)
+                }
+            }
+        }
         .onChange(of: sync.pairing?.id, initial: true) { _, id in
-            if !measuring { lock.settingUp = id != nil }
+            if !measuring, book.ownsSettings { lock.settingUp = id != nil }
         }
         .onChange(of: lock.status) { _, status in
-            if !measuring && status != .open { sync.cancelPairing() }
+            if status != .open { reviewing = false }
+            if !measuring, book.ownsSettings, status != .open { sync.cancelPairing() }
         }
         .onDisappear {
-            guard !measuring else { return }
+            guard !measuring, book.ownsSettings else { return }
             lock.settingUp = false
             if sync.pairing != nil || sync.configuring { sync.cancelPairing() }
         }

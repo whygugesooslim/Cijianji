@@ -42,7 +42,7 @@ void sky_wind(float *xy) {
 
 // Search inside the visible span, excluding the pullback margins on both sides.
 SkyLanding sky_sunlit_site(const uint8_t *rgba, int w, int h, int span, int row, float x,
-                            float low, float high) {
+                            float low, float high, int firstLight) {
     const Pixel *field = (const Pixel *)rgba;
     SkyLanding best = {x, 0};
     if (!rgba || span<64 || w<span || row<0 || row>=h) return best;
@@ -59,8 +59,13 @@ SkyLanding sky_sunlit_site(const uint8_t *rgba, int w, int h, int span, int row,
             if (a*a+b*b<=5) middle += l;
         }
         float mean=sum/63, detail=sqrtf(fmaxf(0,squares/63-mean*mean));
-        float value = -.62f*fabsf(mean-191) + .58f*detail
-                      + .45f*(middle/21-mean) - 72*fabsf(dx) - 215*fabsf(dy);
+        // A white point is legible against a quiet midtone. Leave bright
+        // cloud crests free and retain the usual light-seeking rule elsewhere.
+        float value = firstLight
+            ? -.5f*fabsf(mean-190) - .54f*fabsf(middle/21-187) - .46f*detail
+              - 53*fabsf(dx) - 173*fabsf(dy)
+            : -.62f*fabsf(mean-191) + .58f*detail
+              + .45f*(middle/21-mean) - 72*fabsf(dx) - 215*fabsf(dy);
         if (value>score) {
             best = (SkyLanding){u,dy};
             score = value;
@@ -72,7 +77,7 @@ SkyLanding sky_sunlit_site(const uint8_t *rgba, int w, int h, int span, int row,
 // Fixed source coordinates for a world row. Reflect the thin side margins
 // that appear while pinching, and interpolate the material across its ends.
 static Pixel daylightSample(const Pixel *p, int w, int h, SkyDayRow r, float x) {
-    float u = 1 - fabsf(1 - fabsf(r.x + r.scale*x));
+    float u = daylightX(r.x, r.scale, x);
     float fx = limit(u*w-.5f, 0, w-1), fy = r.y*h-.5f;
     int left = (int)fx, top = (int)floorf(fy);
     float a = fx-left, b = fy-top;
@@ -97,9 +102,7 @@ void sky_daylight_row(uint8_t *rgba, int width, const uint8_t *data, int w, int 
         Pixel p = daylightSample(src,w,h,current,x);
         if (transition<1) {
             Pixel q = daylightSample(src,w,h,previous,x);
-            float t = transition;
-            float a = curve(t+.6f*t*(1-t)*sinf(x*9+current.x*29+t*.7f));
-            p = (Pixel){byte(mix(q.r,p.r,a)),byte(mix(q.g,p.g,a)),byte(mix(q.b,p.b,a)),255};
+            p = daylightJoin(p, q, x, current.x, transition);
         }
         out[i] = p;
     }

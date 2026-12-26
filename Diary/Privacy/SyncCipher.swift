@@ -25,27 +25,35 @@ final class SyncAsset: Sendable {
     deinit { temporary.discard() }
 }
 
-struct AttachmentProof: Codable, Equatable, Sendable {
-    let fileName: String
-    let size: UInt64
-    let digest: Data
-}
-
 struct SyncSnapshot: Codable, Equatable, Sendable {
     let entry: JournalEntry
     let proofs: [String: AttachmentProof]
 
     let revision: Int64
+    // Only encrypted folder snapshots carry causality. Older readers ignore
+    // this member, and old pages with no clocks are still valid.
+    var clocks: [UUID: [String: Int64]]?
+    var moved: Set<UUID>?
 
     func validate() throws {
         guard revision > 0 else { throw JournalFailure.invalid }
         try entry.validate()
+        if let moved {
+            guard clocks != nil, moved.isSubset(of: entry.removals.keys) else { throw JournalFailure.invalid }
+        }
+        if let clocks {
+            let ids = Set((entry.passages + entry.late).map(\.id)).union(entry.removals.keys)
+            guard ids == Set(clocks.keys), clocks.values.allSatisfy({ clock in
+                !clock.isEmpty && clock.allSatisfy { $0.key.hasPrefix("entry-") && $0.value > 0 }
+            }) else { throw JournalFailure.invalid }
+        }
         var unique = [UUID: MediaFile]()
         for file in entry.media {
             if let prior = unique[file.id], prior != file { throw JournalFailure.invalid }
             unique[file.id] = file
-            guard let proof = proofs[file.id.uuidString], proof.digest.count == 32,
-                  proof.fileName == file.fileName else { throw JournalFailure.invalid }
+            guard let proof = proofs[file.id.uuidString], proof.valid(for: file.fileName) else {
+                throw JournalFailure.invalid
+            }
         }
         guard proofs.count == unique.count else { throw JournalFailure.invalid }
     }
@@ -125,24 +133,18 @@ struct SyncCipher: Sendable {
         return item
     }
 
-    @concurrent func encrypt(_ file: MediaFile, from media: MediaVault) async throws -> (SyncAsset, AttachmentProof) {
+    @concurrent func encrypt(_ file: MediaFile, from media: MediaVault,
+                             expected: AttachmentProof? = nil) async throws -> (SyncAsset, AttachmentProof) {
         let asset = try SyncAsset()
         let output = try FileHandle(forWritingTo: asset.url)
         defer { try? output.close() }
         let frames = try FileFrames.media(output, name: file.fileName, key: key, writing: true)
-        var length: UInt64 = 0
-        var hash = SHA256()
-        try media.withInput(media.url(for: file)) { size, read in
-            length = size
+        let proof = try media.withOriginal(file.fileName, expected: expected) { size, read in
             try frames.write(FileFrames.word(size))
-            try FileFrames.chunks(size) { count in
-                let piece = try read(count)
-                hash.update(data: piece)
-                try frames.write(piece)
-            }
+            try FileFrames.chunks(size) { try frames.write(read($0)) }
         }
         try output.close()
-        return (asset, AttachmentProof(fileName: file.fileName, size: length, digest: Data(hash.finalize())))
+        return (asset, proof)
     }
 
     /// A nil destination verifies a previously published file without replacing the local one.
@@ -153,22 +155,20 @@ struct SyncCipher: Sendable {
     }
 
     func checkOriginal(at url: URL, file: MediaFile, proof: AttachmentProof, into media: MediaVault? = nil) throws {
-        guard proof.fileName == file.fileName else { throw FolderFailure.invalidObject }
+        guard proof.valid(for: file.fileName) else { throw FolderFailure.invalidObject }
         let input = try FileHandle(forReadingFrom: url)
         defer { try? input.close() }
         do {
             let frames = try FileFrames.media(input, name: file.fileName, key: key, writing: false)
             let size = try frames.mediaSize(stored: FileFrames.regularSize(url))
             guard proof.size == size else { throw FolderFailure.invalidObject }
-            var hash = SHA256()
+            let measurement = AttachmentProof.Measurement()
             func read(_ count: Int) throws -> Data {
                 try Task.checkCancellation()
-                let piece = try frames.read(count)
-                hash.update(data: piece)
-                return piece
+                return try measurement.add(frames.read(count))
             }
             func validate() throws {
-                guard try FileFrames.atEnd(input), Data(hash.finalize()) == proof.digest else {
+                guard try FileFrames.atEnd(input), measurement.proof(file.fileName) == proof else {
                     throw FolderFailure.invalidObject
                 }
             }
@@ -194,9 +194,13 @@ actor SyncKeychain: SyncSecrets {
     private func query(_ folderID: String? = nil) -> [String: Any] {
         var request: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecUseDataProtectionKeychain as String: true,
             kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "Diary") + ".folder-sync.v1"
         ]
+        // The isolated Mac trial uses ad-hoc signing without an access group.
+        // Select the local login keychain up front, never on a read failure.
+        #if !DIARY_MAC_TRIAL
+        request[kSecUseDataProtectionKeychain as String] = true
+        #endif
         request[kSecAttrAccount as String] = folderID
         return request
     }
@@ -239,8 +243,10 @@ actor SyncKeychain: SyncSecrets {
 
     private func save(_ bytes: Data, for folderID: String) throws {
         let request = query(folderID)
-        let values: [String: Any] = [kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-                                     kSecValueData as String: bytes]
+        var values: [String: Any] = [kSecValueData as String: bytes]
+        #if !DIARY_MAC_TRIAL
+        values[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        #endif
         let result = SecItemUpdate(request as CFDictionary, values as CFDictionary)
         if result == errSecItemNotFound {
             let item = request.merging(values) { _, new in new }

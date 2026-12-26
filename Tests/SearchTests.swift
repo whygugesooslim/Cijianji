@@ -3,8 +3,88 @@ import XCTest
 
 @MainActor
 final class SearchTests: XCTestCase {
+    func testPreviewBoundariesMatchDraftsAndIndexesForWholeCharacters() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try JournalDatabase(folder: root)
+        let endings = ["👩‍👩‍👧‍👦", "e\u{301}", "1️⃣", "🇨🇳", "𠀀\u{E0100}", "a" + String(repeating: "\u{301}", count: 220)]
+        let samples = endings.map { String(repeating: "字", count: 65) + $0 }
+        for (n, sample) in samples.enumerated() {
+            let time = Sample.midday - Double(n) * 86_400
+            let part = Sample.note(sample + "末尾", at: time)
+            var entry = JournalEntry(day: Day(time, zone: .gmt), passages: [part])
+            if n.isMultiple(of: 2) {
+                entry.passages = []
+                entry.seal(at: time)
+                entry.late = [part]
+            }
+            try db.put(entry, draft: true)
+        }
+        let dates = Day(Sample.midday - Double(samples.count) * 86_400, zone: .gmt)...Day(Sample.midday, zone: .gmt)
+        for indexed in [false, true] {
+            if indexed { while try db.indexBatch() {} }
+            for query in ["", "-没有这个词"] {
+                let results = try db.matches(query, dates: dates)
+                XCTAssertEqual(results.map(\.excerpt), samples)
+                XCTAssertEqual(results.map(\.late), samples.indices.map { $0.isMultiple(of: 2) })
+            }
+        }
+    }
+
     private func marked(_ hit: Match) -> String {
         String(hit.excerpt.enumerated().compactMap { hit.highlighted.contains($0.offset) ? $0.element : nil })
+    }
+
+    func testCaptionExcerptSkipsOnlyStrandedPunctuationBeforeALineBreak() throws {
+        func match(_ text: String, _ term: String = "长椅", media: MediaFilter = .all, simple: Bool = false) throws -> Match {
+            var day = SearchDay(key: "2026-12-26", query: JournalQuery(term), media: media,
+                                ordinary: MediaFilter.photo.rawValue, additional: 0)
+            try day.consider(text, part: 0, late: false, simple: simple)
+            return try XCTUnwrap(day.result())
+        }
+        for simple in [true, false] {
+            for media in [MediaFilter.all, .photo] {
+                let hit = try match("雨停了。\n公园门口那张长椅", media: media, simple: simple)
+                XCTAssertEqual(hit.excerpt, "公园门口那张长椅")
+                XCTAssertEqual(hit.highlighted, IndexSet([6, 7]))
+            }
+        }
+        let multi = try match("雨停了。\r\n那长椅在河边", "长椅 河边")
+        XCTAssertEqual(multi.excerpt, "那长椅在河边")
+        XCTAssertEqual(marked(multi), "长椅河边")
+        let quoted = try match("雨停了！”\n「公园门口的长椅」")
+        XCTAssertEqual(quoted.excerpt, "「公园门口的长椅」")
+        XCTAssertEqual(marked(quoted), "长椅")
+        XCTAssertEqual(try match("雨停了。\n公园门口那张长椅", "。").highlighted, IndexSet(integer: 3))
+        XCTAssertEqual(try match("收起伞🪶\n公园那张长椅").excerpt, "起伞🪶 公园那张长椅")
+    }
+
+    func testSearchLocatesTheMatchedPassageOnItsOwnPage() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try JournalDatabase(folder: root)
+        let day = try XCTUnwrap(Day("2026-12-26"))
+        let first = Sample.note("木桥"), last = Sample.note("朝北的小山")
+        var entry = JournalEntry(day: day, passages: [first, last])
+        entry.seal(at: Sample.midday)
+        var copy = last
+        copy.blocks = [DiaryBlock(text: "傍晚的渡船")]
+        copy.place = "旧码头"
+        entry.late = [Sample.note("最靠海的那张长椅"), copy]
+        for draft in [true, false] {
+            try db.put(entry, draft: draft)
+            let hit = try XCTUnwrap(db.matches("旧码头").first)
+            XCTAssertEqual(hit.passageIndex, 3)
+            XCTAssertTrue(hit.late)
+            XCTAssertEqual(hit.passage(in: entry), copy)
+            var shorter = entry
+            shorter.late.removeLast()
+            XCTAssertNil(hit.passage(in: shorter))
+            let multi = try XCTUnwrap(db.matches("渡船 小山").first)
+            XCTAssertFalse(multi.late)
+            XCTAssertEqual(multi.passage(in: entry), last)
+            XCTAssertNil(try db.matches("-下雪", dates: day...day).first?.passageIndex)
+        }
     }
 
     func testHighlightsKeepCharacterOffsetsAcrossLineEndings() throws {

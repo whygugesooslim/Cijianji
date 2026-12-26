@@ -1,19 +1,5 @@
 import SwiftUI
 
-/// The civil date survives an insertion or removal anywhere in the timeline.
-/// Offsets use screen heights and remain independent of the number of entries.
-struct SkyBookmark {
-    let day: Day
-    let offset: CGFloat
-    let time: CGFloat
-    var fromMonth = false
-
-    func position(in timeline: SkyTimeline, days: [Day]) -> CGFloat? {
-        guard let index = days.firstIndex(of: day), timeline.entries.indices.contains(index) else { return nil }
-        return timeline.entries[index].distance + offset
-    }
-}
-
 struct DiarySky: View {
     let days: [Day]
     let focus: Day?
@@ -30,6 +16,7 @@ struct DiarySky: View {
     let painted: (SkyTheme) -> Void
     let onCompose: () -> Void
     let bookmark: SkyBookmark?
+    var writingScroll: CGFloat?
     let onVisible: ([Day]) -> Void
     let onRead: (SkyBookmark, @escaping @MainActor () -> Void) -> Void
     let cancelRead: () -> Void
@@ -63,48 +50,6 @@ private struct SkyHost: UIViewRepresentable {
     static func dismantleUIView(_ view: SkySurface, coordinator: ()) { view.stop() }
 }
 
-/// Vertical travel in screen heights. Lifting at the same point or paging
-/// with VoiceOver moves the viewport without contributing a velocity sample.
-struct SkyScroll {
-    var position: CGFloat = 0
-    private var velocity: CGFloat = 0
-    private var direction: CGFloat = 1
-    var fast: Bool { abs(velocity) > 0.1 }
-    // At the speed cap this projects less than the smallest gap between days.
-    var ahead: CGFloat { position + velocity * 0.055 }
-
-    mutating func stop() { velocity = 0 }
-
-    mutating func move(to value: CGFloat, in timeline: SkyTimeline, sample: TimeInterval? = nil) {
-        let next = timeline.entries.isEmpty ? value : max(-0.32, min(timeline.last + 1.04, value))
-        if let sample {
-            let speed = (next - position) / max(0.008, sample)
-            velocity = max(-1.9, min(1.9, velocity * 0.65 + speed * 0.35))
-        }
-        position = next
-    }
-
-    /// Return true only on the frame that can drop back to the idle refresh rate.
-    mutating func advance(_ dt: CGFloat, theme: SkyTheme, in timeline: SkyTimeline) -> Bool {
-        let drift: CGFloat = switch theme {
-        case .nebula: 0.0044
-        case .galaxy: 0.0073
-        case .fragments: 0.011
-        case .glass, .mist: 0.0085
-        case .whiteNebula: 0.0068
-        case .cloudDream: 0.0054
-        }
-        if !timeline.entries.isEmpty {
-            if position > timeline.last + 0.17 { direction = -1 }
-            if position < -0.18 { direction = 1 }
-        }
-        let wasFast = fast
-        move(to: position + dt * (velocity + direction * drift), in: timeline)
-        velocity *= exp(-dt * 4.9)
-        return wasFast && !fast
-    }
-}
-
 @MainActor
 private final class SkyClock {
     weak var surface: SkySurface?
@@ -127,7 +72,13 @@ final class SkySurface: UIView {
     private var arrival: (time: CGFloat, origin: CGFloat)?
     private var link: CADisplayLink?
     private var previous: TimeInterval?
-    private var active = false
+    private var active = false {
+        didSet {
+            isUserInteractionEnabled = active
+            accessibilityElementsHidden = !active
+            controls.setActionsVisible(active)
+        }
+    }
     // A settled choice can replace the paused sky without resuming touches or its clock.
     private var foreground = false
     private var appPaused = false
@@ -143,6 +94,7 @@ final class SkySurface: UIView {
     private var guideStart: CGFloat = 0
     private var guideExpiry: Task<Void, Never>?
     private var menuPortraits: ScenePortraits?
+    private var selectorScroll: CGFloat = 0
     private var menuTask: Task<Void, Never>?
     private var awaitingPinch = false
 
@@ -177,6 +129,7 @@ final class SkySurface: UIView {
     init(_ content: DiarySky) {
         self.content = content
         timeline = content.timeline
+        timeline.frameFirstLight(SkyPlatform.largeScreen && content.theme == .whiteNebula)
         super.init(frame: .zero)
         backgroundColor = .clear
         isMultipleTouchEnabled = true
@@ -201,11 +154,14 @@ final class SkySurface: UIView {
         if let mark = content.bookmark, mark.fromMonth || mark.day == content.focus,
            let restored = mark.position(in: timeline, days: content.days) {
             scroll.position = restored
+            timeline.restoreFirstLight(mark)
             clock = mark.time
             if mark.fromMonth {
                 focus = content.days.firstIndex(of: mark.day)
                 zoom.settle(.month, motion: false)
             }
+        } else if SkyPlatform.largeScreen, content.theme == .whiteNebula, let world = content.writingScroll {
+            timeline.frameFirstLight(true, to: scroll.position, worldScroll: world)
         }
         if content.restoreMenu { controls.setMenu(true, motion: false) }
         let center = NotificationCenter.default
@@ -228,8 +184,8 @@ final class SkySurface: UIView {
         zoom.settle(level, motion: false)
         focus = timeline.focus(day)
         scroll.position = focus.map { timeline.entries[$0].distance } ?? 0
-        if focus == 0 {
-            let start: CGFloat = content.theme.isDaylight ? 0.26 : 0.22
+        if focus == 0, !(SkyPlatform.largeScreen && content.theme == .whiteNebula) {
+            let start: CGFloat = SkyPlatform.largeScreen ? 0.014 : content.theme.isDaylight ? 0.26 : 0.22
             scroll.position += min(start, max(0, timeline.last - 0.28) * 0.64)
         }
         resetContact()
@@ -249,7 +205,7 @@ final class SkySurface: UIView {
         stopLoading()
         let theme = content.theme
         let offset = scroll.position
-        let position = offset - timeline.last
+        let position = offset - timeline.fieldOrigin
         let cached = SkyCache.ready(theme, at: position)
         let lights = level == .home && (theme == .nebula || theme.isRiver) && !timeline.entries.isEmpty
         let prior = content.layout?.takeLights(for: cached) ?? [:]
@@ -285,13 +241,13 @@ final class SkySurface: UIView {
     private func extend(to position: CGFloat) {
         guard refill == nil, departure == nil, active, window != nil else { return }
         let theme = content.theme
-        refill = Task { [weak self] in
-            let next = await SkyCache.load(theme, at: position, advance: true)
+        refill = Task { [weak self, source = renderer?.art] in
+            let next = await SkyCache.load(theme, at: position, advance: true, sharing: source)
             guard let self, !Task.isCancelled else { return }
             refill = nil
             guard active, window != nil, let next, let renderer, renderer.art.theme == theme else { return }
-            let from = (arrival?.origin ?? scroll.position) - timeline.last
-            let now = (route?.scroll ?? scroll.position) - timeline.last
+            let from = (arrival?.origin ?? scroll.position) - timeline.fieldOrigin
+            let now = (route?.scroll ?? scroll.position) - timeline.fieldOrigin
             let current = renderer.art
             // A swipe can outrun the requested month while it is painting.
             // Leave the complete calendar in place and request the new target.
@@ -447,8 +403,6 @@ final class SkySurface: UIView {
         // A failed attempt to write (both days sealed) returns to a usable sky.
         let resume = !active && enabled && !zoom.moving && zoom.value != level.zoom
         active = enabled
-        isUserInteractionEnabled = enabled
-        accessibilityElementsHidden = !enabled
         if enabled, next.overview.wrappedValue {
             Task { @MainActor [weak self] in
                 guard let self, active, content.overview.wrappedValue else { return }
@@ -456,11 +410,14 @@ final class SkySurface: UIView {
                 settle(.month)
             }
         }
+        let prior = timeline, before = scroll.position
         var anchored = false
         if datesChanged || layoutChanged || hoursChanged {
             let updated = content.timeline
             let center = level == .home ? timeline.centered(at: scroll.position) : focus
-            if let center, priorDays.indices.contains(center),
+            if SkyPlatform.largeScreen, !datesChanged, level == .home {
+                scroll.position = updated.matchingScroll(before, in: timeline)
+            } else if let center, priorDays.indices.contains(center),
                let index = content.days.firstIndex(of: priorDays[center]) {
                 let delta = scroll.position - timeline.entries[center].distance
                 scroll.position = updated.entries[index].distance + delta
@@ -480,9 +437,15 @@ final class SkySurface: UIView {
         if (datesChanged || focusChanged) && !anchored {
             position(at: content.focus, sameLayout: !datesChanged && !themeChanged && !hoursChanged)
         }
+        if themeChanged || datesChanged {
+            timeline.frameFirstLight(SkyPlatform.largeScreen && content.theme == .whiteNebula,
+                                     keeping: themeChanged ? nil : prior, from: before, to: scroll.position,
+                                     worldScroll: selectorScroll)
+        }
+        if enabled { selectorScroll = 0 }
         if hoursChanged { renderer?.clearDays() }
         if canPaint, loader == nil, renderer?.art.theme != content.theme ||
-           (datesChanged && renderer?.art.field.bounded(scroll.position - timeline.last) != scroll.position - timeline.last) {
+           (datesChanged && renderer?.art.field.bounded(scroll.position - timeline.fieldOrigin) != scroll.position - timeline.fieldOrigin) {
             loadArt()
         }
         // A frame produced while protected or inactive cannot reveal the UI.
@@ -597,16 +560,19 @@ final class SkySurface: UIView {
         defer { CATransaction.commit() }
         var frame = SkyFrame(size: bounds.size, time: motion ? clock : 0, timeline: timeline,
                              scroll: route?.scroll ?? scroll.position, level: level, zoom: zoom.value,
-                             focus: route?.index ?? focus, touched: touched, swipe: swipe)
+                             focus: route?.index ?? focus, touched: touched, swipe: swipe,
+                             expanded: SkyPlatform.largeScreen, calendarHeader: max(104, safeAreaInsets.top + 55))
         frame.motion = motion
         frame.constrained = constrained
         if let route { frame.pivot = route.pivot }
         // Preserve the outgoing scene while the new material loads. Its targets are no longer live.
         let ready = renderer?.art.theme == content.theme
         if ready { locateDays(&frame) }
-        if ready, content.theme.isDaylight, let hoverPoint, level == .home, drag == nil, !zoom.moving, !controls.menuVisible {
+        if ready, content.theme.isDaylight || frame.projection.expanded,
+           let hoverPoint, level == .home, drag == nil, !zoom.moving, !controls.menuVisible {
+            if frame.projection.expanded { frame.finger = hoverPoint }
             frame.touched = frame.targets(for: content.theme)
-                .filter { $0.distance(to: hoverPoint) <= $0.radius }
+                .filter { $0.distance(to: hoverPoint) <= (frame.projection.expanded ? $0.captureRadius : $0.radius) }
                 .min { $0.distance(to: hoverPoint) < $1.distance(to: hoverPoint) }?.index
         }
         if level == .home, !zoom.moving, arrival == nil {
@@ -676,12 +642,16 @@ final class SkySurface: UIView {
             guideExpiry = nil
         }
         if wasGuiding != controls.guiding { setClock() }
-        SkyCache.camera = (frame.worldScroll, frame.scale, UnitPoint(x: frame.pivot.x, y: frame.pivot.y))
+        let camera = (frame.worldScroll, frame.scale, UnitPoint(x: frame.pivot.x, y: frame.pivot.y), frame.camera)
+        if SkyPlatform.largeScreen, let layout = content.layout {
+            layout.camera = camera
+            if layout.scene !== renderer?.art { layout.scene = renderer?.art }
+        } else { SkyCache.camera = camera }
     }
 
     @objc private func hover(_ gesture: UIHoverGestureRecognizer) {
         hoverPoint = gesture.state == .began || gesture.state == .changed ? gesture.location(in: self) : nil
-        if content.theme.isDaylight, active, link == nil { drawFrame() }
+        if content.theme.isDaylight || SkyPlatform.largeScreen, active, link == nil { drawFrame() }
     }
 
     private func closest(_ point: CGPoint, always: Bool = false) -> Int? {
@@ -696,10 +666,15 @@ final class SkySurface: UIView {
         if !motion { setClock() }
     }
 
+    private func portraits() -> ScenePortraits {
+        guard SkyPlatform.largeScreen else { return ScenePortraits() }
+        return ScenePortraits(sky: renderer?.art, at: displayedScroll, timeline: timeline)
+    }
+
     private func prepareTheme(_ pressing: Bool) {
         guard pressing else { releaseMenu(); return }
         guard menuPortraits == nil, active, !constrained, !content.limited else { return }
-        let portraits = ScenePortraits()
+        let portraits = portraits()
         menuPortraits = portraits
         menuTask = Task { [theme = content.theme] in await portraits.prepareMenu(theme) }
     }
@@ -713,7 +688,7 @@ final class SkySurface: UIView {
 
     private var currentBookmark: SkyBookmark? {
         guard let i = timeline.centered(at: displayedScroll) else { return nil }
-        return SkyBookmark(day: content.days[i], offset: displayedScroll - timeline.entries[i].distance, time: clock)
+        return timeline.bookmark(i, at: displayedScroll, time: clock)
     }
 
     private func menu(_ index: Int) {
@@ -727,7 +702,10 @@ final class SkySurface: UIView {
         guideStart = clock - 7
         controls.setMenu(false, motion: motion)
         switch index {
-        case 0: content.onPanel(.themes(prepared ?? ScenePortraits()))
+        case 0:
+            let scenes = prepared ?? portraits()
+            selectorScroll = scenes.firstLight?.scroll ?? 0
+            content.onPanel(.themes(scenes))
         case 1: content.onPanel(.search(currentBookmark))
         default: content.onRandom()
         }
@@ -748,12 +726,10 @@ final class SkySurface: UIView {
             let day = content.days[index]
             linger(index)
             if motion, let spot = spots.first(where: { $0.index == index }) { renderer?.liftDay(spot) }
-            let origin = SkyBookmark(day: day, offset: scroll.position - timeline.entries[index].distance,
-                                     time: clock, fromMonth: true)
+            let origin = timeline.bookmark(index, at: scroll.position, time: clock, fromMonth: true)
             content.onRead(origin) { [weak self] in self?.openDay(day) }
         case .home:
-            content.onRead(SkyBookmark(day: content.days[index],
-                                       offset: displayedScroll - timeline.entries[index].distance, time: clock)) {}
+            content.onRead(timeline.bookmark(index, at: displayedScroll, time: clock)) {}
         }
     }
 
@@ -769,8 +745,6 @@ final class SkySurface: UIView {
         else { return }
         // Only the compositor is needed for the outgoing month.
         active = false
-        isUserInteractionEnabled = false
-        accessibilityElementsHidden = true
         setClock()
         renderer?.openDay(spot, controls: controls.layer, motion: motion)
     }
@@ -827,7 +801,7 @@ final class SkySurface: UIView {
         if level != previousLevel, let route {
             focus = route.index
             if level == .home {
-                let target = route.scroll - timeline.last
+                let target = route.scroll - timeline.fieldOrigin
                 if let field = renderer?.art.field, field.bounded(target) != target, arrival == nil {
                     arrival = (clock, scroll.position)
                 }
@@ -912,11 +886,12 @@ final class SkySurface: UIView {
         let point = touch.location(in: self)
         let dt = touch.timestamp - contact.previous
         let prior = contact.point
-        contact.move(to: point, time: touch.timestamp, home: level == .home)
+        contact.move(to: point, time: touch.timestamp, home: level == .home, wide: SkyPlatform.largeScreen)
         if contact.mode != .tap { controls.setMenu(false, motion: motion) }
         if contact.mode == .pan {
             if level == .home {
-                scroll.move(to: contact.scroll + contact.offset / bounds.height, in: timeline,
+                let distance = SkyProjection(bounds.size, expanded: SkyPlatform.largeScreen).canvas.height
+                scroll.move(to: contact.scroll + contact.offset / distance, in: timeline,
                             sample: point == prior ? nil : dt)
             } else if motion {
                 swipe = 0.17 * (point.x - contact.origin.x) / max(1, bounds.width)
@@ -1008,6 +983,7 @@ final class SkySurface: UIView {
     }
 
     override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
+        guard active else { return false }
         releasedPress = nil
         let older = direction == .down || direction == .right || direction == .previous
         if level == .home {

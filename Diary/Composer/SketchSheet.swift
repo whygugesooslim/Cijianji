@@ -110,7 +110,7 @@ struct SketchSheet: View {
                 } catch {
                     // The canvas still owns the original strokes. This attempt
                     // produced an unreferenced file and the user can retry.
-                    try? FileManager.default.removeItem(at: vault.url(for: file))
+                    try? vault.removeOriginal(at: vault.url(for: file))
                     throw error
                 }
                 dismiss()

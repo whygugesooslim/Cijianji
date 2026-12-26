@@ -5,7 +5,7 @@ struct AttachmentBlock: View {
     let previous: DiaryBlock?
     let next: DiaryBlock?
     let previewRows: [DiaryImages.Row]?
-    let width: CGFloat
+    let measure: PaperMeasure
     let editing: Bool
     let vault: MediaVault
     let playback: DiaryPlayback
@@ -17,10 +17,11 @@ struct AttachmentBlock: View {
         if block.kind == .audio {
             ForEach(block.assets) { file in
                 DiaryAudioClip(file: file, vault: vault, deck: playback)
+                    .frame(maxWidth: measure.single)
                     .contextMenu { if editing { actions(for: file) } }
             }
         } else {
-            let rows = previewRows ?? DiaryImages.rows(block.assets, width: width)
+            let rows = previewRows ?? measure.rows(for: block)
             VStack(spacing: DiaryImages.gap) {
                 ForEach(rows.indices, id: \.self) { row in
                     imageRow(rows[row])

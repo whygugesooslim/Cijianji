@@ -17,6 +17,21 @@ static Pixel star(float x, float y, uint32_t seed) {
                        (glow+core+rays)*edge);
 }
 
+// Four tapering rays share one white centre. Each contribution falls away
+// monotonically, so enlarging the light never uncovers satellite specks.
+static Pixel dayStar(float x, float y, uint32_t seed) {
+    float r2 = x*x+y*y;
+    float aspect = .89f + .044f*(seed%6);
+    float width = .007f + .014f*expf(-72*r2);
+    float rays = expf(-square(x/width)-4.6f*aspect*fabsf(y))
+               + expf(-square(y/width)-5.1f/aspect*fabsf(x));
+    float pearl = expf(-2100*r2) + .57f*expf(-370*r2);
+    float mist = .27f*expf(-61*r2) + .058f*expf(-14*r2);
+    float white = unit(.86f*rays + pearl);
+    return translucent(1, mix(.932f,1,white), mix(.777f,1,white),
+                       (white+mist)*smooth(.78f,.23f,r2));
+}
+
 // The pearly centre has a fine opaque grain. The irregular edge and faint halo are independent.
 static Pixel nacre(const float *t,float x,float y,float phase,float aspect,float bend,float random) {
     x*=1.45f; y=y*1.45f/aspect;
@@ -67,6 +82,7 @@ void sky_paint_stamp(uint8_t *rgba, int side, SkyStamp stamp, uint32_t seed) {
         float x=(i+.5f)*2/side-1, y=(j+.5f)*2/side-1;
         switch(stamp) {
             case SkyStar: *out++=star(x,y,seed); break;
+            case SkyDayStar: *out++=dayStar(x,y,seed); break;
             case SkyNacre: *out++=nacre(t,x,y,phase,aspect,bend,random01(&r)); break;
             case SkyHalo: *out++=halo(x,y); break;
         }
@@ -231,6 +247,13 @@ static inline void dustPoint(Pixel *out,int width,int height,float x,float y,
                 p->a=byte(p->a*remain+ink);
                 continue;
             }
+            if (warmth<0) {
+                // A white wisp has no bloom transfer. Write premultiplied
+                // white directly, touching only the footprint of the grain.
+                uint8_t alpha=byte(p->a*remain+ink);
+                *p=(Pixel){alpha,alpha,alpha,alpha};
+                continue;
+            }
             *p=(Pixel){byte(p->r*remain+red*ink),byte(p->g*remain+green*ink),
                        byte(p->b*remain+blue*ink),byte(p->a*remain+ink)};
         }
@@ -278,6 +301,64 @@ void sky_scatter_dust(SkyGrain *field,int grains,int w,int h,
     }
 }
 
+// Two currents from each edge, winding in the same direction. Each group
+// starts with its centre line, followed by grains scattered around it.
+enum { dustCurrents=8 };
+
+void sky_scatter_wisps(SkyGrain *field,int grains,int w,int h,
+                       const SkyDustAnchor *anchors,int count,uint32_t seed) {
+    if (!field || grains<1 || w<1 || h<1 || !anchors || count<1 || count>7) return;
+    const int group=1+(grains-1)/dustCurrents;
+    int used=0;
+    seed=scatter(seed);
+    float winding=random01(&seed)<.5f ? 1 : -1;
+    for (int j=0;j<dustCurrents && j*group<grains;j++) {
+        SkyGrain path={0};
+        int vertical=j%2;
+        float u=j%4<2 ? -.065f : 1.065f;
+        float v=(j<4 ? .25f : .75f)+.40f*(random01(&seed)-.5f);
+        path.x=vertical ? v : u;
+        path.y=vertical ? u : v;
+        // Prefer a moderate trip with little crossing. Give every day a
+        // turn before sending a second current to the same destination.
+        if (used==(1<<count)-1) used=0;
+        float best=-10;
+        for (int k=0;k<count;k++) {
+            if (used & (1<<k)) continue;
+            float distance=fabsf((vertical ? anchors[k].y/h : anchors[k].x/w)-u);
+            float lateral=(vertical ? anchors[k].x/w : anchors[k].y/h)-v;
+            float score=-fabsf(distance-.48f)-.72f*fabsf(lateral)+.11f*random01(&seed);
+            if (score>best) { path.destination=k; best=score; }
+        }
+        used|=1<<path.destination;
+        path.birth=.014f+.103f*random01(&seed);
+        path.launch=path.birth+.088f*random01(&seed);
+        path.arrival=.865f+.129f*random01(&seed);
+        path.pace=.108f+.085f*random01(&seed);
+        path.bias=random01(&seed)-.5f;
+        SkyDustAnchor star=anchors[path.destination];
+        float dx=star.x-path.x*w,dy=star.y-path.y*h;
+        // Freeze the sweep axis. The destination can still move slightly
+        // with the star, even when the arc straddles a diagonal.
+        path.along=fabsf(dy)>fabsf(dx);
+        float turn=path.along ? -dy : dx;
+        path.bend=winding*copysignf(.21f+.22f*random01(&seed),turn);
+        path.warmth=random01(&seed);
+        path.depth=path.fire=1;
+        field[j*group]=path;
+        // Changing the grain budget must not change the large-scale paths.
+        uint32_t dust=scatter(seed);
+        for (int i=j*group+1;i<grains && i-j*group<group;i++) {
+            SkyGrain g=path;
+            g.along=.32f*(random01(&dust)+random01(&dust)-1);
+            g.across=random01(&dust)+random01(&dust)-1;
+            g.depth=random01(&dust);
+            g.fire=square(random01(&dust));
+            field[i]=g;
+        }
+    }
+}
+
 static inline float dustPower(const SkyGrain *g,float weight,float phase,float t) {
     float fade=smooth(0,.122f,phase-g->birth)*smooth(1,.63f,t);
     float light=.77f+.23f*bell((t-.18f-.38f*g->depth)*6);
@@ -300,8 +381,8 @@ int sky_dust_can_light(const SkyDustAnchor *anchors,int count,const SkyGrain *fi
 
 // Each grain eases along its own cubic arc. Both velocity endpoints are
 // zero and the projection onto the chord always advances toward the day.
-static inline void paintDust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
-                             int count,const SkyGrain *field,int grains,float phase,uint64_t *mask) {
+static inline void paintDust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,int count,
+                             const SkyGrain *field,int grains,float phase,uint64_t *mask) {
     if (!rgba || w<1 || h<1 || !anchors || count<1 || count>7 || !field || phase<=0 || phase>=1) return;
     Pixel *out=(Pixel *)rgba;
     const float pixel=w/768.f;
@@ -337,6 +418,85 @@ static inline void paintDust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anch
 void sky_paint_dust(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,
                     int count,const SkyGrain *field,int grains,float phase) {
     paintDust(rgba,w,h,anchors,count,field,grains,phase,NULL);
+}
+
+// The soft cross-section and the moving grains follow one tapered arc.
+// Folding two narrower strands through the haze gives the flight depth
+// without enlarging individual points or stamping a trail on every pixel.
+typedef struct { float axis, radius, fold, ridge; } DustSection;
+
+static inline DustSection dustSection(SkyGrain p,float t,float phase,float v,float dv,
+                                      float bend,float width) {
+    float fold=sinf(9*t+tau*p.warmth-2*phase);
+    float axis=v+t*dv+4*t*(1-t)*bend*(1+p.bias*(2*t-1));
+    float radius=width*(1-t)*(1+.29f*fold);
+    float ridge=.43f*sinf(6*t+tau*p.warmth+2*phase);
+    return (DustSection){axis,radius,fold,ridge};
+}
+
+static inline void dustVeil(Pixel *out,int stride,int across,DustSection s,float energy,int sunlit) {
+    if (s.radius<1 || energy<.001f) return;
+    float inverse=1/s.radius, sharpness=5.6f+3.6f*s.fold;
+    int start=fmaxf(0,ceilf(s.axis-s.radius-.5f)),end=fminf(across,ceilf(s.axis+s.radius-.5f));
+    for (int n=start;n<end;n++) {
+        float x=(n+.5f-s.axis)*inverse;
+        float haze=square(square(square(1-x*x)));
+        float line=fmaxf(0,1-square((x-s.ridge)*sharpness));
+        float braid=fmaxf(0,1-square((x+.34f*s.fold)*6));
+        float a=unit((.38f*haze+.45f*line*line+.30f*braid*braid)*energy);
+        Pixel *q=out+n*stride;
+        uint8_t alpha=byte(q->a+(255-q->a)*a);
+        if (sunlit) *q=(Pixel){alpha,alpha,alpha,alpha};
+        else *q=(Pixel){byte(mix(q->r,242,a)),byte(mix(q->g,232,a)),byte(mix(q->b,209,a)),alpha};
+    }
+}
+
+void sky_paint_wisps(uint8_t *rgba,int w,int h,const SkyDustAnchor *anchors,int count,
+                     const SkyGrain *field,int grains,float phase,float scale,int sunlit) {
+    if (!rgba || w<1 || h<1 || w>INT_MAX/h || !anchors || count<1 || count>7 ||
+        !field || grains<1 || !(scale>0) || phase<=0 || phase>=1) return;
+    Pixel *out=(Pixel *)rgba;
+    const int group=1+(grains-1)/dustCurrents;
+    for (int j=0;j<dustCurrents && j*group<grains;j++) {
+        const SkyGrain p=field[j*group];
+        if (p.destination<0 || p.destination>=count || phase<=p.birth || phase>=p.arrival) continue;
+        SkyDustAnchor a=anchors[p.destination];
+        // This first grain bounds the light of the whole group, including
+        // both filaments, so sky_dust_can_light can still skip empty frames.
+        float age=unit((phase-p.launch)/(p.arrival-p.launch));
+        float light=dustPower(&p,a.weight,phase,age)*.78f*smooth(p.birth,p.birth+.17f,phase);
+        if (light<.001f) continue;
+        int vertical=p.along!=0, length=vertical ? h : w, across=vertical ? w : h;
+        float u=vertical ? p.y*h : p.x*w, v=vertical ? p.x*w : p.y*h;
+        float du=(vertical ? a.y : a.x)-u, dv=(vertical ? a.x : a.y)-v;
+        if (fabsf(du)<1) continue;
+        float bend=p.bend*fminf(.88f*across,fabsf(du)), width=p.pace*fminf(w,h);
+        float stop=mix(p.launch,p.arrival,.84f);
+        float center=smooth(p.launch,stop,phase);
+        float tail=smooth(p.launch,stop,phase-.33f),head=smooth(p.launch,stop,phase+.32f);
+        for (int i=0;i<length;i++) {
+            float t=(i+.5f-u)/du;
+            if (t<=tail || t>=head) continue;
+            DustSection s=dustSection(p,t,phase,v,dv,bend,width);
+            float energy=light*smooth(1,.91f,t)*smooth(0,.14f,t)*(sunlit ? 1 : .40f);
+            energy*=t<center ? smooth(tail,center,t) : smooth(head,center,t);
+            dustVeil(out+(vertical ? i*w : i),vertical ? 1 : w,across,s,energy,sunlit);
+        }
+        for (int i=j*group+1;i<grains && i-j*group<group;i++) {
+            SkyGrain g=field[i];
+            float t=smooth(p.launch,stop,phase+g.along);
+            if (t<=0 || t>=1) continue;
+            DustSection s=dustSection(p,t,phase,v,dv,bend,width);
+            float offset=g.depth>.65f ? s.ridge+.23f*g.across : .86f*g.across;
+            float along=u+t*du,side=s.axis+s.radius*offset;
+            float x=vertical ? side : along, y=vertical ? along : side;
+            float power=light*smooth(0,.14f,t)*(.41f+.84f*g.fire)*smooth(1,.72f,t)*(sunlit ? 1 : .63f);
+            float radius=fmaxf(1.22f,scale*(.57f+.17f*g.depth+.12f*g.fire));
+            float warmth=sunlit ? -1 : g.warmth;
+            dustPoint(out,w,h,x,y,radius,power,warmth,NULL);
+            if (g.fire>.77f) dustPoint(out,w,h,x,y,3.8f*radius,power*.17f,warmth,NULL);
+        }
+    }
 }
 
 // Screen white light over a sunlit field. R=G=B=alpha is premultiplied

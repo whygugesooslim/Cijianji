@@ -1,4 +1,5 @@
-import UIKit
+import Foundation
+import QuartzCore
 
 // A frame can be prepared without touching CALayer. Only identical stamps
 // share an edge. A cloud's trace always belongs to its own ridge and tilt.
@@ -106,13 +107,13 @@ extension SkyRenderer {
                     // Without a drawable, let the trace carry the light. A moving
                     // white stop would put a separate bright spot under the cloud.
                     let color = entry.cloudTone.colors.0 / 255
-                    glow.backgroundColor = UIColor(red: CGFloat(color.x), green: CGFloat(color.y),
+                    glow.backgroundColor = SkyColor(red: CGFloat(color.x), green: CGFloat(color.y),
                                                    blue: CGFloat(color.z), alpha: 0.74).cgColor
                 } else {
-                    let pearl = UIColor(red: 0.9, green: 0.95, blue: 1, alpha: 1)
-                    let amber = UIColor(red: 1, green: 0.87, blue: 0.66, alpha: 1)
+                    let pearl = SkyColor(red: 0.9, green: 0.95, blue: 1, alpha: 1)
+                    let amber = SkyColor(red: 1, green: 0.87, blue: 0.66, alpha: 1)
                     let hue = index.isMultiple(of: 3) ? amber : pearl
-                    glow.colors = [hue.withAlphaComponent(0.49).cgColor, hue.cgColor, UIColor.white.cgColor,
+                    glow.colors = [hue.withAlphaComponent(0.49).cgColor, hue.cgColor, SkyColor.white.cgColor,
                                    hue.cgColor, hue.withAlphaComponent(0.49).cgColor]
                     glow.locations = [0, 0.35, 0.5, 0.65, 1]
                 }
@@ -131,7 +132,7 @@ extension SkyRenderer {
                     glint.type = .radial
                     glint.startPoint = CGPoint(x: 0.5, y: 0.5)
                     glint.endPoint = CGPoint(x: 1, y: 1)
-                    glint.colors = [1, 0.76, 0.36, 0.10, 0].map { UIColor(white: 1, alpha: $0).cgColor }
+                    glint.colors = [1, 0.76, 0.36, 0.10, 0].map { SkyColor(white: 1, alpha: $0).cgColor }
                     glint.locations = [0, 0.09, 0.28, 0.58, 1]
                     body.addSublayer(glint)
                 }
@@ -143,15 +144,15 @@ extension SkyRenderer {
                     let mask = CALayer()
                     mask.contents = surface
                     glint.mask = mask
-                    glint.colors = [UIColor.clear.cgColor,
-                                    UIColor(red: 1, green: 0.97, blue: 0.84, alpha: 0.72).cgColor,
-                                    UIColor.white.cgColor,
-                                    UIColor(red: 1, green: 0.96, blue: 0.80, alpha: 0.58).cgColor,
-                                    UIColor.clear.cgColor]
+                    glint.colors = [SkyColor.clear.cgColor,
+                                    SkyColor(red: 1, green: 0.97, blue: 0.84, alpha: 0.72).cgColor,
+                                    SkyColor.white.cgColor,
+                                    SkyColor(red: 1, green: 0.96, blue: 0.80, alpha: 0.58).cgColor,
+                                    SkyColor.clear.cgColor]
                     glint.locations = [0, 0.29, 0.49, 0.74, 1]
                     body.insertSublayer(glint, below: rim)
                 }
-                core.shadowColor = UIColor(red: 0.68, green: 0.45, blue: 0.20, alpha: 1).cgColor
+                core.shadowColor = SkyColor(red: 0.68, green: 0.45, blue: 0.20, alpha: 1).cgColor
                 core.shadowOpacity = 0.14
                 core.shadowOffset = CGSize(width: 0, height: 2)
                 core.shadowRadius = 5
@@ -199,6 +200,10 @@ extension SkyRenderer {
                     starlight = max(f.dragging ? touch / Self.focusedEdge : 0.48 * touch, press, linger)
                     if starlight < 0.002 { starlight = 0 }
                 }
+                if f.projection.expanded {
+                    radiance = f.zoom == 2 ? 0.09 + 0.53 * starlight : 0
+                    return (0.12 + 0.22 * max(starlight, touch), starlight, 0, 0)
+                }
                 radiance = f.zoom == 2 ? 0.84 + 0.16 * starlight : 0
                 return (0.87 + 0.13 * max(starlight, touch), starlight, 0, 0)
             }
@@ -230,9 +235,10 @@ extension SkyRenderer {
             switch theme {
             case .nebula, .cloudDream:
                 let width = size * form.width
-                let height = width * f.height / f.width / 2.0625
-                core.place(.zero, width, 0.27 + 0.055 * flux + 0.39 * light, height: height)
-                glow.place(.zero, width, 0.86 + 0.115 * flux + 0.23 * light, height: height)
+                let height = width * f.projection.canvas.height / f.projection.canvas.width / SkyTexture.aspect
+                let turn = -f.projection.angle
+                core.place(.zero, width, 0.27 + 0.055 * flux + 0.39 * light, turn, height: height)
+                glow.place(.zero, width, 0.86 + 0.115 * flux + 0.23 * light, turn, height: height)
                 glow.mask?.frame = glow.bounds
                 if theme == .nebula {
                     let u = cos(angle), v = sin(angle)
@@ -251,13 +257,18 @@ extension SkyRenderer {
                                     y: sin(tilt) * size * shape * 0.137 * flux)
                 glow.place(gleam, size * 0.15, 0.49 + 0.21 * flux + 0.43 * light)
             case .whiteNebula:
-                let width = size * 0.3686 * form.width
+                // Keep the contact area independent from the finer, quieter desktop light.
+                let response = max(starlight, touch / Self.focusedEdge)
+                if f.projection.expanded { body.opacity *= Float(mix(0.58, 1, response)) }
+                let width = size * 0.3686 * form.width * (f.projection.expanded ? mix(0.84, 1, response) : 1)
                 core.place(.zero, width, 0.94 + 0.06 * flux + 0.08 * light, form.tilt)
                 // The core is nearly white already. Extend its own fine rays and
                 // bring white light into the surrounding gold without lifting the sky.
-                glow.place(.zero, width * (0.84 + 1.08 * starlight),
+                let rays = f.projection.expanded ? mix(1.04, 1.48, starlight) : 0.84 + 1.08 * starlight
+                glow.place(.zero, width * rays,
                            0.18 + 0.11 * flux + 0.68 * light + 0.21 * starlight, form.tilt)
-                glint?.place(.zero, width * (0.64 + 0.62 * starlight), starlight)
+                let halo = f.projection.expanded ? 0.39 + 0.39 * starlight : 0.64 + 0.62 * starlight
+                glint?.place(.zero, width * halo, starlight)
             case .glass, .mist:
                 let tilt = form.tilt + 0.1365 * sin(f.time * 0.212 + phase)
                 let side = size * 0.3143 * form.width

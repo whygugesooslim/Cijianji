@@ -87,6 +87,15 @@ struct DiaryBlock: Identifiable, Codable, Equatable, Sendable {
 
     var canGroupPhotos: Bool { kind == .photo && caption.isEmpty }
 
+    var mediaLabel: String {
+        switch kind {
+        case .photo: "照片"
+        case .drawing: "手绘"
+        case .audio: "录音"
+        case .text: ""
+        }
+    }
+
     var isEmpty: Bool {
         kind == .text ? text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : assets.isEmpty
     }
@@ -132,6 +141,10 @@ struct Passage: Identifiable, Codable, Equatable, Sendable {
     }
 
     // The same local date and time are displayed after a change of time zone.
+    private var showsLocation: Bool { beganAt != nil && dateOnly != true && city?.isEmpty == false }
+    var displayPlace: String? { showsLocation && place?.isEmpty == false ? place : nil }
+    var fullSignature: String { [signature, displayPlace].compactMap { $0 }.joined(separator: "　") }
+
     var signature: String {
         guard let beganAt else { return "" }
         var calendar = Calendar(identifier: .gregorian)
@@ -140,6 +153,6 @@ struct Passage: Identifiable, Codable, Equatable, Sendable {
         let date = String(format: "%d 月 %d 日", d.month!, d.day!)
         if dateOnly == true { return date }
         let time = String(format: "%02d:%02d", d.hour!, d.minute!)
-        return [date, time, city].compactMap { $0 }.joined(separator: "　")
+        return [date, time, showsLocation ? city : nil].compactMap { $0 }.joined(separator: "　")
     }
 }

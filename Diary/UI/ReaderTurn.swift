@@ -91,7 +91,7 @@ final class ReaderTurn {
     private var travel: CGFloat = 0
     private var released: CGFloat?
     private var queuedYear: Day?
-    private var failure: String?
+    private var failure: Error?
     private weak var book: Notebook?
     private var access: UUID?
     private var loading: Task<Void, Never>?
@@ -195,7 +195,7 @@ final class ReaderTurn {
             } catch {
                 guard let self, !Task.isCancelled, target == destination else { return }
                 if error is CancellationError || access != book.store.media.session.openID { reset(); return }
-                failure = error.localizedDescription
+                failure = error
                 if released != nil { continueTurn() }
             }
         }
@@ -203,8 +203,8 @@ final class ReaderTurn {
 
     private func continueTurn() {
         guard let released else { return }
-        if let failure {
-            book?.notice = failure
+        if let failure, let target, let book {
+            book.reportReadFailure(failure, day: target, revisit: book.revisit)
             settle(to: 0, velocity: 0)
         } else if let target, let origin, incoming != nil {
             settle(to: PageGlide.displacement(from: origin, to: target, width: width), velocity: released)

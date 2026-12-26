@@ -2,8 +2,41 @@ import CryptoKit
 import Foundation
 import Synchronization
 
+// Always measure the original bytes, regardless of the on-disk protection.
+// This is the same evidence that accompanies a folder snapshot.
+struct AttachmentProof: Codable, Equatable, Sendable {
+    let fileName: String
+    let size: UInt64
+    let digest: Data
+
+    func valid(for name: String? = nil) -> Bool {
+        (name == nil || fileName == name) && size > 0 && digest.count == SHA256.Digest.byteCount
+    }
+
+    // One instance per sequential stream. Neither the source nor the
+    // destination needs a second pass to learn the resulting digest.
+    final class Measurement {
+        let expectedSize: UInt64?
+        private var hash = SHA256()
+        private var size: UInt64 = 0
+
+        init(expectedSize: UInt64? = nil) { self.expectedSize = expectedSize }
+
+        func add(_ bytes: Data) -> Data {
+            hash.update(data: bytes)
+            size += UInt64(bytes.count)
+            return bytes
+        }
+
+        func proof(_ name: String) -> AttachmentProof {
+            AttachmentProof(fileName: name, size: size, digest: Data(hash.finalize()))
+        }
+    }
+}
+
 private final class WriteTracker: Sendable {
     let count = Mutex(0)
+    let pending = Mutex<[String: AttachmentProof]>([:])
 }
 
 struct MediaVault: Sendable {
@@ -45,13 +78,49 @@ struct MediaVault: Sendable {
     }
 
     func save(_ data: Data, as file: MediaFile) throws {
-        beginWriteActivity()
-        defer { endWriteActivity() }
         var offset = data.startIndex
-        try write(url(for: file), size: UInt64(data.count), replacing: true) { count in
+        try writeOriginal(file, size: UInt64(data.count), replacing: true) { count in
             defer { offset += count }
             return data[offset..<(offset + count)]
         }
+    }
+
+    func writeOriginal(_ file: MediaFile, size: UInt64, replacing: Bool = false,
+                       validate: () throws -> Void = {}, read: (Int) throws -> Data) throws {
+        beginWriteActivity()
+        defer { endWriteActivity() }
+        let measurement = AttachmentProof.Measurement()
+        try write(url(for: file), size: size, replacing: replacing, validate: validate) { count in
+            try Task.checkCancellation()
+            return try measurement.add(read(count))
+        }
+        rememberWrite(measurement.proof(file.fileName))
+    }
+
+    // Publication may precede the first autosave. Only the journal transaction
+    // that accepts this reference can retire its pending measurement.
+    func rememberWrite(_ proof: AttachmentProof) {
+        writes.pending.withLock { $0[proof.fileName] = proof }
+    }
+
+    func pendingProofs(for entry: JournalEntry) -> [AttachmentProof] {
+        writes.pending.withLock { proofs in
+            proofs.isEmpty ? [] : entry.media.compactMap { proofs[$0.fileName] }
+        }
+    }
+
+    func committed(_ originals: [AttachmentProof]) {
+        guard !originals.isEmpty else { return }
+        writes.pending.withLock { pending in
+            for proof in originals where pending[proof.fileName] == proof { pending[proof.fileName] = nil }
+        }
+    }
+
+    func removeOriginal(at url: URL) throws {
+        guard url.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path
+        else { throw JournalFailure.invalid }
+        try FileManager.default.removeItem(at: url)
+        writes.pending.withLock { $0[url.lastPathComponent] = nil }
     }
 
     func load(_ file: MediaFile) throws -> Data {
@@ -68,7 +137,8 @@ struct MediaVault: Sendable {
         try MediaSliceReader(url: url(for: file), session: session, maxCachedChunks: maxCachedChunks)
     }
 
-    func withInput(_ source: URL, _ body: (UInt64, (Int) throws -> Data) throws -> Void) throws {
+    func withInput(_ source: URL, measuring: AttachmentProof.Measurement? = nil,
+                   _ body: (UInt64, (Int) throws -> Data) throws -> Void) throws {
         let key = try session.read()
         guard let bytes = try? FileFrames.regularSize(source) else { throw JournalFailure.unavailableMedia }
         let input = try FileHandle(forReadingFrom: source)
@@ -76,14 +146,43 @@ struct MediaVault: Sendable {
         do {
             let frames = try FileFrames.media(input, name: source.lastPathComponent, key: key, writing: false)
             let size = try frames.mediaSize(stored: bytes)
+            if let measuring {
+                guard size > 0, measuring.expectedSize == nil || measuring.expectedSize == size
+                else { throw JournalFailure.invalid }
+            }
             try body(size) { count in
                 guard try session.read() == key else { throw JournalFailure.busy }
-                return try frames.read(count)
+                try Task.checkCancellation()
+                let chunk = try frames.read(count)
+                return measuring?.add(chunk) ?? chunk
             }
             guard try FileFrames.atEnd(input) else { throw JournalFailure.invalid }
         } catch is BackupCipher.Failure {
             // A damaged local attachment is unrelated to the user's backup password.
             throw JournalFailure.invalid
+        }
+    }
+
+    @discardableResult
+    func withOriginal(_ name: String, expected: AttachmentProof? = nil,
+                      _ body: (UInt64, (Int) throws -> Data) throws -> Void) throws -> AttachmentProof {
+        let measurement = AttachmentProof.Measurement(expectedSize: expected?.size)
+        try withInput(directory.appendingPathComponent(name), measuring: measurement, body)
+        let result = measurement.proof(name)
+        guard result.size > 0, expected == nil || result == expected else { throw JournalFailure.invalid }
+        return result
+    }
+
+    func proof(_ name: String, expected: AttachmentProof? = nil, progress: Progress? = nil,
+               checking: () throws -> Void = {}) throws -> AttachmentProof {
+        try withOriginal(name, expected: expected) { size, read in
+            progress?.totalUnitCount = Int64(clamping: size)
+            try FileFrames.chunks(size) { count in
+                try checking()
+                if progress?.isCancelled == true { throw CancellationError() }
+                _ = try read(count)
+                progress?.completedUnitCount += Int64(count)
+            }
         }
     }
 
@@ -167,7 +266,7 @@ struct MediaVault: Sendable {
         }
         if let key = try session.read() {
             try MediaVault(directory: Self.scratch).withInput(input) { size, read in
-                try write(url(for: file), size: size) { count in
+                try writeOriginal(file, size: size) { count in
                     try Task.checkCancellation()
                     guard try session.read() == key else { throw JournalFailure.busy }
                     return try read(count)
@@ -178,7 +277,9 @@ struct MediaVault: Sendable {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true,
                                    attributes: [.protectionKey: FileProtectionType.complete])
             try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: input.path)
+            let original = try MediaVault(directory: Self.scratch).proof(input.lastPathComponent)
             try fm.moveItem(at: input, to: url(for: file))
+            rememberWrite(AttachmentProof(fileName: file.fileName, size: original.size, digest: original.digest))
         }
     }
 

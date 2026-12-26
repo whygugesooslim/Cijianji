@@ -8,7 +8,7 @@ struct StagedDay {
     let hasMedia: Bool
 }
 
-struct SyncIncoming {
+struct SyncIncoming: Equatable, Sendable {
     let id: String
     let snapshot: SyncSnapshot
 }
@@ -32,12 +32,51 @@ struct LocalMediaStamp: Codable, Equatable {
     }
 }
 
-struct VerifiedOriginal: Codable {
+// Forgetting a folder or archiving its files preserves its proof in
+// original_proofs. The old acknowledgement's extra stamp is ignored:
+// knowing the correct bytes does not imply that a new folder has them.
+struct OriginalRecord: Codable {
     let proof: AttachmentProof
-    let stamp: LocalMediaStamp
+    var stamp: LocalMediaStamp?
 }
 
 extension JournalDatabase {
+    // Even a fast path reusing an unchanged file stamp must not choose
+    // between two disagreeing records for the same original.
+    func originalRecord(_ id: UUID, named name: String? = nil) throws -> OriginalRecord? {
+        var result: OriginalRecord?
+        try query("""
+            SELECT proof,0 FROM original_proofs WHERE id=?1
+            UNION ALL SELECT proof,1 FROM folder_files WHERE id=?1
+            """, key: id.uuidString) { row in
+            let data = try self.bytes(row)
+            guard var record = try? JSONDecoder().decode(OriginalRecord.self, from: data),
+                  record.proof.valid(for: name ?? MediaFile(id: id, name: record.proof.fileName).fileName),
+                  result == nil || result?.proof == record.proof else { throw JournalFailure.invalid }
+            if sqlite3_column_int(row, 1) == 0 { record.stamp = nil }
+            else if record.stamp == nil { throw JournalFailure.invalid }
+            if result?.stamp == nil { result = record }
+        }
+        return result
+    }
+
+    func originalProof(_ name: String) throws -> AttachmentProof? {
+        guard let id = UUID(uuidString: (name as NSString).deletingPathExtension),
+              MediaFile(id: id, name: name).fileName == name else { throw JournalFailure.invalid }
+        return try originalRecord(id, named: name)?.proof
+    }
+
+    func rememberOriginal(_ proof: AttachmentProof) throws {
+        if let existing = try originalProof(proof.fileName) {
+            guard existing == proof else { throw JournalFailure.invalid }
+            return
+        }
+        guard proof.valid() else { throw JournalFailure.invalid }
+        try query("INSERT INTO original_proofs VALUES(?,?)",
+                  key: (proof.fileName as NSString).deletingPathExtension,
+                  data: JSONEncoder().encode(OriginalRecord(proof: proof)))
+    }
+
     func prepareSync(reset: Bool) throws {
         try execute("""
             CREATE INDEX IF NOT EXISTS dirty_days ON days(day) WHERE dirty=1;
@@ -55,9 +94,6 @@ extension JournalDatabase {
               id TEXT PRIMARY KEY,day TEXT NOT NULL,payload BLOB NOT NULL
             );
             CREATE INDEX IF NOT EXISTS folder_pending_days ON folder_inbox(day);
-            CREATE TABLE IF NOT EXISTS folder_files(
-              id TEXT PRIMARY KEY,proof BLOB NOT NULL,unused REAL
-            ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS folder_unused ON folder_files(unused) WHERE unused IS NOT NULL;
             CREATE TABLE IF NOT EXISTS folder_refs(
               owner TEXT NOT NULL,file TEXT NOT NULL,PRIMARY KEY(owner,file)
@@ -66,6 +102,7 @@ extension JournalDatabase {
             """)
         if reset {
             try clearStage()
+            try execute("DELETE FROM meta WHERE key GLOB 'folder.history.*'")
             try execute("DELETE FROM folder_files; DELETE FROM folder_refs; DELETE FROM folder_pages; DELETE FROM folder_heads; DELETE FROM folder_sources")
         }
     }
@@ -174,6 +211,15 @@ extension JournalDatabase {
         return pages
     }
 
+    func sourcePage(_ id: String) throws -> String {
+        var page: String?
+        try query("SELECT page FROM folder_sources WHERE id=?", key: id) { row in
+            if let value = sqlite3_column_text(row, 0) { page = String(cString: value) }
+        }
+        guard let page, !page.isEmpty else { throw FolderFailure.reviewChanged }
+        return page
+    }
+
     func forgetPages(_ pages: Set<String>) throws {
         for id in pages { try query("DELETE FROM folder_pages WHERE id=?", key: id) }
     }
@@ -229,15 +275,9 @@ extension JournalDatabase {
         }
     }
 
-    func verified(_ file: MediaFile) throws -> VerifiedOriginal? {
-        var result: VerifiedOriginal?
-        try query("SELECT proof FROM folder_files WHERE id=?", key: file.id.uuidString) { row in
-            let bytes = try self.bytes(row)
-            let item = try JSONDecoder().decode(VerifiedOriginal.self, from: bytes)
-            guard item.proof.fileName == file.fileName else { throw JournalFailure.invalid }
-            result = item
-        }
-        return result
+    func verified(_ file: MediaFile) throws -> OriginalRecord? {
+        let record = try originalRecord(file.id, named: file.fileName)
+        return record?.stamp == nil ? nil : record
     }
 
     // The covering index holds IDs only. Defer reading proofs and the local
@@ -260,20 +300,16 @@ extension JournalDatabase {
         var proofs = [UUID: AttachmentProof]()
         for id in ids {
             try Task.checkCancellation()
-            try query("SELECT proof FROM folder_files WHERE id=?", key: id.uuidString) { row in
-                let item = try JSONDecoder().decode(VerifiedOriginal.self, from: self.bytes(row))
-                guard MediaFile(id: id, name: item.proof.fileName).fileName == item.proof.fileName else {
-                    throw JournalFailure.invalid
-                }
-                proofs[id] = item.proof
-            }
+            guard let record = try originalRecord(id), record.stamp != nil else { continue }
+            proofs[id] = record.proof
         }
         return proofs
     }
 
     func confirm(_ file: MediaFile, proof: AttachmentProof, stamp: LocalMediaStamp) throws {
-        guard file.fileName == proof.fileName else { throw JournalFailure.invalid }
-        let value = VerifiedOriginal(proof: proof, stamp: stamp)
+        guard proof.valid(for: file.fileName) else { throw JournalFailure.invalid }
+        if let known = try originalProof(file.fileName), known != proof { throw JournalFailure.invalid }
+        let value = OriginalRecord(proof: proof, stamp: stamp)
         try query("INSERT OR REPLACE INTO folder_files(id,proof,unused) VALUES(?,?,NULL)",
                   key: file.id.uuidString, data: JSONEncoder().encode(value))
     }

@@ -42,7 +42,7 @@ import CryptoKit
             TextRun(start:5,length:1,size:18,tone:.gold,underline:true),
             TextRun(start:7,length:2,italic:true),
             TextRun(start:10,length:2,strike:true,flush:true)])
-        let b=JournalEntry(day:Day("2026-12-02")!,passages:[Passage(beganAt:t.addingTimeInterval(86400),dateOnly:true,blocks:[photoBlock,rich,styled])])
+        let b=JournalEntry(day:Day("2026-12-02")!,passages:[Passage(beganAt:t.addingTimeInterval(86400),dateOnly:true,city:"样本城市",place:"书桌",blocks:[photoBlock,rich,styled])])
         let rows=[a,b]
         try vault.save(Data(repeating:0xF3,count:2*1024*1024+17),as:photo)
         try vault.save(Data([137,80,78,71]),as:sketch)
@@ -80,6 +80,8 @@ class Interop(unittest.TestCase):
         p = a["passages"][0]
         self.assertEqual(p["localTime"], "2026-12-01T21:00:00.250000+08:00")
         self.assertEqual(b["passages"][0]["localTime"], "2026-12-02")
+        self.assertEqual(b["passages"][0]["city"], "样本城市")
+        self.assertEqual(b["passages"][0]["place"], "书桌")
         self.assertTrue(a["manualSeal"])
         self.assertFalse(b["manualSeal"])
         self.assertTrue({"fixedIDs", "fixedAt", "fixedLateAt", "removals", "restored"}.isdisjoint(a))
@@ -88,6 +90,8 @@ class Interop(unittest.TestCase):
         self.assertEqual(p["blocks"][1], b["passages"][0]["blocks"][0])
         md = (out / "2026-12-01.md").read_text(encoding="utf-8")
         second = (out / "2026-12-02.md").read_text(encoding="utf-8")
+        self.assertNotIn("样本城市", second)
+        self.assertNotIn("书桌", second)
         self.assertIn("### **窗外**", second)
         self.assertIn('## <span style="font-size:20pt">**晨光**</span>\n'
                       '🌙<span style="color:#825620;font-size:18pt"><u>雨</u></span> *e\u0301* ~~晚风~~', second)

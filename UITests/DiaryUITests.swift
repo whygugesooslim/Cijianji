@@ -243,6 +243,32 @@ final class DiaryUITests: XCTestCase {
         XCTAssertNotEqual(String(see("entry.date").label.suffix(10)), day)
     }
 
+    func testMoveConflictKeepsBothDaysAndCanOpenTheOtherVersion() throws {
+        let calendar = Calendar(identifier: .gregorian)
+        let now = Date()
+        let entries = Dictionary(uniqueKeysWithValues: [0, -1].map { offset -> (String, String) in
+            let date = calendar.date(byAdding: .day, value: offset, to: now)!
+            let parts = calendar.dateComponents([.year, .month, .day], from: date)
+            let key = String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
+            return (key, offset == 0 ? "今日添的字" : "昨日原文")
+        })
+        app.launchEnvironment["DiaryTestEntries"] = String(decoding: try JSONEncoder().encode(entries), as: UTF8.self)
+        launch(arguments: ["-DiarySharedDraft", "-DiaryShortcut", "diary.write"])
+        let first = String(see("entry.date").label.suffix(10))
+        let other = try XCTUnwrap(entries.keys.first { $0 != first })
+        for (button, target) in [("取消", first), ("查看另一版", other)] {
+            see("entry.stamp").tap()
+            see("stamp.move").tap()
+            let alert = app.alerts.firstMatch
+            XCTAssertTrue(alert.waitForExistence(timeout: 6))
+            alert.buttons[button].tap()
+            XCTAssertTrue(see("entry.date").wait(for: \.label, toEqual: "书写日期 " + target, timeout: 5))
+            let text = try XCTUnwrap(entries[target])
+            let field = app.textViews.matching(NSPredicate(format: "value CONTAINS %@", text)).firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+        }
+    }
+
     func testPlaceExpansionMoveAndSearch() {
         launch()
         let day = start("睡前洗了个脚")
@@ -309,6 +335,31 @@ final class DiaryUITests: XCTestCase {
         let text = see("reader.text")
         XCTAssertTrue(text.label.contains("1123") || (text.value as? String)?.contains("1123") == true)
         XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "reader.stamp").count, 1)
+    }
+
+    func testMissingImageFromSearchCanReadCaptionAndRetry() {
+        app.launchEnvironment["DiaryTestEntries"] = #"{"2024-04-12":"桥边散步"}"#
+        app.launchEnvironment["DiaryTestMedia"] = #"{"2024-04-12":"photo"}"#
+        launch(arguments: ["-DiaryShortcut", "diary.search"])
+        let photos = app.buttons["照片"]
+        XCTAssertTrue(photos.wait(for: \.isHittable, toEqual: true, timeout: 6))
+        photos.tap()
+        see("search.2024-04-12").tap()
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 6))
+        alert.buttons["只读文字"].tap()
+        XCTAssertEqual(see("reader.date").label, "日记 2024-04-12")
+        let text = see("reader.text")
+        func checkCaption() {
+            let value = text.label + (text.value as? String ?? "")
+            XCTAssertTrue(value.contains("桥边散步") && value.contains("〔照片〕"))
+        }
+        checkCaption()
+        XCTAssertFalse(element("entry.edit").exists)
+        see("reader.retry").tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        alert.buttons["取消"].tap()
+        checkCaption()
     }
 
     func testWaveformDragSeeksButOnlyPaperDragTurnsThePage() throws {

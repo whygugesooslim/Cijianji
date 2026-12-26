@@ -22,6 +22,7 @@ final class FolderSync {
     private(set) var running = false
     private(set) var cleanup: FolderCleanup?
     private(set) var canArchive = false
+    private(set) var hasConflicts = false
     private(set) var configuring = false
     private(set) var lastCheck: Date?
     @ObservationIgnored private var restoring = false
@@ -37,6 +38,7 @@ final class FolderSync {
         didSet {
             if !active {
                 revision &+= 1
+                hasConflicts = false
                 interrupt()
             }
         }
@@ -82,8 +84,12 @@ final class FolderSync {
         // Underlying provider errors may contain the full private path.
         if let failure = error as? FolderFailure { return failure.localizedDescription }
         if let issue = error as? LockIssue { return issue.localizedDescription }
-        if let failure = error as? JournalFailure, case .unavailableMedia = failure {
-            return failure.localizedDescription
+        if let failure = error as? JournalFailure {
+            switch failure {
+            case .unavailableMedia: return failure.localizedDescription
+            case .invalid: return FolderFailure.invalidObject.localizedDescription
+            default: break
+            }
         }
         if let error = error as? CocoaError {
             switch error.code {
@@ -166,6 +172,7 @@ final class FolderSync {
             savedFolders = saved ?? []
             lastFolder = plan.folderID
             canArchive = false
+            hasConflicts = false
             message = nil
             lastCheck = nil
         } catch {
@@ -209,6 +216,50 @@ final class FolderSync {
         }
     }
 
+    private func reviewAccess(_ ticket: Int) async throws -> (FolderLink, SyncCipher) {
+        try check(ticket)
+        guard let plan = try await store.agreement(), let selected = plan.link,
+              let cipher = try await keys.load(plan.folderID) else { throw FolderFailure.access }
+        try check(ticket)
+        return (selected, cipher)
+    }
+
+    func conflictDays() async throws -> [Day] {
+        let ticket = revision
+        let (_, cipher) = try await reviewAccess(ticket)
+        let days = try await store.conflictDays(cipher: cipher)
+        try check(ticket)
+        hasConflicts = !days.isEmpty
+        return days
+    }
+
+    func review(_ day: Day) async throws -> WritingReview {
+        let ticket = revision
+        let (_, cipher) = try await reviewAccess(ticket)
+        let result = try await store.review(day, cipher: cipher)
+        try check(ticket)
+        return result
+    }
+
+    func keepAll(_ review: WritingReview) async throws {
+        guard !restoring, !configuring, !running, pairing == nil else { throw JournalFailure.busy }
+        configuring = true
+        defer { configuring = false; transfer = nil }
+        let ticket = revision
+        let task = Task {
+            let (selected, cipher) = try await reviewAccess(ticket)
+            let folder = try await FolderVault.open(selected, observer: observer)
+            try check(ticket)
+            try await store.keepAll(review, with: folder, cipher: cipher)
+            let remaining = try? await store.conflictDays(cipher: cipher)
+            guard active, revision == ticket else { return }
+            hasConflicts = remaining?.isEmpty == false
+            message = nil
+        }
+        transfer = task
+        try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
     func update(manual: Bool, cleanup requested: FolderCleanup? = nil,
                 didMerge: @escaping @MainActor @Sendable () async -> Void) async {
         guard active, !restoring, !configuring, pairing == nil, !Task.isCancelled else { return }
@@ -233,7 +284,13 @@ final class FolderSync {
             } catch JournalFailure.busy {
                 // Finishing the current writing session schedules another pass.
             } catch {
-                if !task.isCancelled { message = Self.explanation(error) }
+                if !task.isCancelled {
+                    message = Self.explanation(error)
+                    switch error {
+                    case FolderFailure.writingConflict, FolderFailure.sealConflict: hasConflicts = true
+                    default: _ = try? await conflictDays()
+                    }
+                }
             }
             cleanup = pendingCleanup
             pendingCleanup = nil
@@ -262,6 +319,7 @@ final class FolderSync {
         }
         try await store.synchronize(with: folder, cipher: key, constrained: limited,
                                     preparingCleanup: cleanup != nil, didMerge: didMerge)
+        hasConflicts = false
         let result: CleanupResult?
         if let cleanup {
             result = try await store.tidy(folder, cipher: key, request: cleanup)

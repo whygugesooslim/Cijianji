@@ -1,6 +1,7 @@
 import Accelerate
 import Metal
-import UIKit
+import Foundation
+import QuartzCore
 
 /// Each crease mask uses coordinates relative to its cloud.
 struct CloudOpening {
@@ -146,10 +147,11 @@ final class CloudLight: @unchecked Sendable {
     }
 
     func draw(_ frame: SkyFrame, field: SkyTexture, lights: [Opening], into output: MTLTexture) -> MTLCommandBuffer? {
-        let center = frame.point(0.5, 0.5)
+        let center = frame.worldPoint(0.5, 0.5)
         guard let sky = field.gpu?.texture else { return nil }
         let offset = frame.worldScroll.truncatingRemainder(dividingBy: DaylightMap.period)
         var window = SIMD4(Float(1 / SkyArt.coverage), Float(1 / field.length), Float(field.start + frame.worldScroll), 0)
+        var basis = frame.projection.inverse
         var camera = SIMD4(Float(center.x / frame.width), Float(center.y / frame.height),
                            Float(frame.scale), Float(offset))
         let pass = MTLRenderPassDescriptor()
@@ -165,6 +167,7 @@ final class CloudLight: @unchecked Sendable {
         encoder.setFragmentBytes(&camera, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
         encoder.setFragmentBytes(&count, length: MemoryLayout<UInt32>.stride, index: 1)
         encoder.setFragmentBytes(&window, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+        encoder.setFragmentBytes(&basis, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
         if lights.isEmpty {
             var empty = Opening(center: .zero, contour: .zero, color: .zero, rim: .zero, scale: .zero)
             encoder.setFragmentBytes(&empty, length: MemoryLayout<Opening>.stride, index: 2)
@@ -244,9 +247,11 @@ private extension CloudLight {
 
     fragment float4 illuminate(Pixel frag [[stage_in]], constant float4 &camera [[buffer(0)]],
                                constant uint &count [[buffer(1)]], constant Opening *lights [[buffer(2)]],
+                               constant float4 &basis [[buffer(4)]],
                                constant float4 &window [[buffer(3)]], texture2d<float> field [[texture(0)]], texture2d<float> seams [[texture(1)]]) {
         const float period = 2.555f, H = 13.f/6.f;
-        float2 uv = (frag.uv-camera.xy)/camera.z+.5f;
+        float2 pixel = (frag.uv-camera.xy)/camera.z;
+        float2 uv = float2(dot(pixel,basis.xy), dot(pixel,basis.zw))+.5f;
         float3 color = field.sample(sheet,float2(.5+(uv.x-.5)*window.x,(uv.y-window.z)*window.y)).rgb;
 
         // The same moving curtain of cool sky, cream and peach as the canvas.
@@ -264,7 +269,8 @@ private extension CloudLight {
 
         for (uint i=0; i<count; ++i) {
             Opening l = lights[i];
-            float2 d = (frag.uv-l.center.xy)*l.scale*float2(1,H)/(.434f*camera.z);
+            float2 delta = frag.uv-l.center.xy;
+            float2 d = float2(dot(delta,basis.xy),dot(delta,basis.zw))*l.scale*float2(1,H)/(.434f*camera.z);
             if (dot(d,d)>.25f) continue;
             uint id = uint(l.center.z);
             float2 cell = float2(id%7,id/7);

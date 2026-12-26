@@ -27,6 +27,7 @@ final class SkyControls: UIView {
         return !art.isHidden && art.opacity > 0
     }
     private let menu = SkyShelf()
+    private let quill = SkyPlatform.largeScreen ? UIButton(type: .custom) : nil
     private let revisit = UIButton(type: .custom)
     private var actions: [Int: SkyAction] = [:]
     private var lastLevel: SkyLevel?
@@ -83,6 +84,23 @@ final class SkyControls: UIView {
         menu.isUserInteractionEnabled = false
         menu.transform = CGAffineTransform(translationX: 0, y: 7).scaledBy(x: 0.96, y: 0.96)
         addSubview(menu)
+        if let quill {
+            let pen = ImageRenderer(content: SkySymbol.quill)
+            pen.scale = 3
+            quill.setImage(pen.uiImage?.withRenderingMode(.alwaysOriginal), for: .normal)
+            quill.accessibilityLabel = "写日记"
+            quill.accessibilityIdentifier = "sky.compose"
+            quill.alpha = 0
+            quill.transform = menu.transform
+            quill.imageView?.alpha = 0.97
+            quill.layer.shadowOffset = .zero
+            quill.layer.shadowRadius = 1.2
+            quill.layer.shadowColor = UIColor(red: 0.34, green: 0.23, blue: 0.12, alpha: 1).cgColor
+            quill.layer.shadowOpacity = 0.55
+            quill.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hoverQuill)))
+            quill.addAction(UIAction { [weak self] _ in self?.onSpread?() }, for: .touchUpInside)
+            addSubview(quill)
+        }
         // Keep a separate target above the shelf. Its absence never changes
         // the three keys' positions or intercepts a touch on the sky.
         revisit.isHidden = true
@@ -145,7 +163,10 @@ final class SkyControls: UIView {
         back.frame = CGRect(x: bounds.width * 0.89 - 22, y: y, width: 44, height: 44)
         dayGlass?.frame = back.frame
         menu.bounds = CGRect(x: 0, y: 0, width: min(246, max(210, bounds.width * 0.64)), height: 56)
-        menu.center = CGPoint(x: bounds.midX, y: bounds.height - max(58, safeAreaInsets.bottom + 36))
+        let step = quill == nil ? 0 : menu.bounds.width / 3
+        menu.center = CGPoint(x: bounds.midX - step / 2, y: bounds.height - max(58, safeAreaInsets.bottom + 36))
+        quill?.bounds = CGRect(x: 0, y: 0, width: 68, height: 56)
+        quill?.center = CGPoint(x: bounds.midX + step * 1.5, y: menu.center.y)
         revisit.bounds = CGRect(x: 0, y: 0, width: 142, height: 48)
         revisit.center = CGPoint(x: bounds.midX, y: menu.center.y - 58)
         hint.frame = CGRect(x: 0, y: bounds.height * 0.71, width: bounds.width, height: 68)
@@ -211,6 +232,14 @@ final class SkyControls: UIView {
         }
     }
 
+    @objc private func hoverQuill(_ hover: UIHoverGestureRecognizer) {
+        let lit = hover.state == .began || hover.state == .changed
+        UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.18) {
+            self.quill?.imageView?.alpha = lit ? 1 : 0.97
+            self.quill?.layer.shadowOpacity = lit ? 0.74 : 0.55
+        }
+    }
+
     @objc private func settingsHeld(_ hold: UILongPressGestureRecognizer) {
         guard hold.state == .ended, showMenu, let button = hold.view,
               button.bounds.contains(hold.location(in: button)) else { return }
@@ -223,6 +252,7 @@ final class SkyControls: UIView {
         if !show { onThemePress?(false) }
         lastLevel = nil
         menu.isUserInteractionEnabled = show
+        quill?.isUserInteractionEnabled = show
         revisit.isUserInteractionEnabled = show
         UIView.animate(withDuration: motion ? 0.28 : 0, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
             self.menu.alpha = show ? 1 : 0
@@ -230,6 +260,8 @@ final class SkyControls: UIView {
                 CGAffineTransform(translationX: 0, y: 7).scaledBy(x: 0.96, y: 0.96)
             self.revisit.alpha = self.menu.alpha
             self.revisit.transform = self.menu.transform
+            self.quill?.alpha = self.menu.alpha
+            self.quill?.transform = self.menu.transform
         }
     }
 
@@ -297,9 +329,23 @@ final class SkyControls: UIView {
         title.accessibilityLabel = level == .month ? "\(year)年\(month)" : "\(year)年"
     }
 
+    // A UIKit container can keep publishing virtual elements even when
+    // SwiftUI hides its parent behind a search or settings panel.
+    func setActionsVisible(_ visible: Bool) {
+        guard accessibilityElementsHidden == visible else { return }
+        accessibilityElementsHidden = !visible
+        if !visible {
+            actions.removeAll(keepingCapacity: true)
+            accessibilityElements = []
+        }
+        reset()
+    }
+
     private func updateActions(_ f: SkyFrame, spots: [SkySpot]) {
+        guard !accessibilityElementsHidden else { return }
         var elements: [Any] = f.level == .home ? [spread, pinch] : [title, back]
         if showMenu {
+            if let quill { elements = [quill, pinch] }
             if !revisit.isHidden { elements.append(revisit) }
             elements.append(contentsOf: menu.buttons)
         }

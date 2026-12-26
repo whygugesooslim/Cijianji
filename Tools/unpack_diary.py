@@ -384,8 +384,8 @@ def render(entry, media, *, markdown=True):
                     lines.append(formatted)
                 nonempty |= bool(items or text.strip())
             require(nonempty)
-            lines.append("　".join([part["localTime"]] + [literal(x) for x in
-                                  (part.get("city"), part.get("place")) if x]))
+            location = [] if part.get("dateOnly") or not part.get("city") else [part["city"], part.get("place")]
+            lines.append("　".join([part["localTime"]] + [literal(x) for x in location if x]))
         if page == "late" and entry[page]:
             lines.insert(heading, "## 另存的落笔" if earlier else "## 封存后")
     if late_times is not None:

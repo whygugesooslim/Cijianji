@@ -12,6 +12,7 @@ final class JournalDatabase {
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private(set) var cloudHours: [Day: Int]?
     private(set) var contentVersion: UInt64 = 0
+    private var verifiedEdit: (id: UUID, local: UInt64, external: Int64)?
     private var draftParts = [UUID: (part: Passage, json: Data)]()
     #if DEBUG
     private(set) var reusedPassages = 0
@@ -75,6 +76,15 @@ final class JournalDatabase {
             CREATE INDEX IF NOT EXISTS unsealed ON days(day) WHERE visible=1 AND sealed=0;
             CREATE INDEX IF NOT EXISTS visible_dates ON days(day) WHERE visible=1;
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS original_proofs(
+              id TEXT PRIMARY KEY, proof BLOB NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS folder_files(
+              id TEXT PRIMARY KEY,proof BLOB NOT NULL,unused REAL
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS retain_original_proof BEFORE DELETE ON folder_files BEGIN
+              INSERT OR IGNORE INTO original_proofs(id,proof) VALUES(OLD.id,OLD.proof);
+            END;
             CREATE TABLE IF NOT EXISTS day_info(
               day TEXT PRIMARY KEY, hour INTEGER, files TEXT NOT NULL
             ) WITHOUT ROWID;
@@ -286,6 +296,32 @@ final class JournalDatabase {
         }
     }
 
+    // Only compare values obtained from this same connection. Its own writes
+    // advance contentVersion, while data_version reports other connections.
+    var externalVersion: Int64 {
+        get throws {
+            var version: Int64 = 0
+            guard try query("PRAGMA data_version", row: { version = sqlite3_column_int64($0, 0) }) == 1
+            else { throw JournalFailure.invalid }
+            return version
+        }
+    }
+
+    // BEGIN IMMEDIATE excludes other writers until the check and edit both finish.
+    func editTransaction<T>(_ current: EditSession, _ body: () throws -> T) throws -> T {
+        let (result, version) = try transaction {
+            let external = try externalVersion
+            if verifiedEdit?.id != current.id || verifiedEdit?.local != contentVersion ||
+                verifiedEdit?.external != external {
+                let stored = try entry(current.day) ?? JournalEntry(day: current.day)
+                guard stored == current.entry else { throw EditConflict() }
+            }
+            return (try body(), external)
+        }
+        verifiedEdit = (current.id, contentVersion, version)
+        return result
+    }
+
     func bytes(_ statement: OpaquePointer, column: Int32 = 0) throws -> Data {
         guard let address = sqlite3_column_blob(statement, column) else { throw JournalFailure.invalid }
         return Data(bytes: address, count: Int(sqlite3_column_bytes(statement, column)))
@@ -303,12 +339,15 @@ final class JournalDatabase {
         return result
     }
 
-    func pendingSeals(before day: Day) throws -> [JournalEntry] {
-        var entries = [JournalEntry]()
-        try query("SELECT entry FROM days WHERE visible=1 AND sealed=0 AND day<?", key: day.description) { handle in
-            entries.append(try decoder.decode(JournalEntry.self, from: bytes(handle)))
+    func pendingSeals(before day: Day) throws -> [Day] {
+        var dates = [Day]()
+        try query("SELECT day FROM days WHERE visible=1 AND sealed=0 AND day<?", key: day.description) { handle in
+            guard let text = sqlite3_column_text(handle, 0), let date = Day(String(cString: text)) else {
+                throw JournalFailure.invalid
+            }
+            dates.append(date)
         }
-        return entries
+        return dates
     }
 
     // During an upgrade only rows still awaiting indexing need their JSON read.
@@ -344,14 +383,16 @@ final class JournalDatabase {
         return entry
     }
 
-    func put(_ entry: JournalEntry, dirty: Bool = true, draft: Bool = false) throws {
+    func put(_ entry: JournalEntry, dirty: Bool = true, draft: Bool = false,
+             originals: [AttachmentProof] = []) throws {
         // Moves, restores, sync and automatic seals already own a transaction.
         try checkAccess()
-        if sqlite3_get_autocommit(db) != 0 {
-            try transaction { try write(entry, dirty: dirty, draft: draft) }
-        } else {
+        func save() throws {
+            for proof in originals { try rememberOriginal(proof) }
             try write(entry, dirty: dirty, draft: draft)
         }
+        if sqlite3_get_autocommit(db) != 0 { try transaction(save) }
+        else { try save() }
     }
 
     // Only the live, multi-passage draft keeps encoded fragments. Codable
@@ -465,7 +506,14 @@ extension JournalDatabase {
         draftParts.removeAll()
         guard !entry.isEmpty, try query("SELECT 1 FROM days WHERE day=? AND " + missingSearch,
                                         key: entry.day.description) == 1 else { return }
-        try transaction { try index(entry, upgrading: true) }
+        if sqlite3_get_autocommit(db) != 0 {
+            try transaction {
+                guard try self.entry(entry.day) == entry else { throw EditConflict() }
+                try index(entry, upgrading: true)
+            }
+        } else {
+            try index(entry, upgrading: true)
+        }
     }
 
     // 0 needs Unicode comparison, 1 is literal, 2 includes decorated keys.
@@ -606,11 +654,20 @@ extension JournalDatabase {
         }
     }
 
-    // Incomplete reference lists must never authorize removal of a file.
-    func mediaReferences() throws -> Set<String>? {
-        guard try query("SELECT 1 FROM days WHERE " + missingReferences + " LIMIT 1") == 0 else { return nil }
+    // Cleanup defers on an incomplete index. An explicit repair can read
+    // only the missing rows, without starting or modifying the indexer.
+    func mediaReferences(readUnindexed: Bool = false) throws -> Set<String>? {
         var files = Set<String>()
+        if readUnindexed {
+            try query("SELECT entry FROM days WHERE " + missingReferences) { row in
+                try Task.checkCancellation()
+                let entry = try self.decoder.decode(JournalEntry.self, from: self.bytes(row))
+                try entry.validate()
+                files.formUnion(entry.media.map(\.fileName))
+            }
+        } else if try query("SELECT 1 FROM days WHERE " + missingReferences + " LIMIT 1") > 0 { return nil }
         try query("SELECT files FROM day_info WHERE files<>'' UNION ALL SELECT files FROM draft_info WHERE files<>''") { row in
+            try Task.checkCancellation()
             guard let text = sqlite3_column_text(row, 0) else { throw JournalFailure.invalid }
             files.formUnion(String(cString: text).split(separator: "\n").map(String.init))
         }
@@ -739,7 +796,7 @@ extension JournalDatabase {
                 if let body {
                     let bytes = UnsafeBufferPointer(start: body, count: size)
                     let late = sqlite3_column_int(row, 1) != 0
-                    if flag < 0 {
+                    if search.empty || flag < 0 {
                         try active?.preview(bytes, late: late)
                     } else {
                         try active?.consider(String(decoding: bytes, as: UTF8.self), part: Int(sqlite3_column_int(row, 5)),

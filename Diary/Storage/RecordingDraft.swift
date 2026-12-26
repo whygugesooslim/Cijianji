@@ -90,32 +90,37 @@ struct RecordingDraft: Sendable {
         vault.beginWriteActivity()
         defer { vault.endWriteActivity() }
         let fm = FileManager.default
+        let proof: AttachmentProof
         if !fm.fileExists(atPath: audio.target.path) {
             var receipt = initial
             receipt.file = file
             try receipt.save(using: info, replacing: true)
-            try Self.stage(input, using: audio, encrypted: encrypted)
+            proof = try Self.stage(input, using: audio, encrypted: encrypted)
+        } else {
+            proof = try MediaVault(directory: folder, session: vault.session).proof(file.fileName)
         }
         // No live access is needed above. A locked diary leaves the sealed
         // frames here until the next unlock. Authenticate with the live key
         // before moving anything to Media, including on an in-process retry.
         _ = try Self.read(folder, id: file.id, session: vault.session)
         try Self.publish(audio.target, file: file, to: vault)
+        vault.rememberWrite(proof)
     }
 
-    private static func stage(_ raw: URL, using writer: FileFrames.MediaWriter, encrypted: Bool) throws {
+    private static func stage(_ raw: URL, using writer: FileFrames.MediaWriter, encrypted: Bool) throws -> AttachmentProof {
         let fm = FileManager.default
         guard try FileFrames.regularSize(raw) > 0 else { throw JournalFailure.invalid }
+        let source = MediaVault(directory: raw.deletingLastPathComponent())
+        let name = writer.target.lastPathComponent
         if encrypted {
-            try MediaVault(directory: raw.deletingLastPathComponent()).withInput(raw) { size, read in
-                try writer.write(size: size) { count in
-                    try Task.checkCancellation()
-                    return try read(count)
-                }
+            let proof = try source.withOriginal(raw.lastPathComponent) { size, read in
+                try writer.write(size: size, read: read)
             }
             try fm.removeItem(at: raw)
+            return AttachmentProof(fileName: name, size: proof.size, digest: proof.digest)
         } else {
             try fm.moveItem(at: raw, to: writer.target)
+            return try source.proof(name)
         }
     }
 
@@ -265,19 +270,13 @@ struct RecordingDraft: Sendable {
                     return nil
                 }
                 let key = try media.session.read()
-                try stage(raw, using: FileFrames.MediaWriter(target: staged, key: key), encrypted: key != nil)
+                _ = try stage(raw, using: FileFrames.MediaWriter(target: staged, key: key), encrypted: key != nil)
             }
             try publish(staged, file: receipt.file, to: media)
         }
         // Only recovery needs a verification pass. A crash may have happened
         // just after publication, before the database or its receipt committed.
-        try media.withInput(target) { size, read in
-            guard size > 0 else { throw JournalFailure.invalid }
-            try FileFrames.chunks(size) { count in
-                try Task.checkCancellation()
-                _ = try read(count)
-            }
-        }
+        media.rememberWrite(try media.proof(receipt.file.fileName))
         return receipt
     }
 }

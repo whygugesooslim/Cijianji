@@ -3,7 +3,7 @@ import CryptoKit
 
 enum FolderFailure: LocalizedError {
     case access, occupied, changedFolder, invalidObject, invalidSecret, exists, waiting, missingPage, localOriginal, unavailable
-    case sealConflict(Day)
+    case sealConflict(Day), writingConflict(Day), reviewChanged
 
     var errorDescription: String? {
         switch self {
@@ -15,6 +15,8 @@ enum FolderFailure: LocalizedError {
         case .exists: "文件夹已由另一台设备设置，请重新选择。"
         case .localOriginal: "有本机附件缺失或损坏，相关日记暂缓上传。可在「本机储存空间」检查完整性。"
         case .sealConflict(let day): "\(day) 的封存记录有冲突。已保留本机和文件夹中的版本，暂缓合并这一天。"
+        case .writingConflict(let day): "\(day) 有不同的改稿，已保留各自的版本。暂缓合并这一天，其他日期照常同步。"
+        case .reviewChanged: "核对期间内容有了变化。请重新同步后再核对。"
         case .missingPage: "同步文件夹缺少记录。可等待文件到齐，或重新选择原文件夹，用本机内容补回。"
         case .waiting: "文件还没到齐。待文件服务更新后会再同步。"
         case .unavailable: "暂时无法完成同步，待传内容仍保留在本机。"

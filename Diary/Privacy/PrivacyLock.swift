@@ -7,12 +7,12 @@ import Security
 extension LockIssue: LocalizedError {
     var errorDescription: String? {
         switch self {
-        case .unavailable: "暂时无法读取钥匙串，请解锁 iPhone 后重试。"
-        case .faceUnavailable: "请先在 iPhone 设置中启用面容 ID，并允许「\(DiaryApp.displayName)」使用。"
-        case .faceChanged: "请先用日记密码解锁，再到应用锁设置中重新授权面容 ID。"
-        case .ownerFailed: "请通过 iPhone 的设备验证后再试。"
-        case .faceLocked: "面容 ID 暂时锁定，请用设备密码解锁 iPhone 后重试。"
-        case .faceFailed: "面容 ID 验证未通过，请重试。"
+        case .unavailable: "暂时无法读取钥匙串，请解锁设备后重试。"
+        case .faceUnavailable: "请先在系统设置中启用\(DiaryBiometry.name)，并允许「\(DiaryApp.displayName)」使用。"
+        case .faceChanged: "请先用日记密码解锁，再到应用锁设置中重新授权\(DiaryBiometry.name)。"
+        case .ownerFailed: "请通过设备验证后再试。"
+        case .faceLocked: "\(DiaryBiometry.name) 暂时锁定，请用设备密码解锁设备后重试。"
+        case .faceFailed: "\(DiaryBiometry.name) 验证未通过，请重试。"
         case .invalidPassword: "日记密码有误。"
         case .invalidKey: "恢复密钥有误。"
         case .wrongGroup: "请核对这一组字符。"
@@ -134,7 +134,7 @@ final class PrivacyLock {
     static var suggestedMethod: UnlockMethod {
         let face = LAContext()
         return face.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-            && face.biometryType == .faceID ? .face : .password
+            && face.hasDiaryBiometry ? .face : .password
     }
     private(set) var concealed = false
     private(set) var busy = false
@@ -205,11 +205,11 @@ final class PrivacyLock {
         face.localizedFallbackTitle = ""
         let policy = LAPolicy.deviceOwnerAuthenticationWithBiometrics
         var reason: NSError?
-        guard face.canEvaluatePolicy(policy, error: &reason), face.biometryType == .faceID else {
+        guard face.canEvaluatePolicy(policy, error: &reason), face.hasDiaryBiometry else {
             throw faceError(reason, fallback: .faceUnavailable)
         }
         do {
-            return try await face.evaluatePolicy(policy, localizedReason: "验证面容以保护日记")
+            return try await face.evaluatePolicy(policy, localizedReason: "验证\(DiaryBiometry.short)以保护日记")
         } catch {
             throw faceError(error, fallback: .faceFailed)
         }
@@ -305,7 +305,9 @@ final class PrivacyLock {
             status = .locked
             access.lock()
             notebook?.concealForLock()
+            #if os(iOS)
             DiaryImages.purgeAll()
+            #endif
             for view in visibleMedia.values { view.clear() }
             if let store { Task { await store.closeIfLocked() } }
         }

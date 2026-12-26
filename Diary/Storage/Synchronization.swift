@@ -58,6 +58,7 @@ extension JournalStore {
 
     func synchronize(with remote: any SyncRepository, cipher: SyncCipher, constrained: Bool = false,
                      preparingCleanup: Bool = false, didMerge: @Sendable () async -> Void = {}) async throws {
+        let connection = ObjectIdentifier(db), external = try db.externalVersion
         guard var plan = try agreement(), plan.link != nil else { return }
         guard plan.folderID == cipher.folderID else { throw FolderFailure.invalidSecret }
         guard !db.writesReserved, !synchronizing, writing == nil, session == nil else { throw JournalFailure.busy }
@@ -67,7 +68,8 @@ extension JournalStore {
         var version = db.contentVersion
         func stillCurrent() throws {
             try Task.checkCancellation()
-            guard session == nil, db.contentVersion == version else { throw JournalFailure.busy }
+            guard ObjectIdentifier(db) == connection, session == nil, db.contentVersion == version,
+                  try db.externalVersion == external else { throw JournalFailure.busy }
             guard try agreement() == plan else { throw FolderFailure.changedFolder }
         }
 
@@ -122,11 +124,16 @@ extension JournalStore {
                         remaining.removeFirst()
                         do {
                             let merged = try combine(local, incoming, joining: plan.joiningDrafts?.contains(next.day) == true)
-                            batch.append(IncomingDay(local: local, items: incoming, merged: merged))
-                        } catch FolderFailure.sealConflict(let day) {
+                            let history = try FolderHistory.read(next.day, from: db)
+                                .merging(local, with: incoming, result: merged, owner: plan.objectID(for: next.day), db: db).history
+                            batch.append(IncomingDay(local: local, items: incoming, merged: merged, history: history))
+                        } catch let issue as FolderFailure {
                             // Neither acknowledge the incoming heads nor publish
                             // over them. Their pending references protect media.
-                            if pendingError == nil { pendingError = FolderFailure.sealConflict(day) }
+                            switch issue {
+                            case .sealConflict, .writingConflict: pendingError = pendingError ?? issue
+                            default: throw issue
+                            }
                         }
                     }
                     var files = [UUID: RequiredAsset]()
@@ -134,7 +141,7 @@ extension JournalStore {
                     for item in batch where !item.merged.media.isEmpty {
                         for file in item.merged.media {
                             try Task.checkCancellation()
-                            do { try require(file, from: item, into: &files) }
+                            do { try require(file, items: item.items, into: &files) }
                             catch JournalFailure.invalid { failed[file.id] = JournalFailure.invalid }
                         }
                     }
@@ -154,10 +161,12 @@ extension JournalStore {
                     }[...]
                     while !ready.isEmpty {
                         try db.transaction {
+                            guard try db.externalVersion == external else { throw JournalFailure.busy }
                             repeat {
                                 try Task.checkCancellation()
                                 let day = ready.removeFirst()
                                 for item in day.items { try db.finishIncoming(item) }
+                                try day.history.save(day.merged.day, to: db)
                                 if !incompletePages, plan.joiningDrafts?.remove(day.merged.day) != nil {
                                     if plan.joiningDrafts?.isEmpty == true { plan.joiningDrafts = nil }
                                     try db.setMetadata(Self.folderPlan, plan)
@@ -250,6 +259,7 @@ extension JournalStore {
         let local: JournalEntry?
         let items: [SyncIncoming]
         let merged: JournalEntry
+        let history: FolderHistory
     }
 
     /// Only errors attributable to one immutable page may be deferred.
@@ -333,7 +343,7 @@ extension JournalStore {
         return problem
     }
 
-    private func combine(_ local: JournalEntry?, _ items: [SyncIncoming], joining: Bool) throws -> JournalEntry {
+    func combine(_ local: JournalEntry?, _ items: [SyncIncoming], joining: Bool) throws -> JournalEntry {
         var result = local
         for item in items {
             let next = item.snapshot.entry
@@ -363,20 +373,42 @@ extension JournalStore {
         return result
     }
 
-    private func require(_ file: MediaFile, from day: IncomingDay, into files: inout [UUID: RequiredAsset]) throws {
+    private func require(_ file: MediaFile, items: [SyncIncoming], into files: inout [UUID: RequiredAsset]) throws {
         var proof = files[file.id]?.proof
         if let previous = files[file.id], previous.file.fileName != file.fileName { throw JournalFailure.invalid }
-        for item in day.items {
+        for item in items {
             guard let current = item.snapshot.proofs[file.id.uuidString] else { continue }
             guard current.fileName == file.fileName, proof == nil || current == proof else { throw JournalFailure.invalid }
             proof = current
         }
-        if let cached = try db.verified(file) {
-            guard proof == nil || cached.proof == proof else { throw JournalFailure.invalid }
-            proof = cached.proof
+        if let known = try db.originalRecord(file.id, named: file.fileName) {
+            guard proof == nil || known.proof == proof else { throw JournalFailure.invalid }
+            // A purely local reference has not yet been sent to this folder.
+            if proof == nil && known.stamp != nil { proof = known.proof }
         }
         guard proof?.size != 0 else { throw JournalFailure.invalid }
         files[file.id] = RequiredAsset(file: file, proof: proof)
+    }
+
+    // A reviewed page may reference a local-only original, an incoming original
+    // or both. Reuse the normal bounded download path and compare every proof.
+    func reviewOriginals(_ originals: [MediaFile], items: [SyncIncoming], remote: any SyncRepository,
+                         cipher: SyncCipher, check: () throws -> Void) async throws -> [UUID: AttachmentProof] {
+        var files = [UUID: RequiredAsset]()
+        for file in originals {
+            try require(file, items: items, into: &files)
+        }
+        let failures = try await download(Array(files.values), remote: remote, cipher: cipher,
+                                          constrained: true, check: check)
+        if let error = failures.values.first { throw error }
+        try check()
+        var proofs = [UUID: AttachmentProof]()
+        for (id, item) in files {
+            guard let proof = try db.originalProof(item.file.fileName),
+                  item.proof == nil || item.proof == proof else { throw FolderFailure.localOriginal }
+            proofs[id] = proof
+        }
+        return proofs
     }
 
     // Two originals per request, or one large file. Encryption and I/O run
@@ -572,7 +604,8 @@ extension JournalStore {
                 }
             }
             let id = plan.objectID(for: day)
-            let snapshot = SyncSnapshot(entry: entry, proofs: proofs, revision: revision)
+            let snapshot = try FolderHistory.read(day, from: db)
+                .publishing(entry, proofs: proofs, owner: id, revision: revision)
             let value = try cipher.snapshot(snapshot, id: id)
             if !entries.isEmpty, entries.count >= 32 || bytes + value.count > 2 << 20 {
                 try await uploadEntries(entries, payloads, remote: remote, check: check)
@@ -597,10 +630,9 @@ extension JournalStore {
             try check()
             do {
                 let stamp = try LocalMediaStamp(media.url(for: file))
-                let (payload, proof) = try await cipher.encrypt(file, from: media)
+                let expected = try db.originalProof(file.fileName)
+                let (payload, proof) = try await cipher.encrypt(file, from: media, expected: expected)
                 try check()
-                guard proof.size > 0 else { throw FolderFailure.localOriginal }
-                if let previous = try db.verified(file), previous.proof != proof { throw JournalFailure.invalid }
                 let item = RequiredAsset(file: file, proof: proof, stamp: stamp)
                 records.append(item)
                 values[item.id] = payload
@@ -651,10 +683,12 @@ extension JournalStore {
         let page = try await remote.writePage(values)
         try check()
         try db.transaction {
+            try check()
             for (id, item) in entries {
                 guard let payload = values[id],
                       try db.advance(id, snapshot: item, payload: payload, page: page) else { throw FolderFailure.invalidObject }
                 try db.acknowledge(item.entry)
+                try FolderHistory.acknowledge(item, in: db)
                 try db.track(item.entry, owner: id)
             }
             try db.rememberPage(page)
@@ -664,7 +698,6 @@ extension JournalStore {
 
 private extension MediaVault {
     @concurrent func originalProof(_ file: MediaFile) async throws -> AttachmentProof {
-        let size = try reader(for: file).mediaSize
-        return try AttachmentProof(fileName: file.fileName, size: size, digest: Data(digest(url(for: file))))
+        try proof(file.fileName)
     }
 }

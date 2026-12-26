@@ -1,4 +1,5 @@
-import UIKit
+import Foundation
+import QuartzCore
 import Metal
 import Synchronization
 
@@ -40,9 +41,9 @@ final class SkyProgram<State: Sendable>: Sendable {
     }
 
     func present(_ encode: (MTLTexture) -> MTLCommandBuffer?) -> Bool {
-        guard UIApplication.shared.applicationState == .active,
+        guard SkyPlatform.canPresent,
               let drawable = layer.nextDrawable(), let command = encode(drawable.texture),
-              UIApplication.shared.applicationState == .active else { return false }
+              SkyPlatform.canPresent else { return false }
         prior = latest
         latest = command
         command.commit()
@@ -79,14 +80,18 @@ final class WaterSurface {
         let outputSize = CGSize(width: width, height: height)
         if layer.drawableSize != outputSize { layer.drawableSize = outputSize }
         let resolution = f.constrained ? 256 : 336
-        if reflections?.width != resolution { reflections = gpu.intermediate(width: resolution, height: resolution * 13 / 6) }
+        let aspect = f.projection.expanded ? min(4, max(0.25, f.height / f.width)) : 13.0 / 6
+        let w = f.projection.expanded ? Int((CGFloat(resolution) * sqrt((13.0 / 6) / aspect)).rounded()) : resolution
+        let h = Int((CGFloat(w) * aspect).rounded())
+        if reflections?.width != w || reflections?.height != h { reflections = gpu.intermediate(width: w, height: h) }
         guard let reflections else { layer.isHidden = true; return }
-        let centre = f.point(0.5, 0.5)
+        let centre = f.worldPoint(0.5, 0.5)
         let state = WaterLight.Scene(
             projection: SIMD4(Float(centre.x / f.width), Float(centre.y / f.height), Float(f.scale), Float(f.worldScroll)),
             light: SIMD4(Float(f.time) + 0.5, art.theme == .glass ? 1 : 0, 0, 0),
             window: SIMD4(Float(art.field.start + f.worldScroll), Float(1 / SkyArt.coverage),
-                          Float(1 / art.field.length), Float(SkyIdentity.mix(art.seed) & 65535) / 512))
+                          Float(1 / art.field.length), Float(SkyIdentity.mix(art.seed) & 65535) / 512),
+            basis: f.projection.inverse)
         layer.isHidden = !presentation.present { gpu.draw(state, bed: bed, light: reflections, into: $0) }
     }
 }

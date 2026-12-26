@@ -2,7 +2,7 @@ import CoreGraphics
 import CoreText
 import Foundation
 import ImageIO
-import UIKit
+import SwiftUI
 
 enum DiaryPDF {
     static func write(count: Int, media: MediaVault, to url: URL,
@@ -102,7 +102,7 @@ enum DiaryPDF {
             label(number, x: margin - 1, at: y, size: 34, tracking: 0.2)
             y -= 25
             for note in notes {
-                let stamp = [note.signature, note.place].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "　")
+                let stamp = note.fullSignature
                 let blocks = note.blocks.filter { !$0.isEmpty }
                 for (index, block) in blocks.enumerated() {
                     try check()
@@ -162,7 +162,7 @@ enum DiaryPDF {
             ])
             let body = InkParagraph.storedBodySize
             func apply(_ range: NSRange, points: CGFloat, bold: Bool, italic: Bool, underline: Bool,
-                       strike: Bool, color: UIColor?, alignment: NSTextAlignment?) {
+                       strike: Bool, color: InkColor?, alignment: NSTextAlignment?) {
                 let size = min(22, max(9, points * (bodyPoints / body)))
                 let typeface = bold ? "STSongti-SC-Bold" : "STSongti-SC-Regular"
                 var matrix = CGAffineTransform(a: 1, b: 0, c: italic ? 0.18 : 0, d: 1, tx: 0, ty: 0)
@@ -196,7 +196,7 @@ enum DiaryPDF {
                 }
             } else if let rich = JournalTypography.legacyText(block) {
                 rich.enumerateAttributes(in: NSRange(location: 0, length: rich.length)) { source, range, _ in
-                    let original = source[.font] as? UIFont
+                    let original = source[.font] as? InkFont
                     let traits = original?.fontDescriptor.symbolicTraits
                     let style = source[.paragraphStyle] as? NSParagraphStyle
                     apply(range, points: original?.pointSize ?? body,
@@ -204,7 +204,7 @@ enum DiaryPDF {
                           italic: traits?.contains(.traitItalic) == true || (source[.obliqueness] as? NSNumber)?.doubleValue ?? 0 > 0,
                           underline: (source[.underlineStyle] as? NSNumber)?.intValue ?? 0 != 0,
                           strike: (source[.strikethroughStyle] as? NSNumber)?.intValue ?? 0 != 0,
-                          color: source[.foregroundColor] as? UIColor,
+                          color: source[.foregroundColor] as? InkColor,
                           alignment: style.flatMap { $0.firstLineHeadIndent < 1 ? $0.alignment : nil })
                 }
             }
@@ -221,7 +221,7 @@ enum DiaryPDF {
                 var next = 0, end = 0
                 source.getParagraphStart(nil, end: &next, contentsEnd: &end, for: NSRange(location: start, length: 0))
                 if start == end { y -= 12 }
-                let font = text.attribute(.font, at: start, effectiveRange: nil) as? UIFont
+                let font = text.attribute(.font, at: start, effectiveRange: nil) as? InkFont
                 let flush = text.attribute(.paragraphStyle, at: start, effectiveRange: nil) as? NSParagraphStyle
                 let heading = flush.map(InkParagraph.isHeading) ?? false
                 while cursor < end {

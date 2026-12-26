@@ -1,5 +1,23 @@
 import SwiftUI
 
+private extension View {
+    @ViewBuilder func lockInput(numeric: Bool) -> some View {
+        #if os(macOS)
+        textFieldStyle(.plain).focusEffectDisabled().autocorrectionDisabled()
+        #else
+        keyboardType(numeric ? .asciiCapableNumberPad : .default)
+            .autocorrectionDisabled().textInputAutocapitalization(.never)
+        #endif
+    }
+}
+
+#if os(macOS)
+private extension EnvironmentValues {
+    var measuringDrawer: Bool { false }
+    var drawerHasKeyboard: Bool { false }
+}
+#endif
+
 struct RecoveryKeyRows: View {
     let card: RecoveryCard
 
@@ -24,7 +42,9 @@ struct LockSettingsView: View {
         CredentialPanel(initial: .settings)
             .id(lock.revision)
             .navigationTitle("应用锁")
+            #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             .onAppear { if !measuring { lock.settingUp = true } }
             .onDisappear { if !measuring { lock.settingUp = false } }
     }
@@ -72,12 +92,12 @@ struct CredentialPanel: View {
     @FocusState private var focus: Field?
     private let initial: LockAction
     private var moon: Color {
-        scheme == .dark ? Color(red: 0.99, green: 0.91, blue: 0.75) : Color(uiColor: .diaryAccent)
+        scheme == .dark ? Color(red: 0.99, green: 0.91, blue: 0.75) : WritingInk.gold
     }
     private var backdrop: [Color] {
         scheme == .dark
             ? [Color(red: 0.095, green: 0.12, blue: 0.16), Color(red: 0.024, green: 0.029, blue: 0.042)]
-            : [Color(red: 0.96, green: 0.93, blue: 0.88), Color(uiColor: .systemBackground)]
+            : [Color(red: 0.96, green: 0.93, blue: 0.88), .white]
     }
     private enum Field { case proof, password, repeated, answer }
 
@@ -99,7 +119,7 @@ struct CredentialPanel: View {
     private var symbol: String {
         if asksForCard || card != nil || challenge != nil { return "key" }
         return (action == .enable || action == .configure || !lock.enabled
-                ? preferences.method : lock.options.method) == .password ? "lock" : "faceid"
+                ? preferences.method : lock.options.method) == .password ? "lock" : (DiaryBiometry.touch ? "touchid" : "faceid")
     }
 
     var body: some View {
@@ -275,7 +295,7 @@ struct CredentialPanel: View {
         if custom {
             HStack {
                 TextField("1 到 1440", text: $customMinutes)
-                    .keyboardType(.asciiCapableNumberPad)
+                    .lockInput(numeric: true)
                     .multilineTextAlignment(.trailing)
                     .accessibilityIdentifier("lock.minutes")
                     .onChange(of: customMinutes) { _, text in
@@ -318,11 +338,11 @@ struct CredentialPanel: View {
 
     private var submitTitle: String {
         switch action {
-        case .unlock: return lock.options.method == .both ? "验证面容并解锁" : "用日记密码解锁"
+        case .unlock: return lock.options.method == .both ? "验证\(DiaryBiometry.short)并解锁" : "用日记密码解锁"
         case .emergency: return "验证设备并解锁"
         case .recover: return "验证设备并重设"
-        case .configure: return preferences == lock.options && preferences.method == .face ? "重新授权面容 ID" : "保存"
-        case .enable: return preferences.method == .password ? "继续" : "验证面容并继续"
+        case .configure: return preferences == lock.options && preferences.method == .face ? "重新授权\(DiaryBiometry.name)" : "保存"
+        case .enable: return preferences.method == .password ? "继续" : "验证\(DiaryBiometry.short)并继续"
         default: return "继续"
         }
     }
@@ -330,11 +350,11 @@ struct CredentialPanel: View {
     @ViewBuilder private var form: some View {
         if action == .configure { policy }
         if action == .emergency {
-            Text("通过 iPhone 验证后，使用八组恢复密钥回看，不更改日记密码。")
+            Text("通过设备验证后，使用八组恢复密钥回看，不更改日记密码。")
                 .font(.footnote).foregroundStyle(.secondary)
         }
         if quick {
-            Button("使用面容 ID", action: authenticateFace)
+            Button("使用\(DiaryBiometry.name)", action: authenticateFace)
                 .buttonStyle(.glass).controlSize(.large).accessibilityIdentifier("lock.face")
         }
         if action == .disable {
@@ -355,6 +375,7 @@ struct CredentialPanel: View {
                     password = ""
                     repeated = ""
                     guard (old == .phrase) != (new == .phrase) else { return }
+                    #if os(iOS)
                     // Apply the new keyboard trait to the current field without
                     // resigning it or sending the user to the second field.
                     Task { @MainActor in
@@ -362,6 +383,7 @@ struct CredentialPanel: View {
                         UIApplication.shared.sendAction(#selector(UIResponder.reloadInputViews),
                                                         to: nil, from: nil, for: nil)
                     }
+                    #endif
                 }
             Text(kind.guidance).font(.footnote).foregroundStyle(.secondary)
             secret("新日记密码", text: $password, input: .password, kind: kind)
@@ -434,8 +456,7 @@ struct CredentialPanel: View {
     private func secret(_ title: String, text: Binding<String>, input: Field, kind: PasswordKind) -> some View {
         SecureField(title, text: text)
             .focused($focus, equals: input)
-            .keyboardType(kind == .phrase ? .default : .asciiCapableNumberPad)
-            .autocorrectionDisabled().textInputAutocapitalization(.never)
+            .lockInput(numeric: kind != .phrase)
             .padding(.vertical, 12)
             .overlay(alignment: .bottom) { Rectangle().fill(moon.opacity(scheme == .dark ? 0.25 : 0.45)).frame(height: 0.5) }
             .accessibilityIdentifier("lock.\(input)")

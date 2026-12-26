@@ -64,7 +64,7 @@ struct SearchDay {
     var exact: Bool { exactCount == fragments.count }
     var finished: Bool { rejected || (exact && query.excluded.isEmpty) }
 
-    // SQLite has ruled out every exclusion in this field.
+    // Browsing and fields with no remaining exclusions need only a preview.
     // Read only the displayed prefix. Keep an extra character beyond the
     // cutoff so a split UTF-8 sequence or joined emoji never leaks into it.
     mutating func preview(_ bytes: UnsafeBufferPointer<UInt8>, late: Bool) throws {
@@ -117,8 +117,8 @@ struct SearchDay {
         guard let day = Day(key) else { throw JournalFailure.invalid }
         guard !fragments.isEmpty else { return Match(id: day, excerpt: fallback.0, late: fallback.1) }
         if fragments.count == 1, let first = fragments[0] {
-            return Match(id: day, excerpt: singleLine(first.text),
-                         late: first.late, highlighted: first.marks)
+            return Match(id: day, excerpt: singleLine(first.text), late: first.late,
+                         highlighted: first.marks, passageIndex: first.passageIndex)
         }
         let hits = fragments.compactMap { $0 }.sorted { ($0.part, $0.offset) < ($1.part, $1.offset) }
         var marks = IndexSet()
@@ -142,11 +142,13 @@ struct SearchDay {
             end = hit.offset + max(overlapBytes, hit.text.utf8.count)
         }
         return Match(id: day, excerpt: singleLine(String(text.prefix(66))),
-                     late: hits[0].late, highlighted: marks)
+                     late: hits[0].late, highlighted: marks, passageIndex: hits[0].passageIndex)
     }
 
     private struct Fragment {
         let part: Int
+        // JournalDatabase encodes three fields per passage (text, city, place).
+        var passageIndex: Int { part / 3 }
         let late: Bool
         let exact: Bool
         let offset: Int
@@ -158,7 +160,14 @@ struct SearchDay {
             self.part = part
             self.late = late
             exact = range != nil
-            let before = field[..<start].suffix(compact ? 3 : 8)
+            var before = field[..<start].suffix(compact ? 3 : 8)
+            // The window may catch just the closing punctuation of a
+            // previous paragraph. Move the boundary before measuring both
+            // the UTF-8 overlap and the character offsets of the highlights.
+            if before.startIndex != field.startIndex, let line = before.firstIndex(where: \.isNewline),
+               before[..<line].allSatisfy({ $0.isWhitespace || "。！？…，、；：”’」』）》】.,!?;:)]".contains($0) }) {
+                before = before[line...].drop(while: \.isWhitespace)
+            }
             let leading = before.count
             let length = range.map { field[$0].prefix(58).count }
             let tail = compact ? min(58, (length ?? word.han.count + 3) + 3) : 58

@@ -137,6 +137,7 @@ struct WritingInbox: Sendable {
                 }
                 try entry.validate()
                 var created: [URL] = []
+                var proofs = [AttachmentProof]()
                 var committed = false
                 defer {
                     if !committed {
@@ -146,21 +147,22 @@ struct WritingInbox: Sendable {
                 for file in files.values {
                     try Task.checkCancellation()
                     try db.checkAccess()
-                    let from = originals.appending(path: file.name)
                     let to = media.directory.appending(path: file.name)
                     // An interruption may leave one fully published but unreferenced original.
                     if fm.fileExists(atPath: to.path) {
-                        guard try media.digest(to) == source.digest(from) else { throw JournalFailure.invalid }
+                        let proof = try local.proof(file.name)
+                        guard try media.proof(file.name) == proof else { throw JournalFailure.invalid }
+                        proofs.append(proof)
                     } else {
-                        try source.withInput(from) { count, read in
-                            guard count > 0 else { throw JournalFailure.invalid }
+                        let proof = try local.withOriginal(file.name) { count, read in
                             try media.write(to, size: count, read: read)
                             created.append(to)
                         }
+                        proofs.append(proof)
                     }
                 }
                 try db.transaction {
-                    try db.put(entry)
+                    try db.put(entry, originals: proofs)
                     try db.setMetadata(receipt, true)
                 }
                 committed = true
@@ -195,7 +197,11 @@ extension JournalStore {
                 if let clip = try RecordingDraft.recover(item, to: media, keepingFragmentsIn: media,
                                                           interrupted: &interrupted) {
                     var entry = try db.entry(clip.day) ?? JournalEntry(day: clip.day)
-                    if try clip.append(to: &entry) { try db.put(entry) }
+                    let added = try clip.append(to: &entry)
+                    let originals = media.pendingProofs(for: entry)
+                    if added { try db.put(entry, originals: originals) }
+                    else { for proof in originals { try db.rememberOriginal(proof) } }
+                    media.committed(originals)
                 }
                 try FileManager.default.removeItem(at: item)
             } catch is CancellationError { throw CancellationError() }

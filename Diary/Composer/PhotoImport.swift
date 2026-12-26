@@ -18,7 +18,7 @@ extension DiaryImages {
     // The provider owns the URL until its callback returns. Open it there:
     // the descriptor keeps the selected bytes readable after the name is
     // unlinked, without another plaintext file in the app's temporary folder.
-    private struct Selection: Sendable {
+    struct Selection: Sendable {
         let input: FileHandle
         let size: UInt64
         let file: MediaFile
@@ -37,9 +37,7 @@ extension DiaryImages {
                 guard vault.session.openID == access else { throw CancellationError() }
             }
             try check()
-            vault.beginWriteActivity()
-            defer { vault.endWriteActivity() }
-            try vault.write(vault.url(for: file), size: size, validate: {
+            try vault.writeOriginal(file, size: size, validate: {
                 try check()
                 guard try FileFrames.atEnd(input) else { throw JournalFailure.invalid }
             }) { count in
@@ -80,5 +78,155 @@ extension DiaryImages {
         try Task.checkCancellation()
         try vault.save(data, as: file)
         return file
+    }
+
+    static func ratio(_ file: MediaFile) -> CGFloat {
+        guard file.width > 0 && file.height > 0 else { return 1 }
+        return CGFloat(file.width) / CGFloat(file.height)
+    }
+
+    struct Row {
+        let photos: [MediaFile]
+        let height: CGFloat
+    }
+
+    static let gap: CGFloat = 5
+
+    /// Keep the original order and fit every row to the same two edges.
+    static func rows(_ files: [MediaFile], width: CGFloat, limit: CGFloat = .infinity) -> [Row] {
+        let maxHeight = min(width * 1.55, limit)
+        let narrow: CGFloat = 1 / 1.55
+        var rows: [[MediaFile]] = [], current: [MediaFile] = []
+        var sum: CGFloat = 0
+        for file in files {
+            let aspect = ratio(file)
+            if current.count == 3 || (sum >= narrow && (sum + aspect > 3.4 || aspect > 2 || sum > 2)) {
+                rows.append(current)
+                current = []
+                sum = 0
+            }
+            current.append(file)
+            sum += aspect
+        }
+        guard !current.isEmpty else { return [] }
+        // Avoid stranding a tall phone photo by itself after a landscape row.
+        if sum < narrow, current.count < 3, var previous = rows.popLast() {
+            current.insert(previous.removeLast(), at: 0)
+            if !previous.isEmpty { rows.append(previous) }
+        }
+        rows.append(current)
+        // Extremely tall sets may need a narrower rectangle. Limit the whole set
+        // together rather than pinching just one row.
+        let aspects = rows.map { $0.reduce(CGFloat.zero) { $0 + ratio($1) } }
+        let gaps = rows.map { CGFloat($0.count - 1) * gap }
+        let fitted = rows.indices.reduce(width) { min($0, maxHeight * aspects[$1] + gaps[$1]) }
+        return rows.indices.map { i in
+            Row(photos: rows[i], height: max(0, fitted - gaps[i]) / aspects[i])
+        }
+    }
+
+    static func thumbnail(_ file: MediaFile, in vault: MediaVault, pixels: Int) throws -> CGImage {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixels,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return try vault.withImageSource(file) { source in
+            try Task.checkCancellation()
+            guard let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            try Task.checkCancellation()
+            return decoded
+        }
+    }
+
+    // A floating-point extended space cannot back our 8-bit tile. Keep
+    // the source primaries and transfer curve (including linear P3) while
+    // converting only the requested pixels into a standard-range surface.
+    static func regionContext(width: Int, height: Int, source: CGColorSpace?) -> CGContext? {
+        func context(_ space: CGColorSpace) -> CGContext? {
+            CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        }
+        if let source, source.model == .rgb {
+            let output = CGColorSpaceUsesExtendedRange(source) ? CGColorSpaceCreateCopyWithStandardRange(source) : source
+            if let tile = context(output) { return tile }
+        }
+        return CGColorSpace(name: CGColorSpace.sRGB).flatMap(context)
+    }
+
+    // Both viewers request a viewport in the displayed, upright orientation.
+    static func region(_ source: CGImageSource, rect clamped: CGRect, maxPixels: Int) throws -> CGImage {
+        try Task.checkCancellation()
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let full = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { throw CocoaError(.fileReadCorruptFile) }
+        let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+        let rawW = CGFloat(full.width), rawH = CGFloat(full.height)
+        let corners = [
+            CGPoint(x: clamped.minX, y: clamped.minY), CGPoint(x: clamped.maxX, y: clamped.minY),
+            CGPoint(x: clamped.minX, y: clamped.maxY), CGPoint(x: clamped.maxX, y: clamped.maxY)
+        ].map { rawPoint($0, orientation: orientation) }
+        let xs = corners.map(\.x), ys = corners.map(\.y)
+        let bounds = CGRect(x: 0, y: 0, width: rawW, height: rawH)
+        let rawRect = CGRect(
+            x: (xs.min() ?? 0) * rawW, y: (ys.min() ?? 0) * rawH,
+            width: ((xs.max() ?? 1) - (xs.min() ?? 0)) * rawW,
+            height: ((ys.max() ?? 1) - (ys.min() ?? 0)) * rawH
+        ).intersection(bounds)
+        guard !rawRect.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        // Decode enclosing pixels, then draw the exact fractional viewport.
+        // Rounding position and size separately loses the far edge on a pan.
+        let crop = rawRect.integral.intersection(bounds)
+        let rendered: CGImage? = try autoreleasepool {
+            try Task.checkCancellation()
+            guard let slice = full.cropping(to: crop) else { return nil }
+            let orientedW = orientation >= 5 ? rawRect.height : rawRect.width
+            let orientedH = orientation >= 5 ? rawRect.width : rawRect.height
+            let scale = min(1, CGFloat(max(1, maxPixels)) / max(orientedW, orientedH))
+            let outW = max(1, Int((orientedW * scale).rounded()))
+            let outH = max(1, Int((orientedH * scale).rounded()))
+            guard let ctx = regionContext(width: outW, height: outH, source: slice.colorSpace) else { return nil }
+            ctx.interpolationQuality = .high
+            applyOrientationTransform(orientation, width: CGFloat(outW), height: CGFloat(outH), in: ctx)
+            let sx = CGFloat(orientation >= 5 ? outH : outW) / rawRect.width
+            let sy = CGFloat(orientation >= 5 ? outW : outH) / rawRect.height
+            try Task.checkCancellation()
+            ctx.draw(slice, in: CGRect(x: (crop.minX - rawRect.minX) * sx,
+                                       y: (rawRect.maxY - crop.maxY) * sy,
+                                       width: crop.width * sx, height: crop.height * sy))
+            return ctx.makeImage()
+        }
+        guard let rendered else { throw CocoaError(.fileReadCorruptFile) }
+        try Task.checkCancellation()
+        return rendered
+    }
+
+    private static func rawPoint(_ p: CGPoint, orientation: Int) -> CGPoint {
+        switch orientation {
+        case 2: CGPoint(x: 1 - p.x, y: p.y)
+        case 3: CGPoint(x: 1 - p.x, y: 1 - p.y)
+        case 4: CGPoint(x: p.x, y: 1 - p.y)
+        case 5: CGPoint(x: p.y, y: p.x)
+        case 6: CGPoint(x: p.y, y: 1 - p.x)
+        case 7: CGPoint(x: 1 - p.y, y: 1 - p.x)
+        case 8: CGPoint(x: 1 - p.y, y: p.x)
+        default: p
+        }
+    }
+
+    private static func applyOrientationTransform(_ orientation: Int, width w: CGFloat, height h: CGFloat, in ctx: CGContext) {
+        switch orientation {
+        case 2: ctx.translateBy(x: w, y: 0); ctx.scaleBy(x: -1, y: 1)
+        case 3: ctx.translateBy(x: w, y: h); ctx.rotate(by: .pi)
+        case 4: ctx.translateBy(x: 0, y: h); ctx.scaleBy(x: 1, y: -1)
+        case 5: ctx.translateBy(x: w, y: h); ctx.rotate(by: .pi / 2); ctx.scaleBy(x: -1, y: 1)
+        case 6: ctx.translateBy(x: 0, y: h); ctx.rotate(by: -.pi / 2)
+        case 7: ctx.scaleBy(x: -1, y: 1); ctx.rotate(by: .pi / 2)
+        case 8: ctx.translateBy(x: w, y: 0); ctx.rotate(by: .pi / 2)
+        default: break
+        }
     }
 }

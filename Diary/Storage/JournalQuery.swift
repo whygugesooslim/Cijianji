@@ -115,12 +115,11 @@ struct JournalQuery {
             // Iterate the small media masks before long paragraphs. A left join
             // keeps textless entries for date-only and exclusion-only searches.
             let join = included.isEmpty ? "LEFT JOIN" : "CROSS JOIN"
-            let body = empty ? "substr(t.body,1,66)" : "t.body"
             let condition = empty
                 ? "t.day=m.day AND t.part=(SELECT min(part) FROM search_text WHERE day=m.day)"
                 : "t.day=m.day"
             indexed = """
-                SELECT m.day AS day,t.late,\(body),\(spelling) AS spelling,NULL,t.part,\(fields)
+                SELECT m.day AS day,t.late,t.body,\(spelling) AS spelling,NULL,t.part,\(fields)
                 FROM \(source) \(join) search_text t ON \(condition)
                 WHERE 1\(bounds("m"))\(mask)\(predicates)
                 """

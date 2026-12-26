@@ -4,7 +4,14 @@
 
 > 天地之大，我取此间。无意著书，偶然成集。
 
-**此间集**是一款为 iPhone（iOS 26 及以上）设计的个人记录应用，支持文字、照片、录音和手绘。你可以在六种景色中按日期翻阅，也可以搜索正文、图注或地点，找回一段记录。内容默认保存在本机，可通过加密文件夹在多台设备间同步。`.diary` 加密备份可以在电脑上离线校验和解包。
+**此间集**用来记下文字、照片、声音和手绘。你可以在六种景色中按日期翻阅，也可以搜索正文、图注或地点，找回一段记录。日记默认留在本机。
+
+**iPad 和 Mac 源码预览 · 1.15.0（49）**　[运行方法](#从源码运行) · [发布说明](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.1) · [iPhone 正式版](https://github.com/whygugesooslim/Cijianji/releases/latest)
+
+- **iPad**　横屏时双指展开，或轻点空白处选羽毛笔。写到一半可以插入手绘。想对照另一天，先在阅读页轻点图钉，再翻开另一篇或写今天。窗口变窄后，点日期即可换页。
+- **Mac**　将指针移到星光上，按住空格暂读，松开回到原处，按回车留下这一篇。用 `⌘F` 检索，宽窗里可用上下键逐条读命中段落。按住 Shift 点一颗星留作参照，再选一篇并读。`⌘N` 落笔，`⌘↩` 完成。
+
+每个窗口保留自己的阅读位置，同一份日记库一次由一个窗口书写。文件夹同步只传日记、附件和合并所需的加密数据。预览建议用独立样本库和新建的专用目录试用。真机 Apple Pencil、Mac 个人团队签名和三台设备经 iCloud 云盘的完整联测仍待验证。
 
 [核心体验](#核心体验) · [隐私、同步与备份](#隐私同步与备份) · [从源码运行](#从源码运行) · [性能基线](#性能基线) · [使用许可](#使用许可) · [开发者自述](#开发者自述) · [版本记录](https://github.com/whygugesooslim/Cijianji/releases)
 
@@ -13,6 +20,8 @@
 ---
 
 ## 核心体验
+
+以下截图以 iPhone 为例。
 
 ### 六景与直觉手势
 
@@ -175,7 +184,7 @@
 
 要在多台设备间读写同一份记录，可将专用同步文件夹建在 iCloud 云盘（选「我的 iPhone」则仅留本机）：
 
-1. 在第一台设备打开「设置」→「文件夹同步」→「选择同步文件夹」，新建并选中一个**专用的空文件夹**。
+1. iPad 和 iPhone 打开「设置」→「文件夹同步」，Mac 打开「此间」→「资料与同步…」。在第一台设备上新建并选择一个**专用的空文件夹**。
 2. 按顺序记下同步恢复密钥（8 组 × 8 字符），完成核对后开启同步。
 3. 待云盘将文件夹同步至另一台设备后，在该设备选择同一个文件夹并输入同一把同步恢复密钥。
 
@@ -184,6 +193,7 @@
 - 正文、图注、删除记录与附件均在本机加密后再写入文件夹，每台设备独立维护本机数据库与搜索索引。
 - 回到前台、解锁或完成书写时自动核对，也可点「现在同步」手动触发；同步时间取决于云盘自身的传输进度。
 - 同一天在不同设备上写下的段落按落笔时间排列。主动封存后，另一台设备对原文的修改会另存，方便对照阅读。如果两台设备封存的版本有冲突，此间集会保留本机和文件夹里的两个版本，暂缓合并当天的记录。
+- 同一段在离线期间被两端分别改写，或一端改写、另一端删除时，会保留两边的内容与原件，暂缓当天的合并，等你核对。旧版缺少这项保护，混用时请避免同时改同一段。
 - 同步按日期分批进行。某天缺少附件或某个批次的文件损坏时，其余完整的记录仍可同步。补齐附件或修复文件后，再次同步即可补入。
 - 关闭同步后，本机和文件夹里的记录都会保留。本机保存的同步密钥可用于重新连接同一文件夹。要换文件夹，先关闭同步。
 - 如需移除密钥，关闭同步后点「忘记本机保存的同步密钥」。可以只忘记上次连接的文件夹，也可以清除本机保存的全部同步密钥。再次连接时，输入对应的同步恢复密钥。
@@ -231,21 +241,25 @@ python3 unpack_diary.py 日记.diary --output 我的记录 --json
 
 ## 从源码运行
 
-- **环境要求**：iOS 26+ iPhone、Xcode 26.3+、Swift 6。
-- **克隆并运行**：
+在 Mac 上安装 Xcode 26.3 或更新版本，使用 Swift 6。运行目标为 iPadOS 26、macOS 26 或 iOS 26 及以上。以下命令取得本次预览的源码。
 
 ```sh
-git clone https://github.com/whygugesooslim/Cijianji.git
+git clone --branch v1.15.0-preview.1 --single-branch https://github.com/whygugesooslim/Cijianji.git
 cd Cijianji
+open Diary.xcodeproj
 ```
 
-用 Xcode 打开 [Diary.xcodeproj](Diary.xcodeproj)，选择 `Diary` 方案与一台 iPhone 模拟器按 `⌘R` 运行。首次构建会自动拉取 [SQLCipher.swift 4.22.0](https://github.com/sqlcipher/SQLCipher.swift/tree/4.22.0)，并通过 [Tools/Scenery/bake.sh](Tools/Scenery/bake.sh) 在本机用 Metal 生成选景素材。
+在 Xcode 选择方案和设备后按 `⌘R`。首次构建会拉取 [SQLCipher.swift 4.22.0](https://github.com/sqlcipher/SQLCipher.swift/tree/4.22.0)。
 
-**在 iPhone 上运行**
+| 平台 | 方案 | 运行目标 |
+| --- | --- | --- |
+| iPad | `Diary` | iPad 模拟器或已签名的 iPad |
+| Mac | `DiaryMac` | My Mac |
+| iPhone | `Diary` | iPhone 模拟器或已签名的 iPhone |
 
-在 Xcode 中登录 Apple 账号。将 [签名模板](Config/Local.xcconfig.example) 复制为 `Config/Local.xcconfig`，填入自己的应用标识 `DIARY_BUNDLE_ID` 和开发团队标识 `DEVELOPMENT_TEAM`。连接 iPhone，选择这台设备后按 `⌘R` 运行。
+iPad 和 iPhone 共用[选景预制工具](Tools/Scenery/bake.sh)，Mac 的[图标工具](Tools/mac_icon.py)从同一枚日间图标生成桌面图标。Xcode 构建时会自动运行相应工具。
 
-[项目配置](Config/Diary.xcconfig) 会自动读取本机的签名设置。Git 已忽略 `Config/Local.xcconfig`。使用模拟器时可直接运行。
+模拟器可直接运行。真机或需要使用系统钥匙串的 Mac 构建，请在 Xcode 登录 Apple 账号，将[签名模板](Config/Local.xcconfig.example)复制为 `Config/Local.xcconfig`，填写自己的 `DIARY_BUNDLE_ID` 与 `DEVELOPMENT_TEAM`。Mac 目标会自动追加 `.mac`。[工程配置](Config/Diary.xcconfig)只在本机读取这份文件。试用时请使用与在用版本不同的标识。
 
 ### 目录结构
 
@@ -259,6 +273,7 @@ cd Cijianji
 | `Diary/Privacy/` | 应用锁、恢复密钥与 1 MiB 分块加密媒体流 |
 | `Diary/Transfer/` | `.diary` 加密备份、验证恢复与 PDF/明文导出 |
 | `Diary/UI/` | 首页、月览、年览、读写转场与设置面板 |
+| `Diary/Mac/`、`MacTests/` | 原生 Mac 窗口、书写、检索与定向测试 |
 | `Tools/` | 离线解包脚本 [`unpack_diary.py`](Tools/unpack_diary.py)、[备份格式说明](Tools/FORMAT.md) 与选景生成工具 |
 
 <details>

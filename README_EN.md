@@ -4,7 +4,14 @@
 
 > Of all the vastness of heaven and earth, I claim this small corner. Never intending a book, the days gather into a volume.
 
-**Cijianji** is an iPhone app (iOS 26 or later) for text, photos, voice recordings, and sketches. Browse by date across six landscapes or search by text, caption, or place. Entries stay on your device by default. You can sync them through an encrypted folder and verify or unpack an encrypted `.diary` backup offline on a computer.
+**Cijianji** is a journal for text, photos, voice recordings, and sketches. Browse by date across six landscapes or search by text, caption, or place. Your entries stay on your device by default.
+
+**iPad and Mac source preview · 1.15.0 (49)**　[Build instructions](#build-from-source) · [Release notes](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.1) · [Stable iPhone release](https://github.com/whygugesooslim/Cijianji/releases/latest)
+
+- **iPad**　In landscape, spread two fingers or tap the sky and choose the quill to write. Insert a sketch as you go. Pin an entry while reading, then open another day or write alongside it. Tap the date to switch pages in a narrow window.
+- **Mac**　Point to a star and hold Space to read. Release to return, or press Return to keep the entry open. Use `⌘F` and the arrow keys to read matching passages in a wide window. Shift-click a star to pin it, then choose another to read alongside it. Use `⌘N` to write and `⌘↩` to finish.
+
+Each window keeps its own reading position. One window can write to a library at a time. Folder Sync carries encrypted entries, attachments, and the metadata required to merge them. Try this preview with sample entries and a new, dedicated folder. Apple Pencil on hardware, personal-team signing on Mac, and three-device sync over iCloud Drive still need testing.
 
 [Core Experience](#core-experience) · [Privacy, Sync & Backup](#privacy-sync--backup) · [Build from Source](#build-from-source) · [Performance Baseline](#performance-baseline) · [License](#license) · [Developer's Note](#developers-note) · [Releases](https://github.com/whygugesooslim/Cijianji/releases)
 
@@ -13,6 +20,8 @@
 ---
 
 ## Core Experience
+
+The screenshots below show the iPhone app.
 
 ### Six Worlds & Intuitive Gestures
 
@@ -175,7 +184,7 @@ You can use Cijianji without an account. App Lock and encrypted backups share on
 
 To read and write the same journal across multiple devices, place the dedicated sync folder in iCloud Drive (choosing "On My iPhone" keeps files local to that device):
 
-1. On your first device, open **Settings → Folder Sync → Choose Sync Folder**, and create/select a **dedicated empty folder**.
+1. On iPad or iPhone, open **Settings → Folder Sync**. On Mac, open **此间 → 资料与同步…**. Create and choose a **dedicated empty folder** on the first device.
 2. Record the Sync Recovery Key (8 groups × 8 characters) in order, complete the confirmation check, and enable sync.
 3. Once your cloud drive syncs the folder to another device, select the same folder there and enter the same Sync Recovery Key.
 
@@ -184,6 +193,7 @@ To read and write the same journal across multiple devices, place the dedicated 
 - Text, captions, tombstones, and attachments are encrypted locally before writing; each device maintains its own local database and search index.
 - Sync checks run automatically on launch, foregrounding, unlock, and finishing an entry, or manually via **Sync Now**. Delivery latency between devices depends on your cloud drive provider.
 - Passages written on different devices for the same day appear in the order you wrote them. After you seal an entry, later edits from another device are kept separately for comparison. If two sealed versions conflict, Cijianji keeps both the local copy and the copy in the sync folder and defers merging that day.
+- If two devices edit the same passage offline, or one deletes it while another edits it, this preview keeps both versions and their original media for review. Only the affected day waits. Older clients lack this protection. Avoid concurrent edits to a passage when mixing versions.
 - Sync runs in batches of complete days. A missing attachment or a damaged batch can wait while other entries sync. Once the files are repaired or restored, sync again to bring in the remaining entries.
 - Turning sync off keeps your entries on the device and in the folder. The device keeps the sync key so you can reconnect to the same folder. Turn sync off before switching folders.
 - To remove saved keys, turn sync off and tap **忘记本机保存的同步密钥**. You can forget the most recent folder’s key or all sync keys on this device. To reconnect, enter the corresponding Sync Recovery Key.
@@ -231,21 +241,25 @@ Enter your recovery key at the hidden prompt. Output includes daily `YYYY-MM-DD.
 
 ## Build from Source
 
-- **Requirements**: iPhone running iOS 26+, Xcode 26.3+, Swift 6.
-- **Clone & run**:
+Use Xcode 26.3 or later on a Mac with Swift 6. Targets require iPadOS 26, macOS 26, or iOS 26 or later. To check out this preview, run
 
 ```sh
-git clone https://github.com/whygugesooslim/Cijianji.git
+git clone --branch v1.15.0-preview.1 --single-branch https://github.com/whygugesooslim/Cijianji.git
 cd Cijianji
+open Diary.xcodeproj
 ```
 
-Open [Diary.xcodeproj](Diary.xcodeproj) in Xcode, choose the `Diary` scheme and an iPhone Simulator, and press `⌘R`. The first build fetches [SQLCipher.swift 4.22.0](https://github.com/sqlcipher/SQLCipher.swift/tree/4.22.0) and runs [Tools/Scenery/bake.sh](Tools/Scenery/bake.sh) to pre-render scenery assets locally with Metal.
+Choose a scheme and destination in Xcode and press `⌘R`. The first build fetches [SQLCipher.swift 4.22.0](https://github.com/sqlcipher/SQLCipher.swift/tree/4.22.0).
 
-**Run on an iPhone**
+| Platform | Scheme | Destination |
+| --- | --- | --- |
+| iPad | `Diary` | iPad Simulator or a provisioned iPad |
+| Mac | `DiaryMac` | My Mac |
+| iPhone | `Diary` | iPhone Simulator or a provisioned iPhone |
 
-Sign in to your Apple account in Xcode. Copy the [signing template](Config/Local.xcconfig.example) to `Config/Local.xcconfig`. Enter your bundle identifier as `DIARY_BUNDLE_ID` and your Team ID as `DEVELOPMENT_TEAM`. Connect your iPhone, select it in Xcode, and press `⌘R`.
+Xcode runs the [scenery builder](Tools/Scenery/bake.sh) for iPad and iPhone. The [Mac icon tool](Tools/mac_icon.py) creates the desktop icon from the same daylight artwork.
 
-The [project configuration](Config/Diary.xcconfig) reads your local settings automatically. Git ignores `Config/Local.xcconfig`. The simulator works without this file.
+The simulator needs no signing setup. For a physical device or a Mac build that uses the system keychain, sign in to Xcode, copy the [signing template](Config/Local.xcconfig.example) to `Config/Local.xcconfig`, and fill in `DIARY_BUNDLE_ID` and `DEVELOPMENT_TEAM`. The Mac target appends `.mac` automatically. The [project configuration](Config/Diary.xcconfig) reads this local file. Choose a separate identifier for the preview to keep it apart from your everyday journal.
 
 ### Project Layout
 
@@ -259,6 +273,7 @@ The [project configuration](Config/Diary.xcconfig) reads your local settings aut
 | `Diary/Privacy/` | App Lock, recovery keys, and 1 MiB chunk-authenticated media encryption |
 | `Diary/Transfer/` | `.diary` encrypted backup/restore and PDF/plaintext export |
 | `Diary/UI/` | Home screen, month/year overviews, reading/writing transitions, and settings sheets |
+| `Diary/Mac/` and `MacTests/` | Native macOS windows, writing, search, and focused tests |
 | `Tools/` | Offline unpacker [`unpack_diary.py`](Tools/unpack_diary.py), [archive spec](Tools/FORMAT.md), and scenery baker |
 
 <details>

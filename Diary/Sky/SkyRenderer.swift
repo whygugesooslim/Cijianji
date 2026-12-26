@@ -1,4 +1,5 @@
-import UIKit
+import Foundation
+import QuartzCore
 
 extension CALayer {
     func place(_ center: CGPoint, _ width: CGFloat, _ alpha: CGFloat, _ angle: CGFloat = 0,
@@ -50,11 +51,11 @@ final class SkyRenderer {
         layer.masksToBounds = true
         let shade: (CGFloat,CGFloat,CGFloat) = switch art.theme {
         case .mist, .glass: (0.606,0.773,0.836)
-        case .whiteNebula: (0.888,0.904,0.929)
+        case .whiteNebula: art.field.daylight?.firstLight == true ? (0.946,0.925,0.875) : (0.888,0.904,0.929)
         case .cloudDream: (0.648,0.783,0.867)
         default: (0.01,0.018,0.036)
         }
-        layer.backgroundColor = UIColor(red: shade.0, green: shade.1, blue: shade.2, alpha: 1).cgColor
+        layer.backgroundColor = SkyColor(red: shade.0, green: shade.1, blue: shade.2, alpha: 1).cgColor
         for tile in [previousField, field] {
             tile.isOpaque = true
             layer.addSublayer(tile)
@@ -169,7 +170,7 @@ final class SkyRenderer {
     // One bounded destination, never a queue of past drag samples. Metal
     // draws its own cloud openings once attached to the view hierarchy.
     func prepareDays(_ timeline: SkyTimeline, at scroll: CGFloat) {
-        let position = scroll - timeline.last
+        let position = scroll - timeline.fieldOrigin
         guard clouds == nil || layer.superlayer == nil, art.field.bounded(position) == position else { return }
         let target = timeline.visible(at: scroll)
         guard target != destination else { return }
@@ -205,8 +206,7 @@ final class SkyRenderer {
         var result = [Int: SkyBeaconPaint]()
         for index in indices {
             guard !Task.isCancelled else { break }
-            let proposed = timeline.suggested(index, theme: art.theme)
-            let site = art.field.landing(proposed, theme: art.theme, freedom: timeline.freedom(index))
+            let site = art.landing(index, in: timeline)
             let paint = SkyBeaconPaint(art: art, rank: timeline.rank(index), location: site,
                                        sharing: available, ahead: true)
             available.append(paint)
@@ -248,10 +248,10 @@ final class SkyRenderer {
                 sites[index] = paint.location
                 continue
             }
-            let proposed = frame.timeline.suggested(index, theme: art.theme)
-            sites[index] = art.field.landing(proposed, theme: art.theme, freedom: frame.timeline.freedom(index))
+            sites[index] = art.landing(index, in: frame.timeline)
         }
         frame.landings = sites
+        frame.aim(for: art.theme)
     }
 
     func draw(_ input: SkyFrame, history: SkyHistory? = nil) -> [SkySpot] {
@@ -279,7 +279,9 @@ final class SkyRenderer {
             for beacon in beacons.values { beacon.body.isHidden = true }
             spots = openings
         } else if frame.home > 0 {
-            let size = frame.scale * frame.width * mix(0.46, 1, frame.home)
+            let textureBound = art.theme == .nebula || art.theme == .cloudDream
+            let unit = textureBound ? frame.projection.canvas.width : frame.projection.lightSize
+            let size = frame.scale * unit * mix(0.46, 1, frame.home)
             for index in visible {
                 let (spot, fade) = frame.spot(index, theme: art.theme, overview: calendar)
                 // A new mask needs the full painting margin. Keep existing lights
@@ -371,31 +373,47 @@ final class SkyRenderer {
     // One field for the whole screen. Capture each destination once and let
     // the landing positions follow their days without reassigning any grain.
     private func drawDust(_ f: SkyFrame, days: [SkySpot]) {
+        let wide = f.projection.expanded
         guard f.motion, !f.dragging, f.zoom == 2, f.dustPhase > 0, f.dustPhase < 1, !days.isEmpty else {
             guard !grains.isEmpty else { return }
-            let canFade = f.motion && f.zoom == 2 && !days.isEmpty && f.dragging
+            let interrupted = f.dragging || (wide && f.dustPhase == 0)
+            let canFade = f.motion && f.zoom == 2 && !days.isEmpty && interrupted
             let fade = canFade ? 1 - smooth((f.time - lastDust) / 0.16) : 0
             dust.opacity = Float(fade)
             if fade == 0 { clearDust() }
             return
         }
-        let width = min(f.constrained ? 576 : 768, Int(ceil(f.width * 2)))
+        let width: Int
+        if wide {
+            // Size by area, not orientation. A 768-pixel strip would turn a
+            // single tap into a visible square on a large Retina display.
+            let budget: CGFloat = f.constrained ? 1_200_000 : 2_560_000
+            let density = min(2, sqrt(budget / (f.width * f.height)), 2560 / max(f.width, f.height))
+            width = max(1, Int(f.width * density))
+        } else {
+            width = min(f.constrained ? 576 : 768, Int(ceil(f.width * 2)))
+        }
         let scale = CGFloat(width) / f.width
-        let height = min(1800, Int(ceil(f.height * scale)))
+        let height = min(wide ? 2560 : 1800, Int(ceil(f.height * scale)))
+        if wide && (dust.bounds.width != f.width || abs(dust.bounds.height - f.height) > 1 / scale) {
+            clearDust()
+        }
         if grains.isEmpty {
             destinations = days.compactMap { beacons[$0.index]?.anchor($0.index, scale: scale) }
             guard !destinations.isEmpty else { return }
             fieldSeed &+= 0x9e3779b9
-            let count = f.constrained ? 3584 : 5632
+            let count = wide ? min(f.constrained ? 12_800 : 28_160, max(5_120, Int(f.width * f.height / 34)))
+                             : (f.constrained ? 3584 : 5632)
             grains = Array(repeating: SkyGrain(), count: count)
-            sky_scatter_dust(&grains, Int32(count), Int32(width), Int32(height),
-                             destinations, Int32(destinations.count), fieldSeed)
+            let scatter = wide ? sky_scatter_wisps : sky_scatter_dust
+            scatter(&grains, Int32(count), Int32(width), Int32(height),
+                    destinations, Int32(destinations.count), fieldSeed)
         } else if f.time == lastDust && dust.bounds.width == f.width {
             return
         }
         // Scatter uses unattenuated anchors. For painting, take each day's
         // current opacity and hand light to the white core's rays just once.
-        let gain: Float = art.theme == .whiteNebula ? Float(1 - 0.91 * smooth((f.dustPhase - 0.25) / 0.47)) : 1
+        let gain: Float = !wide && art.theme == .whiteNebula ? Float(1 - 0.91 * smooth((f.dustPhase - 0.25) / 0.47)) : 1
         for i in destinations.indices {
             let day = Int(destinations[i].day)
             guard let beacon = beacons[day] else {
@@ -408,6 +426,7 @@ final class SkyRenderer {
         }
         lastDust = f.time
         let phase = Float(f.dustPhase)
+        dust.frame = CGRect(x: 0, y: 0, width: f.width, height: CGFloat(height) / scale)
         guard sky_dust_can_light(destinations, Int32(destinations.count), grains, Int32(grains.count), phase) != 0 else {
             // Keep the flight so a later visible frame cannot reseed it.
             dust.contents = nil
@@ -417,7 +436,10 @@ final class SkyRenderer {
         if dustBuffers == nil { dustBuffers = DustBuffers() }
         let map = SkyTexture(width: width, height: height, dust: dustBuffers) { pixels in
             let w = Int32(width), h = Int32(height)
-            if art.theme == .whiteNebula {
+            if wide {
+                sky_paint_wisps(pixels, w, h, destinations, Int32(destinations.count),
+                                grains, Int32(grains.count), phase, Float(scale), art.theme == .whiteNebula ? 1 : 0)
+            } else if art.theme == .whiteNebula {
                 let words = sky_dust_mask_words(w, h)
                 if dustMask.count != words { dustMask = .init(repeating: 0, count: Int(words)) }
                 sky_paint_white_dust(pixels, w, h, destinations, Int32(destinations.count),
@@ -427,7 +449,6 @@ final class SkyRenderer {
                                grains, Int32(grains.count), phase)
             }
         }
-        dust.frame = CGRect(x: 0, y: 0, width: f.width, height: CGFloat(height) / scale)
         dust.contents = map?.image
         dust.opacity = 1
     }
@@ -437,9 +458,17 @@ final class SkyRenderer {
         let opacity = mix(base + 0.096 * f.month, 1, f.home) * (1 - f.lift * 0.86)
         if let water, layer.superlayer != nil { water.draw(f, art: art) }
         func place(_ layer: CALayer, _ texture: SkyTexture, at phase: CGFloat, alpha: CGFloat) {
-            layer.frame = CGRect(origin: f.fieldOrigin(texture, at: phase),
-                                 size: CGSize(width: f.width * SkyArt.coverage * f.scale,
-                                              height: f.height * texture.length * f.scale))
+            let canvas = f.projection.canvas
+            let size = CGSize(width: canvas.width * SkyArt.coverage * f.scale,
+                              height: canvas.height * texture.length * f.scale)
+            if f.projection.expanded {
+                let y = texture.start + texture.bounded(phase) + texture.length / 2
+                layer.bounds = CGRect(origin: .zero, size: size)
+                layer.position = f.worldPoint(0.5, y)
+                layer.setAffineTransform(CGAffineTransform(rotationAngle: -f.projection.angle))
+            } else {
+                layer.frame = CGRect(origin: f.fieldOrigin(texture, at: phase), size: size)
+            }
             layer.opacity = Float(alpha)
         }
         // A month can be years from the point where the pinch began.
@@ -448,7 +477,7 @@ final class SkyRenderer {
             previousField.isHidden = false
             previousField.contents = source.image
             let under = (1 - f.home) * opacity
-            place(previousField, source, at: old - f.timeline.last, alpha: under)
+            place(previousField, source, at: old - f.timeline.fieldOrigin, alpha: under)
             place(field, art.field, at: f.worldScroll, alpha: (opacity - under) / (1 - under))
         } else {
             previousField.isHidden = true
@@ -515,11 +544,17 @@ final class SkyRenderer {
                 let m = period % 100
                 let center = calendar.monthCenter(period)
                 let alpha = 1 - smooth(f.month * (m == chosen.month ? 1 : 1.5))
-                let size = (0.309 + 0.016 * sqrt(CGFloat(days.count))) * calendar.factor * f.width
+                let size: CGFloat
+                if let grid = calendar.monthGrid {
+                    size = min(228, grid.pitch * 1.06) * calendar.factor
+                } else {
+                    size = (0.309 + 0.016 * sqrt(CGFloat(days.count))) * calendar.factor * f.width
+                }
                 emblem(f, index: index, monthOffset: offset, angle: angle.month, center: center, size: size, alpha: alpha)
                 lettering.place(SkyTimeline.monthMarks[m - 1], at: center, month: true,
-                                 frame: f, touched: f.touched == index)
-                if f.level == .year { spots.append(SkySpot(index: index, center: center, radius: f.width * 0.14)) }
+                                 frame: f, touched: f.touched == index, pitch: calendar.monthGrid?.pitch)
+                let radius = calendar.monthGrid.map { min(72, max(22, $0.pitch * 0.42)) } ?? f.width * 0.14
+                if f.level == .year { spots.append(SkySpot(index: index, center: center, radius: radius)) }
             }
         }
 
@@ -528,14 +563,20 @@ final class SkyRenderer {
         let broad = art.theme.isRiver || art.theme == .fragments
         let extent: CGFloat = broad ? 0.61 : 0.695
         let scale = min(0.414, extent / pow(CGFloat(days.count), 0.326))
-        let size = f.width * mix(0.083, scale, f.month) * (1 + f.home * 0.71)
+        let size: CGFloat
+        if let grid = calendar.dayGrid {
+            let full = min(179, grid.pitch * (broad ? 0.99 : 1.13))
+            size = full * mix(0.32, 1, f.month) * (1 + f.home * 0.71)
+        } else {
+            size = f.width * mix(0.083, scale, f.month) * (1 + f.home * 0.71)
+        }
         let alpha = f.month * (1 - f.home)
-        let radius = min(50, max(26, size * 0.41))
+        let radius = calendar.dayGrid.map { min(59, max(22, $0.pitch * 0.42)) } ?? min(50, max(26, size * 0.41))
         for (position, index) in days.reversed().enumerated() {
             let center = calendar.dayCenter(index, theme: art.theme, slot: position)
             emblem(f, index: index, angle: angle.day, center: center, size: size, alpha: alpha)
             lettering.place(SkyTimeline.dayNames[f.timeline.entries[index].day - 1], at: center, month: false,
-                             frame: f, touched: f.touched == index, sparse: days.count < 7)
+                             frame: f, touched: f.touched == index, sparse: days.count < 7, pitch: calendar.dayGrid?.pitch)
             if f.level == .month {
                 spots.append(SkySpot(index: index, center: center, radius: radius))
             }
@@ -634,11 +675,11 @@ private final class Mote {
         if star, home < 1, let old = f.calendarScroll, old != f.scroll {
             let delta = (f.scroll - old) * rate
             if abs(delta) <= 0.17 {
-                travel = (old - f.timeline.last) * rate + delta * home
+                travel = (old - f.timeline.fieldOrigin) * rate + delta * home
             } else {
                 // Distant dates trade places in darkness, a few stars at a time.
                 let step: CGFloat = delta > 0 ? 0.08 : -0.08
-                travel = home < handoff ? (old - f.timeline.last) * rate + step * home : travel - step * (1 - home)
+                travel = home < handoff ? (old - f.timeline.fieldOrigin) * rate + step * home : travel - step * (1 - home)
                 visibility = smooth((abs(home - handoff) - 0.035) / 0.17)
             }
         }
@@ -654,20 +695,22 @@ private final class Mote {
         // Preserve parallax in the middle, but never compress a recycling edge
         // back into the visible year or month. Even the widest chip fades first.
         let vertical = mix(distance, 1, min(1, y * y / (0.53 * 0.53)))
-        let center = f.point(mix(0.5, x, distance), 0.5 + y * vertical)
+        let u = mix(0.5, x, distance)
+        let center = f.projection.expanded ? f.worldPoint(u, 0.5 + y * vertical) : f.point(u, 0.5 + y * vertical)
+        let unit = f.projection.lightSize
         var opacity = star ? 0.63 + home * 0.2 : (0.49 + depth * 0.39) * home
         opacity *= visibility * smooth((0.5 * Self.span - abs(y0)) / 0.038)
         if !star {
-            for day in days where abs(day.center.y - center.y) < f.width * 0.22 &&
-                                  abs(day.center.x - center.x) < f.width * 0.22 {
-                let d = day.distance(to: center) / f.width
+            for day in days where abs(day.center.y - center.y) < unit * 0.22 &&
+                                  abs(day.center.x - center.x) < unit * 0.22 {
+                let d = day.distance(to: center) / unit
                 let edge = min(day.center.y, f.height - day.center.y) / f.height
                 let clear = smooth((d - 0.082 - size * 0.29) / 0.087)
                 opacity *= mix(1, clear, smooth((edge - 0.056) / 0.052))
             }
         }
         let shine = 0.78 + 0.22 * sin(wave * 1.84 + glint)
-        sprite.place(center, f.width * size * distance * f.scale, shine * opacity * (1 - f.lift),
+        sprite.place(center, unit * size * distance * f.scale, shine * opacity * (1 - f.lift),
                      star ? 0 : phase + 0.53 * sin(wave))
     }
 }

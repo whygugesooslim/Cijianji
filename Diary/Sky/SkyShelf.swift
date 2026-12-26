@@ -102,9 +102,11 @@ final class SkyShelf: UIView {
             let highContrast = traitCollection.accessibilityContrast == .high
             // In bright water a dark keyline keeps the pearl readable without covering the gaps.
             let daylight = light.isHidden
-            mark.layer.shadowColor = (daylight && !highContrast ? UIColor.white : UIColor.black).cgColor
-            mark.layer.shadowOpacity = daylight || highContrast ? 1 : 0.78
-            mark.layer.shadowRadius = daylight ? (highContrast ? 0.95 : 1.5) : 2.4
+            let onPaper = daylight && !highContrast && SkyPlatform.largeScreen
+            let ink = UIColor(red: 0.34, green: 0.23, blue: 0.12, alpha: 1)
+            mark.layer.shadowColor = (onPaper ? ink : daylight && !highContrast ? .white : .black).cgColor
+            mark.layer.shadowOpacity = onPaper ? 0.48 : daylight || highContrast ? 1 : 0.78
+            mark.layer.shadowRadius = onPaper ? 1.15 : daylight ? (highContrast ? 0.95 : 1.5) : 2.4
             light.opacity = highContrast ? 1 : 0.78
             mark.alpha = daylight || isHighlighted || highContrast ? 1 : 0.92
         }

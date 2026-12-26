@@ -183,7 +183,9 @@ final class TransferTests: XCTestCase {
         let payload = Data(repeating: 9, count: (2 << 20) + 7)
         for file in [missing, kept, conflict] {
             try a.media.save(payload, as: file)
-            try b.media.save(Data([1, 2, 3]), as: file)
+            // A matching missing original, a different existing original
+            // that must stay untouched, and a different passage.
+            try b.media.save(file == missing ? payload : Data([1, 2, 3]), as: file)
         }
         var first = Sample.note("封存")
         first.blocks.append(DiaryBlock(kind: .drawing, assets: [missing]))
@@ -245,9 +247,11 @@ final class TransferTests: XCTestCase {
         let backup = try await store.backup(password: "样本")
         defer { backup.discard() }
 
-        // A prior local fingerprint exists only for the last original in publication order.
+        // Simulate an upgraded library. Only its old folder acknowledgement
+        // for the last original in publication order survived.
         let database = try JournalDatabase(folder: root)
         try database.prepareSync(reset: false)
+        try database.execute("DELETE FROM original_proofs")
         let last = files[1]
         let earlier = AttachmentProof(fileName: last.fileName, size: 3, digest: Data(repeating: 0, count: 32))
         try database.confirm(last, proof: earlier, stamp: LocalMediaStamp(store.media.url(for: last)))
@@ -260,8 +264,145 @@ final class TransferTests: XCTestCase {
         XCTAssertEqual(progress.completedUnitCount, progress.totalUnitCount - 1)
         for file in files { XCTAssertTrue(try store.media.isMissing(file.fileName)) }
         XCTAssertEqual(try database.verified(last)?.proof, earlier)
+        XCTAssertNil(try database.originalProof(files[0].fileName))
         let current = try await store.entry(entry.day)
         XCTAssertEqual(current, entry)
+    }
+
+    func testIndependentRepairAfterExpiryDeletionAndChangesToOtherPassages() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let t = Sample.midday
+        let source = try JournalStore(folder: root.appending(path: "source"))
+        let image = MediaFile(name: "手绘.png")
+        let payload = Data(repeating: 41, count: FileFrames.chunk + 3)
+        try source.media.save(payload, as: image)
+        var original = Sample.note("要保留的文字")
+        original.blocks.append(DiaryBlock(kind: .drawing, text: "窗台", assets: [image]))
+        let saved = try await Sample.write(source, [original])
+        let package = try await source.backup(password: "样本")
+        defer { package.discard() }
+        enum Change: CaseIterable { case expiry, deletion, otherPassage, legacy, caption }
+        for change in Change.allCases {
+            let folder = root.appending(path: UUID().uuidString)
+            let target = try JournalStore(folder: folder)
+            _ = try await target.restore(package.file, password: "样本")
+            switch change {
+            case .expiry, .legacy:
+                if change == .legacy {
+                    let previous = try JournalDatabase(folder: folder)
+                    try previous.execute("DROP TRIGGER retain_original_proof; DROP TABLE original_proofs; DROP TABLE folder_files")
+                    previous.close()
+                    let reopened = try JournalDatabase(folder: folder)
+                    XCTAssertNil(try reopened.originalProof(image.fileName))
+                    reopened.close()
+                    let check = try await target.checkLibrary()
+                    XCTAssertEqual(check.withoutProof, 1)
+                    XCTAssertTrue(check.message.contains("只确认了文件可读"))
+                }
+                try await target.settle(at: t + 4 * 86_400, zone: .gmt)
+            case .caption:
+                var updated = original
+                updated.blocks[1].text = "窗台上的花"
+                try await Sample.write(target, [updated], at: t + 1)
+            case .deletion, .otherPassage:
+                let addition = Sample.note("后来写的另一段", at: t + 5)
+                try await Sample.write(target, [original, addition], at: t + 5)
+                if change == .deletion {
+                    let ticket = try await target.begin(saved.day, at: t + 6, zone: .gmt)
+                    try await target.remove(ticket, at: t + 7, zone: .gmt)
+                    _ = try await target.restore(package.file, password: "样本")
+                }
+            }
+            let before = try await target.entry(saved.day)
+            try FileManager.default.removeItem(at: target.media.url(for: image))
+            let full = try await target.restore(package.file, password: "样本")
+            XCTAssertEqual(full.conflicts, [saved.day])
+            XCTAssertTrue(try target.media.isMissing(image.fileName))
+            let report = try await target.restore(package.file, password: "样本", repairOnly: true)
+            XCTAssertEqual(report.repaired, 1)
+            XCTAssertEqual(report.conflicts, [.otherPassage, .caption].contains(change) ? [saved.day] : [])
+            XCTAssertEqual(try target.media.load(image), payload)
+            let after = try await target.entry(saved.day)
+            XCTAssertEqual(before, after)
+            let check = try await target.checkLibrary()
+            XCTAssertEqual(check, LibraryCheck(days: 1, originals: 1))
+            let again = try await target.restore(package.file, password: "样本", repairOnly: true)
+            XCTAssertEqual(again.repaired, 0)
+        }
+    }
+
+    func testRepairFollowsAMoveOnlyWithALiveReferenceAndAPriorProof() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let t = Sample.midday, window = WritingWindow(now: t, zone: .gmt)
+        let file = MediaFile(name: "桥.jpg")
+        let bytes = Data([8, 2, 5])
+        var part = Sample.note("雨后")
+        part.blocks.append(DiaryBlock(kind: .photo, assets: [file]))
+        let store = try JournalStore(folder: root)
+        try store.media.save(bytes, as: file)
+        try await Sample.write(store, [part])
+        let backup = try await store.backup(password: "样本")
+        defer { backup.discard() }
+        let ticket = try await store.begin(window.today, at: t, zone: .gmt)
+        _ = try await store.move(part.id, in: ticket, at: t + 1, zone: .gmt)
+        _ = try await store.save([], in: ticket, revision: 1, mode: .finish, at: t + 1, zone: .gmt)
+        let db = try JournalDatabase(folder: root)
+        let proof = try XCTUnwrap(db.originalProof(file.fileName))
+        try store.media.removeOriginal(at: store.media.url(for: file))
+        func check(_ count: Int, line: UInt = #line) async throws {
+            let before = try [window.today, window.yesterday].map { try db.entry($0) }
+            let report = try await store.restore(backup.file, password: "样本", repairOnly: true)
+            XCTAssertEqual(report.repaired, count, line: line)
+            XCTAssertEqual(try [window.today, window.yesterday].map { try db.entry($0) }, before, line: line)
+            XCTAssertEqual(try store.media.isMissing(file.fileName), count == 0, line: line)
+        }
+        try db.execute("DELETE FROM original_proofs")
+        try await check(0)
+        try db.rememberOriginal(proof)
+        try db.execute("DELETE FROM day_info")
+        XCTAssertNil(try db.mediaReferences())
+        try await check(1)
+        XCTAssertEqual(try store.media.load(file), bytes)
+        XCTAssertNil(try db.mediaReferences())
+        let other = try await store.begin(window.yesterday, at: t + 2, zone: .gmt)
+        try await store.remove(other, at: t + 2, zone: .gmt)
+        try store.media.removeOriginal(at: store.media.url(for: file))
+        XCTAssertEqual(try db.originalProof(file.fileName), proof)
+        try await check(0)
+    }
+
+    func testRestoreAndRepairRejectDifferentBytesForAKnownMissingOriginal() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try JournalStore(folder: root.appending(path: "source"))
+        let image = MediaFile(name: "同名.png")
+        var part = Sample.note("同一段")
+        part.blocks.append(DiaryBlock(kind: .photo, assets: [image]))
+        try source.media.save(Data([1, 2, 3]), as: image)
+        let entry = try await Sample.write(source, [part])
+        let backup = try await source.backup(password: "样本")
+        defer { backup.discard() }
+        for repair in [false, true] {
+            let folder = root.appending(path: UUID().uuidString)
+            let target = try JournalStore(folder: folder)
+            try target.media.save(Data([3, 2, 1]), as: image)
+            try await Sample.write(target, [part])
+            if !repair {
+                let ticket = try await target.begin(entry.day, at: Sample.midday, zone: .gmt)
+                try await target.remove(ticket, at: Sample.midday + 2, zone: .gmt)
+            }
+            let prior = try await target.entry(entry.day)
+            try FileManager.default.removeItem(at: target.media.url(for: image))
+            do {
+                _ = try await target.restore(backup.file, password: "样本", repairOnly: repair)
+                XCTFail("不能在已有摘要不符时接收同名同长度的文件")
+            } catch JournalFailure.invalid {}
+            let current = try await target.entry(entry.day)
+            XCTAssertEqual(current, prior)
+            XCTAssertTrue(try target.media.isMissing(image.fileName))
+        }
     }
 
     func testCheckCatchesMalformedRowAndPlainEmptyFileWithoutWriting() async throws {
@@ -307,10 +448,16 @@ final class TransferTests: XCTestCase {
         let target = try JournalStore(folder: root.appending(path: "target"))
         var imported = Sample.note("纸上")
         imported.dateOnly = true
+        imported.city = "样本城市"
+        imported.place = "样本公园"
+        XCTAssertNil(imported.displayPlace)
+        XCTAssertEqual(imported.fullSignature, "6 月 16 日")
         let entry = try await Sample.write(source, [imported, Sample.note("正午")])
         let archive = try await source.backup(password: "样例")
         defer { archive.discard() }
         _ = try await target.restore(archive.file, password: "样例")
+        let restored = try await target.entry(entry.day)
+        XCTAssertEqual(restored?.passages.first, imported)
         let file = try await target.export(.text, days: [entry.day])
         defer { file.discard() }
         let body = try String(contentsOf: file.file, encoding: .utf8)
@@ -318,6 +465,7 @@ final class TransferTests: XCTestCase {
         let pdf = try await target.export(.pdf, days: [entry.day])
         defer { pdf.discard() }
         let book = try XCTUnwrap(PDFDocument(url: pdf.file))
+        XCTAssertFalse(try XCTUnwrap(book.string).contains("样本"))
         let page = try XCTUnwrap(book.page(at: 0))
         // PDFKit can group the right-aligned stamps separately from the prose.
         let dates = book.findString("6 月 16 日", withOptions: []).map { $0.bounds(for: page).midY }

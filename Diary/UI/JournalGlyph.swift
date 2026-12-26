@@ -1,19 +1,19 @@
 import SwiftUI
 
 enum WritingInk {
-    static func pair(_ day: Int, _ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> UIColor {
-        let light = UIColor(red: CGFloat(day >> 16) / 255, green: CGFloat(day >> 8 & 255) / 255,
+    static func pair(_ day: Int, _ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> InkColor {
+        let light = InkColor(red: CGFloat(day >> 16) / 255, green: CGFloat(day >> 8 & 255) / 255,
                             blue: CGFloat(day & 255) / 255, alpha: 1)
-        let dark = UIColor(red: r, green: g, blue: b, alpha: 1)
-        return UIColor { $0.userInterfaceStyle == .light ? light : dark }
+        let dark = InkColor(red: r, green: g, blue: b, alpha: 1)
+        return InkPlatform.dynamic(light: light, dark: dark)
     }
 
-    static let moon = Color(uiColor: pair(0x302e2a, 0.98, 0.98, 0.96))
-    static let mist = Color(uiColor: pair(0x4d6576, 0.76, 0.86, 0.97))
-    static let gold = Color(uiColor: pair(0x825620, 1, 0.84, 0.59))
-    static let glass = Color(uiColor: pair(0xfffcf6, 0.025, 0.052, 0.092))
-    static let paper = Color(uiColor: pair(0xfaf8f2, 0.031, 0.041, 0.059))
-    static let strokes = Color(uiColor: pair(0x696969, 1, 1, 1))
+    static let moon = Color(pair(0x302e2a, 0.98, 0.98, 0.96))
+    static let mist = Color(pair(0x4d6576, 0.76, 0.86, 0.97))
+    static let gold = Color(pair(0x825620, 1, 0.84, 0.59))
+    static let glass = Color(pair(0xfffcf6, 0.025, 0.052, 0.092))
+    static let paper = Color(pair(0xfaf8f2, 0.031, 0.041, 0.059))
+    static let strokes = Color(pair(0x696969, 1, 1, 1))
 }
 
 /// The same 24-point drawing grid keeps the nib, check and type optically aligned.

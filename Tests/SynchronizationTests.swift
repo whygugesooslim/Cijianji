@@ -3,12 +3,13 @@ import XCTest
 @testable import Diary
 
 /// Fault injection on the same immutable page boundary as the filesystem transport.
-private actor MemoryFolder: SyncRepository {
+actor MemoryFolder: SyncRepository {
     nonisolated let cipher = SyncCipher(folderID: "A")
     private var id = "A"
     private var batches = [[String: Data]]()
     private var media = [String: SyncAsset]()
     private var failOne = false
+    private var delayed = false
     private var pauseAt: Int?
     private var afterSave: (@Sendable () async throws -> Void)?
     private(set) var puts = 0
@@ -25,9 +26,12 @@ private actor MemoryFolder: SyncRepository {
     func removeMedia(_ file: MediaFile) { media["media-" + file.id.uuidString] = nil }
     func failFirstItem() { failOne = true }
     func interrupt(after count: Int) { pauseAt = count }
+    func delayNewestPageOnce() { delayed = true }
     private func name(_ index: Int) -> String { String(format: "%08d", index) }
     func inventory() -> SyncInventory {
-        SyncInventory(pages: Set(batches.indices.map(name)), originals: Set(media.keys))
+        defer { delayed = false }
+        let visible = batches.indices.dropLast(delayed ? 1 : 0)
+        return SyncInventory(pages: Set(visible.map(name)), originals: Set(media.keys))
     }
 
     func readPage(_ id: String) throws -> [String: Data] {
@@ -99,7 +103,7 @@ private actor MemoryFolder: SyncRepository {
     }
 }
 
-private extension JournalStore {
+extension JournalStore {
     func enableTestFolder() throws {
         try chooseSync(folderID: "A", link: FolderLink(bookmark: Data([1]), name: "隔离目录"))
     }
@@ -543,6 +547,23 @@ final class SynchronizationTests: XCTestCase {
         XCTAssertEqual(replay, sealed.merging(again.merging(atSameTime)))
         XCTAssertEqual(replay, replay.merging(again).merging(atSameTime))
         try replay.validate()
+
+        // Restoring an explicitly sealed page must still let a peer's
+        // unseen edit reach the second page. Test both notification orders.
+        let tombstone = JournalEntry(day: day, removals: [first.id: t + 5])
+        var reinstated = sealed
+        reinstated.reinstating(over: tombstone, at: t + 20)
+        let expected = sealed.merging(changed)
+        XCTAssertEqual(expected.late, changed.passages)
+        for merged in [reinstated.merging(changed).merging(tombstone),
+                       tombstone.merging(reinstated).merging(changed),
+                       changed.merging(tombstone).merging(reinstated)] {
+            XCTAssertEqual(merged, expected)
+            XCTAssertEqual(merged.merging(reinstated), expected)
+        }
+        var twoPages = expected
+        twoPages.reinstating(over: tombstone, at: t + 20)
+        XCTAssertEqual(twoPages.merging(tombstone), expected)
     }
 
     func testConflictingSealedVersionsStayPendingWithoutBlockingAnotherDay() async throws {
@@ -572,6 +593,11 @@ final class SynchronizationTests: XCTestCase {
             let writes = await folder.puts
             XCTAssertEqual(writes, 0)
         }
+        let review = try await store.review(local.day, cipher: folder.cipher)
+        XCTAssertEqual(review.incoming.count, 2)
+        XCTAssertTrue(!review.canKeepAll)
+        do { try await store.keepAll(review, with: folder, cipher: folder.cipher); XCTFail("核对不能改封存页") }
+        catch FolderFailure.sealConflict(let blocked) { XCTAssertEqual(blocked, local.day) }
     }
 
     func testLegacyAdditionalPageCannotBeErasedByASealedDeletion() async throws {
@@ -601,6 +627,78 @@ final class SynchronizationTests: XCTestCase {
         let resolved = try await store.entry(old.day)
         XCTAssertEqual(resolved?.late, [p16])
         XCTAssertEqual(resolved?.fixedLateAt?[p16.id], t + 60)
+    }
+
+    func testMoveBackKeepsBothOfflineVersionsAndOriginalsInEitherOrder() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let t = Sample.midday, window = WritingWindow(now: t, zone: .gmt)
+        let first = Sample.note("落笔", at: t)
+        let file = MediaFile(name: "后来添的照片.jpg")
+        let bytes = Data([8, 3, 7])
+        for moveFirst in [true, false] {
+            let folder = MemoryFolder()
+            func replica() throws -> JournalStore {
+                try JournalStore(folder: root.appending(path: UUID().uuidString), access: VaultSession(.init(size: .bits256)))
+            }
+            let a = try replica(), b = try replica(), c = try replica()
+            try await Sample.write(a, [first])
+            for store in [a, b, c] { try await store.enableTestFolder() }
+            for store in [a, b] { try await store.synchronize(with: folder) }
+            let today = try await a.begin(window.today, at: t, zone: .gmt)
+            _ = try await a.move(first.id, in: today, at: t + 5, zone: .gmt)
+            _ = try await a.save([], in: today, revision: 1, mode: .finish, at: t + 5, zone: .gmt)
+            var newer = first
+            newer.modifiedAt = t + 10
+            newer.blocks.append(DiaryBlock(kind: .photo, text: "图注", assets: [file]))
+            try b.media.save(bytes, as: file)
+            try await Sample.write(b, [newer], at: t + 10)
+            let order = moveFirst ? [a, b] : [b, a]
+            for store in order + order { try await store.synchronize(with: folder) }
+            let yesterday = try await a.begin(window.yesterday, at: t + 20, zone: .gmt)
+            let destination = try await a.entry(window.today)
+            XCTAssertEqual(destination?.passages, [newer])
+            do {
+                _ = try await a.move(first.id, in: yesterday, at: t + 20, zone: .gmt)
+                XCTFail("不能用旧稿替换另一台设备补过照片的版本")
+            } catch JournalFailure.moveConflict(let other) { XCTAssertEqual(other, window.today) }
+            let live = await a.session
+            XCTAssertEqual(live?.entry, yesterday.entry)
+            _ = try await a.save(yesterday.entry.passages, in: yesterday, revision: 1, mode: .finish, at: t + 21, zone: .gmt)
+            for store in [a, b, c, a] {
+                try await store.synchronize(with: folder)
+                try await store.pruneMedia()
+                let from = try await store.entry(window.yesterday), to = try await store.entry(window.today)
+                XCTAssertEqual(from, yesterday.entry)
+                XCTAssertEqual(to, destination)
+                XCTAssertEqual(try store.media.load(file), bytes)
+            }
+        }
+    }
+
+    func testMoveCoalescesOnlyTheSameStampedWritingAndRetainsObservedVersion() throws {
+        let t = Sample.midday, window = WritingWindow(now: t, zone: .gmt)
+        let first = Sample.note("落笔", at: t)
+        var newer = first
+        newer.modifiedAt = t + 10
+        var source = JournalEntry(day: window.yesterday, passages: [newer])
+        var target = JournalEntry(day: window.today, passages: [first])
+        for field in [\Passage.city, \Passage.place] {
+            var different = target
+            different.passages[0][keyPath: field] = "新地点"
+            XCTAssertThrowsError(try source.move(first.id, to: &different, in: window))
+        }
+        var styled = target
+        styled.passages[0].blocks[0].styles = [TextRun(start: 0, length: 1, bold: true)]
+        XCTAssertThrowsError(try source.move(first.id, to: &styled, in: window))
+        XCTAssertEqual(source.passages, [newer])
+        try source.move(first.id, to: &target, in: window)
+        XCTAssertTrue(source.isEmpty)
+        XCTAssertEqual(target.passages, [first])
+        var stale = first
+        stale.blocks[0].text = "较早的中间稿"
+        stale.modifiedAt = t + 9
+        XCTAssertEqual(target.merging(JournalEntry(day: window.today, passages: [stale])), target)
     }
 
     func testClockRollbackPreservesObservedEditsMovesAndDeletions() async throws {
@@ -761,6 +859,40 @@ final class SynchronizationTests: XCTestCase {
             XCTAssertNotNil(result?.sealedAt)
             XCTAssertNil(result?.manualSeal)
             XCTAssertEqual(result?.late, [])
+        }
+    }
+
+    func testRestorePreservesUnrelatedDeletionsRegardlessOfSealOrDeliveryOrder() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let t = Sample.midday, day = Day(t, zone: .gmt)
+        let first = Sample.note("原文"), second = Sample.note("备份以外的落笔", at: t + 2)
+        func replica() throws -> JournalStore { try JournalStore(folder: root.appending(path: UUID().uuidString)) }
+        for sealed in [false, true] {
+            let origin = try replica()
+            let snapshot = try await Sample.write(origin, [first], at: t + 6, mode: sealed ? .seal : .finish)
+            let backup = try await origin.backup(password: "还原")
+            defer { backup.discard() }
+            for delivered in 0...2 {
+                let a = try replica(), b = try replica(), c = try replica(), folder = MemoryFolder()
+                try await Sample.write(a, [first, second], at: t + 3)
+                for store in [a, b, c] { try await store.enableTestFolder() }
+                for store in [a, b] { try await store.synchronize(with: folder) }
+                let ticket = try await a.begin(day, at: t + 7, zone: .gmt)
+                try await a.remove(ticket, at: t + 8, zone: .gmt)
+                for store in [a, b].prefix(delivered) { try await store.synchronize(with: folder) }
+                let report = try await a.restore(backup.file, password: "还原")
+                XCTAssertEqual(report.added, 1)
+                for store in [a, b, a, b, c] {
+                    try await store.synchronize(with: folder)
+                    let saved = try await store.entry(day)
+                    XCTAssertEqual(saved?.passages, [first])
+                    XCTAssertEqual(saved?.late, [])
+                    XCTAssertEqual(saved?.removals, [second.id: t + 8])
+                    XCTAssertEqual(saved?.manualSeal, snapshot.manualSeal)
+                    XCTAssertEqual(saved?.fixedIDs, snapshot.fixedIDs)
+                }
+            }
         }
     }
 
@@ -962,6 +1094,41 @@ final class SynchronizationTests: XCTestCase {
         try await b.synchronize(with: folder)
         let fetches = await folder.fetches
         XCTAssertEqual(fetches, 1)
+        // An older library has only the proof obtained at folder sync.
+        // A change of folder must not forget the expected bytes.
+        let previous = try JournalDatabase(folder: root.appending(path: "b"))
+        try previous.execute("DROP TRIGGER retain_original_proof; DROP TABLE original_proofs")
+        previous.close()
+        let local = try JournalDatabase(folder: root.appending(path: "b"))
+        XCTAssertEqual(try local.query("SELECT 1 FROM original_proofs"), 0)
+        let sample = b.media.url(for: asset)
+        // A matching file timestamp is insufficient when two sources of
+        // evidence disagree. Neither backup nor sync may pick one silently.
+        let wrong = AttachmentProof(fileName: asset.fileName, size: UInt64(payload.count), digest: Data(repeating: 0, count: 32))
+        try local.query("INSERT INTO original_proofs VALUES(?,?)", key: asset.id.uuidString,
+                        data: JSONEncoder().encode(OriginalRecord(proof: wrong)))
+        XCTAssertThrowsError(try local.verified(asset))
+        XCTAssertThrowsError(try local.originalProof(asset.fileName))
+        XCTAssertThrowsError(try local.proofs(for: [asset.id]))
+        try local.execute("DELETE FROM original_proofs")
+        for reset in [false, true] {
+            if reset {
+                try local.transaction { try local.prepareSync(reset: true) }
+                XCTAssertNil(try local.verified(asset))
+            }
+            try payload.prefix(128).write(to: sample)
+            let check = try await b.checkLibrary()
+            XCTAssertEqual(check.unreadable, 1)
+            XCTAssertEqual(check.firstIssue, Day(Sample.midday, zone: .gmt))
+            do {
+                let bad = try await b.backup(password: "样本")
+                bad.discard()
+                XCTFail("已有同步摘要的本机原件不能只检查非空")
+            } catch let error as BackupSourceIssue {
+                XCTAssertEqual(error, .original(Day(Sample.midday, zone: .gmt)))
+            }
+            try payload.write(to: sample)
+        }
         let writes = await folder.puts
         let before = try await a.agreement()
         // Publishing a real edit must revalidate the original even when the UUID and size match.
@@ -1144,13 +1311,18 @@ final class SynchronizationTests: XCTestCase {
         XCTAssertEqual(first, [Day(Sample.midday - 86_400, zone: .gmt)])
         XCTAssertEqual(try b.media.load(healthy), Data([1, 2, 3]))
         let before = await folder.puts
-        // Resolve the synthetic conflict with the known original, then retry.
+        // Replacing local bytes with those in the folder cannot erase the
+        // original measurement. Resolve the collision, then retry.
         try a.media.save(Data([3, 2, 1]), as: shared)
+        do { try await a.synchronize(with: folder); XCTFail() }
+        catch JournalFailure.invalid {}
+        try a.media.save(Data([1, 2, 3]), as: shared)
+        await folder.removeMedia(shared)
         try await a.synchronize(with: folder)
         try await b.synchronize(with: folder)
         let after = await folder.puts
-        XCTAssertEqual(after, before + 1)
-        XCTAssertEqual(try b.media.load(shared), Data([3, 2, 1]))
+        XCTAssertEqual(after, before + 2)
+        XCTAssertEqual(try b.media.load(shared), Data([1, 2, 3]))
     }
 
     func testOutgoingMissingAndEmptyOriginalsWaitOnlyForTheirOwnDays() async throws {

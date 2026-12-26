@@ -1,0 +1,318 @@
+import SwiftUI
+
+/// Each page keeps its own ScrollView. Narrowing the window changes their
+/// placement, not the identity of the text views, the selection or marked text.
+struct DesktopSpread: View {
+    @Bindable var book: DesktopBook
+    let store: JournalStore
+    let entry: JournalEntry
+    let active: Bool
+    var preview = false
+    @Environment(\.accessibilityReduceMotion) private var quiet
+
+    var body: some View {
+        GeometryReader { geometry in
+            let paired = !preview && book.comparing && book.desk == nil
+            let size = PaperMeasure.viewport(geometry.size, paired: paired)
+            let split = paired && size.width < geometry.size.width
+            let other = paired && book.showingReference && !split
+            ZStack(alignment: .leading) {
+                if paired, let reference = book.reference {
+                    DesktopPage(book: book, store: store, entry: reference, size: size,
+                                role: .reference, active: active && (split || other))
+                        .frame(width: size.width, height: size.height)
+                        .opacity(split || other ? 1 : 0)
+                        .accessibilityHidden(!split && !other)
+                        .allowsHitTesting(split || other)
+                }
+                DesktopPage(book: book, store: store, entry: entry, size: size,
+                            role: preview ? .preview : .primary, active: active && !other)
+                    .frame(width: size.width, height: size.height)
+                    .opacity(other ? 0 : 1)
+                    .accessibilityHidden(other)
+                    .allowsHitTesting(!other && !preview)
+                    .offset(x: split ? size.width : 0)
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
+            .overlay(alignment: .bottom) {
+                if paired && !split, let reference = book.reference {
+                    Button {
+                        book.showingReference.toggle()
+                    } label: {
+                        Text((other ? entry.day : reference.day).description.replacingOccurrences(of: "-", with: " · "))
+                            .font(.custom("Georgia", size: 13)).padding(.horizontal, 18).padding(.vertical, 10)
+                            .modifier(WritingGlass(shape: Capsule()))
+                    }
+                    .buttonStyle(.plain).padding(.bottom, 16).help("切换两页")
+                }
+            }
+            .animation(quiet ? nil : .easeInOut(duration: 0.24), value: other)
+        }
+    }
+}
+
+struct DesktopPage: View {
+    enum Role { case primary, reference, preview }
+    @Bindable var book: DesktopBook
+    let store: JournalStore
+    let entry: JournalEntry
+    let size: CGSize
+    let role: Role
+    let active: Bool
+    var hit: Match?
+    @State private var alternate = false
+    @State private var palette = false
+    @State private var expanded: UUID?
+    @State private var changing: Passage?
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var quiet
+
+    private var writing: Bool { role == .primary && book.editing }
+    private var secondary: Bool {
+        if let hit { return hit.late }
+        return !writing && !entry.late.isEmpty && (entry.passages.isEmpty || (role == .primary ? book.late : alternate))
+    }
+    private var parts: [Passage] {
+        if let hit { return hit.passage(in: entry).map { [$0] } ?? [] }
+        if writing { return book.passages }
+        return secondary ? entry.late : entry.passages
+    }
+    private var measure: PaperMeasure { PaperMeasure(width: size.width, room: 0.6, height: size.height) }
+    private var header: CGFloat { min(124, max(84, size.height * 0.135)) }
+    private var side: CGFloat { max(27, min(78, size.width * 0.072)) }
+    private var right: Bool { role == .primary }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if hit == nil {
+                heading
+                    .padding(.horizontal, side)
+                    .padding(.top, size.height > 530 ? 24 : 16)
+                    .frame(height: header)
+                    .onHover { hovering = $0 }
+                    .disabled(book.busy)
+            }
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        if secondary {
+                            Text(entry.additionalTitle).font(.callout).foregroundStyle(WritingInk.gold)
+                                .padding(.bottom, 30)
+                        }
+                        ForEach(parts) { part in
+                            passage(part)
+                        }
+                        if right, !writing, let origin = book.anniversary {
+                            ScrollView(.horizontal) {
+                                HStack(spacing: 18) {
+                                    ForEach(book.years, id: \.self) { day in
+                                        Button(String(day.year)) { book.read(day, in: store, anniversary: origin) }
+                                            .foregroundStyle(day == entry.day ? WritingInk.gold : WritingInk.mist)
+                                            .disabled(day == entry.day)
+                                    }
+                                }.font(.custom("Georgia", size: 16)).buttonStyle(.plain)
+                            }
+                            .scrollIndicators(.hidden).defaultScrollAnchor(.center, for: .alignment)
+                            .frame(width: measure.text).padding(.vertical, 20)
+                        }
+                        if writing {
+                            Color.clear.frame(height: max(90, size.height * 0.21))
+                                .contentShape(Rectangle())
+                                .onTapGesture { book.focusBlock = book.passages.last?.blocks.last?.id }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, min(40, size.height * 0.035))
+                    .padding(.bottom, 78)
+                    .scrollTargetLayout()
+                }
+                .scrollIndicators(.hidden)
+                .id(entry.day.description + (secondary ? "-late" : ""))
+                .onChange(of: book.focusBlock, initial: true) { _, id in
+                    if writing, let id { reader.scrollTo(id, anchor: .center) }
+                }
+                .mask {
+                    LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.038),
+                                           .init(color: .black, location: 0.948), .init(color: .clear, location: 1)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
+            }
+        }
+        .sheet(item: $changing) { part in
+            DesktopPlace(book: book, part: part)
+        }
+        .onChange(of: active) { _, visible in if !visible { changing = nil; palette = false } }
+        .animation(quiet ? nil : .easeOut(duration: 0.22), value: book.typing)
+    }
+
+    private var calendar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(verbatim: String(format: "%04d · %02d", entry.day.year, entry.day.month))
+                .font(.custom("Georgia", size: 12)).tracking(1.7).opacity(0.74)
+            Text(verbatim: String(format: "%02d", entry.day.number))
+                .font(.custom("Georgia", size: size.height < 540 ? 36 : 50))
+        }.fixedSize().contentShape(Rectangle())
+    }
+
+    private var heading: some View {
+        HStack(spacing: 10) {
+            if writing && book.desk == nil {
+                Menu {
+                    let window = WritingWindow()
+                    if window.includes(entry.day) {
+                        Button(entry.day == window.today ? "写昨天" : "写今天") { book.run { try await book.changeDay() } }
+                    }
+                    if !entry.isEmpty || parts.contains(where: { !$0.isEmpty }) {
+                        Button("删除整篇", role: .destructive) { book.confirmRemove = true }
+                    }
+                } label: { calendar }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("书写日期 " + entry.day.description)
+            } else {
+                calendar.accessibilityLabel(entry.day.description)
+            }
+            if role == .reference {
+                symbol("pin.slash", "取消并读") { book.unpin() }
+            } else if right && !writing && !book.comparing {
+                symbol("pin", "留作参照") { book.pin(entry.day, in: store) }
+            }
+            Spacer(minLength: 3)
+            if writing {
+                tools
+                DiaryFinishButton(isWriting: true, action: { book.run { try await book.finish() } },
+                                  seal: { book.run { try await book.finish(sealing: true) } })
+                    .help("完成书写 ⌘↩　长按满圈封存")
+            } else if role != .preview {
+                if !entry.late.isEmpty && !entry.passages.isEmpty {
+                    symbol(secondary ? "book" : "clock.arrow.circlepath", secondary ? "回看原文" : entry.additionalTitle) {
+                        if right { book.late.toggle() } else { alternate.toggle() }
+                    }
+                }
+                if right {
+                    if !secondary, entry.editable(in: WritingWindow()), let library = book.library {
+                        DiaryFinishButton(isWriting: false, action: { book.compose(in: library, day: entry.day) }, seal: {})
+                            .help("继续书写")
+                    } else if entry.sealedAt != nil {
+                        JournalGlyph.sealed.frame(width: 18, height: 18).opacity(0.42).accessibilityLabel("已封存")
+                    }
+                    symbol("xmark", book.fromSearch ? "回到检索" : "回到星空") { book.home() }
+                        .keyboardShortcut(.cancelAction)
+                }
+            }
+        }
+    }
+
+    private func symbol(_ name: String, _ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: name).font(.system(size: 14, weight: .light))
+                .frame(width: 32, height: 36).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).opacity(hovering ? 0.9 : 0.55)
+        .accessibilityLabel(title).help(title)
+    }
+
+    private var tools: some View {
+        HStack(spacing: 6) {
+            Menu {
+                Button("加入照片", systemImage: "photo") { book.choosePhotos() }
+                Button("录音", systemImage: "mic") { book.present(.audio) }
+                Button("手绘", systemImage: "scribble") { book.present(.drawing) }
+            } label: { JournalGlyph.add.frame(width: 19, height: 19).frame(width: 32, height: 36) }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("插入照片、声音或手绘")
+            .accessibilityLabel("插入")
+            Button { palette.toggle() } label: { JournalGlyph.type.frame(width: 21, height: 21).frame(width: 32, height: 36) }
+                .buttonStyle(.plain).accessibilityLabel("文字格式").help("文字格式")
+                .popover(isPresented: $palette) {
+                    if let editor = book.editor {
+                        InkPalette(style: editor.ink) { editor.apply($0) }.padding(16)
+                    }
+                }
+        }
+        .opacity(hovering || palette ? 0.96 : (book.typing ? 0 : 0.48))
+    }
+
+    private func passage(_ part: Passage) -> some View {
+        VStack(spacing: 0) {
+            ForEach(part.blocks) { block in
+                if block.kind == .text {
+                    if writing || !block.isEmpty {
+                        DesktopInk(book: book, passage: part.id, block: block, editing: writing, active: active)
+                            .frame(width: measure.text, alignment: .leading)
+                            .overlay(alignment: .topLeading) {
+                                if writing && part.isEmpty && parts.allSatisfy(\.isEmpty) {
+                                    let size = InkParagraph.body.size * JournalTypography.pageScale
+                                    Text("此刻……").font(Font(JournalFace.current.font(size)))
+                                        .opacity(0.44).padding(.leading, 2 * size).padding(.top, 6).allowsHitTesting(false)
+                                }
+                            }
+                            .id(block.id)
+                    }
+                } else {
+                    let caption = block.supportsCaption && (writing || !block.text.isEmpty)
+                    let audio = block.kind == .audio
+                    DesktopAttachment(block: block, measure: measure, media: store.media, editing: writing, active: active)
+                        .frame(width: audio ? measure.single : measure.text)
+                        .padding(.top, audio ? 7 : 16)
+                        .padding(.bottom, audio ? 0 : caption ? 6 : 10)
+                        .contextMenu { if writing { mediaActions(part, block) } }
+                    if caption {
+                        DesktopInk(book: book, passage: part.id, block: block, editing: writing, active: active)
+                            .frame(width: measure.text).padding(.bottom, 7).id(block.id)
+                    }
+                }
+            }
+            if !part.isEmpty && !part.signature.isEmpty {
+                Button {
+                    if writing { changing = part }
+                    else { expanded = expanded == part.id ? nil : part.id }
+                } label: {
+                    VStack(alignment: .trailing, spacing: 4) {
+                        HStack(spacing: 5) {
+                            Text(JournalTypography.stamp(part.signature))
+                            if part.displayPlace != nil { Circle().fill(WritingInk.gold).frame(width: 3, height: 3) }
+                        }
+                        Text(JournalTypography.stamp(part.displayPlace ?? " ")).lineLimit(1)
+                            .opacity(expanded == part.id ? 1 : 0)
+                    }
+                }
+                .buttonStyle(.plain).disabled(!writing && part.displayPlace == nil)
+                .padding(.top, 16).padding(.bottom, 22)
+                .frame(width: measure.text, alignment: .trailing)
+                .help(writing ? "修改地点或移动这次落笔" : part.displayPlace ?? "")
+            }
+        }
+    }
+
+    @ViewBuilder private func mediaActions(_ part: Passage, _ block: DiaryBlock) -> some View {
+        if let index = part.blocks.firstIndex(where: { $0.id == block.id }) {
+            if part.neighbor(of: index, direction: -1) != nil {
+                Button("向前移") { book.arrange(part.id, block, .move(-1)) }
+            }
+            if part.neighbor(of: index, direction: 1) != nil {
+                Button("向后移") { book.arrange(part.id, block, .move(1)) }
+            }
+            if block.kind == .photo {
+                if block.assets.count > 1 {
+                    Button("分开照片") { book.arrange(part.id, block, .separatePhotos) }
+                }
+                if let prior = part.neighbor(of: index, direction: -1), part.blocks[prior].kind == .photo {
+                    Button("与前面的照片合排") { book.arrange(part.id, block, .joinPrevious) }
+                }
+            }
+            Button("在上方写字") { book.arrange(part.id, block, .insertText(after: false)) }
+            Button("在下方写字") { book.arrange(part.id, block, .insertText(after: true)) }
+            Divider()
+            ForEach(Array(block.assets.enumerated()), id: \.element.id) { i, file in
+                if block.assets.count > 1 {
+                    Menu("第 \(i + 1) 张照片") {
+                        if i > 0 { Button("前移") { book.arrange(part.id, block, .movePhoto(file.id, -1)) } }
+                        if i + 1 < block.assets.count { Button("后移") { book.arrange(part.id, block, .movePhoto(file.id, 1)) } }
+                        Button("移除", role: .destructive) { book.arrange(part.id, block, .remove(file.id)) }
+                    }
+                } else {
+                    Button("移除", role: .destructive) { book.arrange(part.id, block, .remove(file.id)) }
+                }
+            }
+        }
+    }
+}

@@ -540,6 +540,103 @@ final class JournalTests: XCTestCase {
         try await book.finish()
     }
 
+    func testSecondWriterCannotReplaceDraftOrIndexStaleText() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = SymmetricKey(size: .bits256)
+        let a = try JournalStore(folder: root, access: VaultSession(key))
+        let b = try JournalStore(folder: root, access: VaultSession(key))
+        let now = Sample.midday, day = Day(now, zone: .gmt)
+        let first = try await a.begin(day, at: now, zone: .gmt)
+        let stale = try await b.begin(day, at: now, zone: .gmt)
+        let note = Sample.note("松林")
+        let draft = try await a.save([note], in: first, revision: 1, mode: .draft, at: now, zone: .gmt)
+        let read = try await b.entry(day)
+        XCTAssertEqual(read, draft) // A separate read must not refresh the active edit ticket.
+        do {
+            _ = try await b.save([Sample.note("海风")], in: stale, revision: 1, mode: .finish, at: now, zone: .gmt)
+            XCTFail("旧窗口覆盖了刚存的草稿")
+        } catch is EditConflict {}
+        let retained = await b.session
+        XCTAssertEqual(retained?.id, stale.id)
+        try await b.discardConflictedEdit(stale)
+        let fresh = try await b.begin(day, at: now, zone: .gmt)
+        XCTAssertEqual(fresh.entry, draft)
+        var changed = note
+        changed.blocks[0].text = "海风"
+        let newest = try await b.save([changed], in: fresh, revision: 1, mode: .draft, at: now, zone: .gmt)
+        do {
+            _ = try await a.save([note], in: first, revision: 2, mode: .finish, at: now, zone: .gmt)
+            XCTFail("旧稿不能替新稿完成索引")
+        } catch is EditConflict {}
+        let reopened = try JournalDatabase(folder: root, key: key)
+        XCTAssertEqual(try reopened.entry(day), newest)
+        XCTAssertEqual(try reopened.query("SELECT 1 FROM draft_info"), 1)
+        XCTAssertEqual(try reopened.query("SELECT 1 FROM search_text"), 0)
+        XCTAssertEqual(try reopened.matches("海风").map(\.id), [day])
+        XCTAssertTrue(try reopened.matches("松林").isEmpty)
+    }
+
+    func testStaleMoveDeleteAndResumedSavePreserveNewerEditsAndRemoval() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let access = VaultSession(), writer = try JournalStore(folder: root)
+        let deleting = try JournalStore(folder: root, access: access)
+        let moving = try JournalStore(folder: root)
+        let now = Sample.midday, window = WritingWindow(now: now, zone: .gmt)
+        var note = Sample.note("一棵树")
+        let old = try await Sample.write(writer, [note])
+        let deletion = try await deleting.begin(old.day, at: now, zone: .gmt)
+        let move = try await moving.begin(old.day, at: now, zone: .gmt)
+        note.blocks[0].text = "一片林"
+        let latest = try await Sample.write(writer, [note])
+        let probe = try JournalDatabase(folder: root)
+        try probe.acknowledge(latest)
+        do { try await deleting.remove(deletion, at: now, zone: .gmt); XCTFail() } catch is EditConflict {}
+        do { _ = try await moving.move(note.id, in: move, at: now, zone: .gmt); XCTFail() } catch is EditConflict {}
+        XCTAssertEqual(try probe.entry(old.day), latest)
+        XCTAssertNil(try probe.entry(window.yesterday))
+        XCTAssertTrue(try probe.days(changedOnly: true).isEmpty)
+
+        try await deleting.discardConflictedEdit(deletion)
+        let resume = try await deleting.begin(old.day, at: now, zone: .gmt)
+        _ = try await deleting.save([note], in: resume, revision: 1, mode: .draft, at: now, zone: .gmt)
+        access.lock()
+        await deleting.closeIfLocked()
+        let current = try await writer.begin(old.day, at: now, zone: .gmt)
+        try await writer.remove(current, at: now, zone: .gmt)
+        let removed = try XCTUnwrap(probe.entry(old.day))
+        XCTAssertNotNil(removed.removals[note.id])
+        access.activate(nil)
+        try await deleting.resume()
+        do {
+            _ = try await deleting.save([note], in: resume, revision: 2, mode: .finish, at: now + 172800, zone: .gmt)
+            XCTFail("解锁后用旧稿复活了已删除的日记")
+        } catch is EditConflict {}
+        XCTAssertEqual(try probe.entry(old.day), removed)
+        XCTAssertEqual(try probe.query("SELECT 1 FROM meta WHERE key='closing'"), 0)
+    }
+
+    func testChangeDayChecksDestinationWithoutLosingCurrentTicket() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = try JournalStore(folder: root), other = try JournalStore(folder: root)
+        let now = Sample.midday, window = WritingWindow(now: now, zone: .gmt)
+        let current = try await writer.begin(window.today, at: now, zone: .gmt)
+        let target = JournalEntry(day: window.yesterday)
+        let latest = try await Sample.write(other, [Sample.note("昨天")], at: now - 86400)
+        let parts = [Sample.note("今天")]
+        do {
+            _ = try await writer.changeDay(to: target, from: current, parts: parts, revision: 1, at: now, zone: .gmt)
+            XCTFail("换日不能沿用旧预览")
+        } catch JournalFailure.busy {}
+        let untouched = try await other.entry(window.today)
+        XCTAssertNil(untouched)
+        let change = try await writer.changeDay(to: latest, from: current, parts: parts, revision: 1, at: now, zone: .gmt)
+        XCTAssertEqual(change.previous.passages, parts)
+        XCTAssertEqual(change.next.entry, latest)
+    }
+
     func testMoveRejectsReplayAndDeleteAllowsNewEntry() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }

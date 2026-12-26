@@ -1,4 +1,5 @@
 import CryptoKit
+import UIKit
 import XCTest
 @testable import Diary
 
@@ -23,6 +24,262 @@ private actor SampleFaceKeys: FaceKeyStore {
 }
 
 final class WritingTests: XCTestCase {
+    @MainActor func testReadingPositionKeepsTheSameLineWhenTheWindowNarrows() throws {
+        let scroll = UIScrollView()
+        let ink = InkTextView()
+        ink.isScrollEnabled = false
+        ink.font = .systemFont(ofSize: 17)
+        ink.text = String(repeating: "雨落在屋檐上，街角的小树轻轻地摇。", count: 240)
+        scroll.addSubview(ink)
+        func resize(_ width: CGFloat) {
+            scroll.frame = CGRect(x: 0, y: 0, width: width, height: 430)
+            let size = ink.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+            ink.frame = CGRect(x: 0, y: 190, width: width, height: size.height)
+            scroll.contentSize = CGSize(width: width, height: ink.frame.maxY + 1200)
+            scroll.layoutIfNeeded()
+            ink.layoutIfNeeded()
+        }
+        resize(544)
+        scroll.contentOffset.y = 680
+        let point = CGPoint(x: scroll.bounds.midX, y: scroll.bounds.minY + 64)
+        let location = try XCTUnwrap(ink.closestPosition(to: scroll.convert(point, to: ink)))
+        let index = ink.offset(from: ink.beginningOfDocument, to: location)
+        let height = ink.convert(ink.caretRect(for: location), to: scroll).midY - scroll.contentOffset.y
+        let selected = NSRange(location: index, length: 3)
+        ink.selectedRange = selected
+        let anchor = PaperPosition()
+        anchor.remember(scroll)
+        resize(336)
+        anchor.restore(scroll)
+        let newLocation = try XCTUnwrap(ink.position(from: ink.beginningOfDocument, offset: index))
+        let current = ink.convert(ink.caretRect(for: newLocation), to: scroll).midY - scroll.contentOffset.y
+        XCTAssertEqual(current, height, accuracy: 1)
+        XCTAssertEqual(ink.selectedRange, selected)
+    }
+
+    @MainActor func testReferenceSurvivesResizeAndOnlyTheRightPageCanWrite() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let book = Notebook(store: try JournalStore(folder: root), locate: false)
+        let day = Day(.now)
+        let prior = day.date(in: .gmt) - 3 * 86400
+        let old = try await Sample.write(book.store, [Sample.note("昨天的画", at: prior)], at: prior, mode: .seal)
+        try await book.load()
+        let wide = CGSize(width: 1194, height: 834)
+        book.updateViewport(size: wide, scale: 2)
+        XCTAssertEqual(book.viewport, wide)
+        try await book.read(old.day)
+        book.keepReference()
+        XCTAssertTrue(book.returning)
+        book.close()
+        try await book.start(day)
+        let ticket = try XCTUnwrap(book.session)
+        let draft = Sample.note("今天又见到它", at: .now)
+        book.replace([draft])
+        XCTAssertEqual(book.viewport.width, wide.width / 2)
+        XCTAssertEqual(book.reference?.passages, old.passages)
+        book.keepReference()
+        book.updateViewport(size: CGSize(width: 419, height: 810), scale: 2)
+        XCTAssertEqual(book.viewport.width, 419)
+        XCTAssertEqual(book.session?.id, ticket.id)
+        XCTAssertEqual(book.visible.first?.id, draft.id)
+        XCTAssertEqual(book.reference?.day, old.day)
+        book.updateViewport(size: wide, scale: 2)
+        try await book.finish()
+        XCTAssertNil(book.neighbor(of: day, older: true))
+        let saved = try await book.store.entry(old.day)
+        XCTAssertEqual(saved, old)
+        book.close()
+        try await book.read(old.day)
+        XCTAssertNil(book.reference)
+        XCTAssertEqual(book.viewport, wide)
+        XCTAssertEqual(book.page, old)
+    }
+
+    @MainActor func testPageMeasureFitsPhotographsInsideTheTextAndKeepsPhoneMargins() throws {
+        let wide = PaperMeasure(width: 1194, room: 0, pad: true)
+        XCTAssertTrue(PaperMeasure.toolsFit(in: CGSize(width: 1194, height: 299)))
+        XCTAssertFalse(PaperMeasure.toolsFit(in: CGSize(width: 605, height: 780)))
+        XCTAssertFalse(PaperMeasure.toolsFit(in: CGSize(width: 1194, height: 212)))
+        XCTAssertGreaterThanOrEqual(wide.inset - PaperMeasure.paletteWidth, 24)
+        let landscape = MediaFile(name: "海.jpg", width: 1500, height: 1000)
+        let portrait = MediaFile(name: "树.jpg", width: 900, height: 1600)
+        let photo = DiaryBlock(kind: .photo, assets: [landscape])
+        let row = try XCTUnwrap(wide.rows(for: photo).first)
+        XCTAssertEqual(wide.inset * 2 + wide.text, 1194, accuracy: 0.01)
+        for width: CGFloat in [390, 605, 683, 834, 984] {
+            XCTAssertEqual(PaperMeasure.headerOverlap(width: width, late: false, room: 1), 0)
+        }
+        XCTAssertEqual(PaperMeasure.headerOverlap(width: 1080, late: true, room: 1), 0)
+        XCTAssertGreaterThan(PaperMeasure.headerOverlap(width: 1194, late: true, room: 1), 70)
+        XCTAssertEqual((wide.text - row.height * 1.5) / 2, 40, accuracy: 0.01)
+        let tall = DiaryBlock(kind: .photo, assets: [portrait])
+        XCTAssertEqual(try XCTUnwrap(wide.rows(for: tall).first).height, 360, accuracy: 0.01)
+        let group = DiaryBlock(kind: .photo, assets: [landscape, portrait, landscape, portrait])
+        let rows = wide.rows(for: group)
+        XCTAssertEqual(rows.flatMap(\.photos), group.assets)
+        for row in rows {
+            let width = row.photos.reduce(CGFloat(0)) { $0 + row.height * DiaryImages.ratio($1) }
+            XCTAssertLessThanOrEqual(width + CGFloat(row.photos.count - 1) * DiaryImages.gap, wide.text + 0.01)
+        }
+        for width: CGFloat in [320, 390, 440] {
+            let phone = PaperMeasure(width: width, room: 0, pad: false)
+            let narrow = PaperMeasure(width: width, room: 0, pad: true)
+            XCTAssertEqual(phone.inset, width * 0.107, accuracy: 0.01)
+            XCTAssertEqual(phone.text, narrow.text)
+            XCTAssertEqual(try XCTUnwrap(phone.rows(for: photo).first).height, phone.text / 1.5, accuracy: 0.01)
+            XCTAssertEqual(try XCTUnwrap(phone.rows(for: tall).first).height, phone.text * 1.55, accuracy: 0.01)
+            XCTAssertLessThanOrEqual(try XCTUnwrap(narrow.rows(for: photo).first).height * 1.5, narrow.text + 0.01)
+        }
+    }
+
+    @MainActor func testWindowsShareOneWriterAndObserverButKeepIndependentReaders() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let windows = LibraryWindows(lock: PrivacyLock(storage: TestCredentials()))
+        await windows.lock.start()
+        let a = UUID(), b = UUID()
+        windows.changePhase(a, to: .active, protectedData: true)
+        windows.changePhase(b, to: .active, protectedData: true)
+        async let first = windows.notebook(a, root: root, locate: false)
+        async let second = windows.notebook(b, root: root, locate: false)
+        let (writer, reader) = try await (first, second)
+        XCTAssertFalse(writer === reader)
+        XCTAssertTrue(writer.store === reader.store && writer.sync === reader.sync)
+        XCTAssertTrue(windows.lock.store === writer.store)
+        XCTAssertTrue(writer.claimSettings())
+        windows.lock.settingUp = true
+        XCTAssertFalse(reader.claimSettings())
+        reader.releaseSettings()
+        XCTAssertTrue(writer.ownsSettings && windows.lock.settingUp)
+        writer.releaseSettings()
+        XCTAssertTrue(reader.claimSettings())
+        reader.releaseSettings()
+        XCTAssertFalse(windows.lock.settingUp)
+        writer.setWindowActivity(active: true, limited: true)
+        XCTAssertTrue(writer.watchesSharedFolder && reader.sync.limited)
+        writer.setWindowActivity(active: true, limited: false)
+        reader.setWindowActivity(active: true, limited: false)
+        XCTAssertTrue(writer.watchesSharedFolder)
+        XCTAssertFalse(reader.watchesSharedFolder)
+        let day = WritingWindow().today
+        try await writer.start(day)
+        do { try await reader.start(day); XCTFail() } catch JournalFailure.busy {}
+        XCTAssertTrue(writer.writing)
+        XCTAssertFalse(reader.writing)
+        let note = Sample.note("窗外的雨", at: .now)
+        writer.replace([note])
+        await writer.flush()
+        for _ in 0..<100 where !reader.days.contains(day) { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(reader.days, [day])
+        try await reader.read(day)
+        writer.replace([Sample.note("雨停了", at: .now)])
+        XCTAssertEqual(reader.visible.first?.plainText, "窗外的雨")
+        try await writer.finish()
+        for _ in 0..<100 where reader.visible.first?.plainText != "雨停了" { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(reader.visible.first?.plainText, "雨停了")
+        let link = FolderLink(bookmark: Data([1]), name: "隔离目录")
+        try await writer.store.chooseSync(folderID: UUID().uuidString, link: link)
+        try await writer.start(day)
+        writer.replace([Sample.note("关窗前的一行", at: .now)])
+        windows.changePhase(a, to: .background, protectedData: true)
+        writer.setWindowActivity(active: false, limited: true)
+        XCTAssertFalse(windows.lock.concealed || windows.lock.inBackground)
+        XCTAssertTrue(reader.watchesSharedFolder && reader.sync.active && !reader.sync.limited)
+        // In low power mode a resumed pass reads the local bookmark only.
+        reader.setWindowActivity(active: true, limited: true)
+        guard reader.sync.limited else { return XCTFail("应仅从本地读取书签") }
+        XCTAssertNil(reader.sync.link)
+        windows.disconnect(a)
+        for _ in 0..<100 where reader.sync.link == nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(reader.sync.link, link)
+        try await reader.start(day)
+        XCTAssertTrue(reader.writing && reader.sync.active)
+        XCTAssertEqual(reader.visible.first?.plainText, "关窗前的一行")
+        windows.changePhase(b, to: .background, protectedData: true)
+        XCTAssertTrue(windows.lock.inBackground)
+    }
+
+    @MainActor func testLockedVisitAndReviewBelongToOneWindow() async throws {
+        let root = Sample.root(), url = root.appending(path: "Notebook")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gate = PrivacyLock(storage: TestCredentials())
+        let windows = LibraryWindows(lock: gate)
+        await gate.start()
+        let a = UUID(), b = UUID()
+        windows.changePhase(a, to: .active, protectedData: true)
+        windows.changePhase(b, to: .active, protectedData: true)
+        let card = try await gate.prepare(.firstSetup, password: "123456", kind: .sixDigits,
+                                          settings: .init(method: .password))
+        let setup = try XCTUnwrap(card)
+        try await gate.confirm(setup.groups[setup.challenge])
+        let left = try await windows.notebook(a, root: url, locate: false)
+        let right = try await windows.notebook(b, root: url, locate: false)
+        let prior = Date.now - 3 * 86400
+        let old = try await Sample.write(left.store, [Sample.note("原文", at: prior)], at: prior, mode: .seal)
+        try await left.load()
+        try await right.load()
+        try await left.read(old.day)
+        gate.lockNow()
+        XCTAssertTrue(gate.covered)
+        XCTAssertNil(left.skyHistory.access)
+        XCTAssertNil(right.skyHistory.access)
+        let key = try XCTUnwrap(gate.writingKey)
+        do { _ = try await windows.desk(a, root: url, key: key, locate: false); XCTFail() } catch is CancellationError {}
+        async let first = windows.desk(b, root: url, key: key, locate: false)
+        async let second = windows.desk(b, root: url, key: key, locate: false)
+        let (visit, duplicate) = try await (first, second)
+        XCTAssertTrue(visit === duplicate)
+        try await visit.start()
+        let day = try XCTUnwrap(visit.session?.day)
+        let fresh = Sample.note("刚写的风声", at: .now)
+        visit.replace([fresh])
+        gate.requestReview(.entry(day, passage: fresh.id))
+        try await gate.unlock(password: "123456")
+        XCTAssertEqual(gate.status, .open)
+        XCTAssertNil(gate.takeReview())
+        XCTAssertEqual(left.page, old)
+        XCTAssertEqual(right.visible.first?.id, fresh.id)
+        XCTAssertTrue(left.days.contains(day))
+        await visit.store.retireWriting()
+    }
+
+    @MainActor func testConflictRetainsVisibleInputUntilExplicitDismissal() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let windows = LibraryWindows(lock: PrivacyLock(storage: TestCredentials()))
+        await windows.lock.start()
+        let a = UUID(), b = UUID()
+        windows.changePhase(a, to: .active, protectedData: true)
+        windows.changePhase(b, to: .active, protectedData: true)
+        let old = try await windows.notebook(a, root: root, locate: false)
+        let book = try await windows.notebook(b, root: root, locate: false)
+        let day = WritingWindow().today
+        try await old.start(day)
+        let original = try XCTUnwrap(old.session)
+        let other = try JournalStore(folder: root)
+        let ticket = try await other.begin(day)
+        let saved = try await other.save([Sample.note("已存的一版", at: .now)], in: ticket, revision: 1, mode: .finish)
+        let unsaved = Sample.note("还可以复制的文字", at: .now)
+        old.replace([unsaved])
+        await old.flush()
+        XCTAssertTrue(old.writing && old.noticeAction != nil)
+        XCTAssertEqual(old.visible.first?.id, unsaved.id)
+        windows.disconnect(a)
+        do { try await book.start(day); XCTFail() } catch is CancellationError {}
+        XCTAssertFalse(old.writing)
+        XCTAssertEqual(book.session?.id, original.id)
+        XCTAssertEqual(book.visible.first?.id, unsaved.id)
+        let action = try XCTUnwrap(book.noticeAction)
+        book.notice = nil
+        action.run(book)
+        for _ in 0..<100 where book.busy { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(book.writing)
+        XCTAssertEqual(book.page, saved)
+        try await book.start(day)
+        XCTAssertEqual(book.session?.entry, saved)
+    }
+
     @MainActor func testReviewOfNewWritingOnASealedDayOpensTheNewPassage() async throws {
         let root = Sample.root(), url = root.appending(path: "Notebook")
         defer { try? FileManager.default.removeItem(at: root) }

@@ -96,7 +96,7 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
         if refresh {
             rich = !caption && next.block.hasFormatting
             view.returnKeyType = caption ? .done : .default
-            view.attributedText = JournalTypography.render(next.block, bodySize: next.bodySize)
+            view.attributedText = JournalTypography.render(next.block, bodySize: next.bodySize, scale: JournalTypography.pageScale)
             let end = view.textStorage.length
             selection = NSRange(location: end, length: 0)
             if next.editing {
@@ -104,7 +104,7 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
                 if caption {
                     view.typingAttributes = JournalTypography.captionAttributes(bodySize: next.bodySize)
                 } else {
-                    view.typingAttributes = end == 0 ? JournalTypography().writingAttributes
+                    view.typingAttributes = end == 0 ? JournalTypography().writingAttributes()
                         : view.textStorage.attributes(at: end - 1, effectiveRange: nil)
                 }
             }
@@ -222,6 +222,9 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
     }
 
     func apply(_ action: InkAction) {
+        // On a wide iPad the palette and the IME can both be visible.
+        // Commit the marked range before applying styles to the selection.
+        if SkyPlatform.largeScreen { settleComposition() }
         guard owner.block.kind == .text, let view, view.isEditable, owner.cursor.editor === self,
               selection.location <= view.textStorage.length,
               selection.length <= view.textStorage.length - selection.location else { return }
@@ -230,7 +233,7 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
         let style = JournalTypography.format(action, in: view.textStorage,
                                               selection: selection, style: owner.cursor.style)
         view.selectedRange = selection
-        view.typingAttributes = style.writingAttributes
+        view.typingAttributes = style.writingAttributes()
         owner.cursor.style = style
         rich = true
         commit(view)
@@ -267,7 +270,8 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
                 if let scroll = current as? UIScrollView, scroll.isScrollEnabled {
                     guard !scroll.isTracking, !scroll.isDecelerating else { return }
                     let caret = view.convert(view.caretRect(for: end), to: scroll)
-                    scroll.scrollRectToVisible(caret.insetBy(dx: 0, dy: -22), animated: false)
+                    let beside = SkyPlatform.largeScreen && PaperMeasure.toolsFit(in: scroll.bounds.size)
+                    scroll.scrollRectToVisible(caret.insetBy(dx: 0, dy: beside ? -34 : -22), animated: false)
                     return
                 }
                 ancestor = current.superview
@@ -393,6 +397,10 @@ struct InkEditor: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
+        if SkyPlatform.largeScreen {
+            let keyboard: UIKeyboardAppearance = context.environment.colorScheme == .dark ? .dark : .light
+            if view.keyboardAppearance != keyboard { view.keyboardAppearance = keyboard }
+        }
         context.coordinator.update(self, view: view)
     }
 

@@ -427,8 +427,10 @@ final class ReaderTurnTests: XCTestCase {
         }
         XCTAssertEqual(book.page?.day, current.day)
         XCTAssertNil(turn.incoming)
-        XCTAssertEqual(book.notice, JournalFailure.unavailableMedia.localizedDescription)
+        XCTAssertTrue(book.notice?.contains(next.day.description) == true)
+        XCTAssertEqual(book.noticeAction?.title, "只读文字")
         book.notice = nil
+        XCTAssertNil(book.noticeAction)
 
         turn.begin(book, day: current.day, width: 400)
         turn.move(180)
@@ -441,5 +443,79 @@ final class ReaderTurnTests: XCTestCase {
         try await waitUntil { !turn.engaged }
         XCTAssertEqual(book.page?.day, next.day)
         XCTAssertTrue(book.firstScreen === ready)
+    }
+
+    func testTextReadingProtectsBothPagesAndLeavesRetryAndEditorIndependent() async throws {
+        let root = Sample.root()
+        defer { DiaryImages.purgeAll(); try? FileManager.default.removeItem(at: root) }
+        let key = SymmetricKey(size: .bits256)
+        let store = try JournalStore(folder: root, access: VaultSession(key))
+        let now = Date(), day = Day(now)
+        let file = MediaFile(name: "原图.png", width: 120, height: 90)
+        let picture = DiaryBlock(kind: .photo, text: "图注还在", assets: [file])
+        var note = Sample.note("看得到的正文", at: now)
+        note.blocks[0].styles = [TextRun(start: 0, length: 1, bold: true)]
+        note.blocks.append(picture)
+        let ticket = try await store.begin(day)
+        let original = try await store.save([note], in: ticket, revision: 1, mode: .finish)
+        let other = Day(now - 4 * 86400)
+        var additional = JournalEntry(day: other, passages: [Sample.note("原页")])
+        additional.seal(at: now - 5)
+        additional.late = [note]
+        try JournalDatabase(folder: root, key: key).put(additional)
+        let book = Notebook(store: store, locate: false)
+        book.pausePredictions(true)
+        try await book.load()
+        try await book.read(other)
+        func choice(_ target: Day, late: Bool = false) async throws -> Notebook.NoticeAction {
+            book.requestRead(target, late: late)
+            try await waitUntil { book.noticeAction != nil }
+            return try XCTUnwrap(book.noticeAction)
+        }
+        let stale = try await choice(day)
+        store.media.session.lock()
+        book.pausePredictions(true)
+        XCTAssertNil(book.notice)
+        XCTAssertNil(book.noticeAction)
+        store.media.session.activate(key)
+        stale.run(book)
+        await Task.yield()
+        XCTAssertNil(book.textReading)
+        let oldGeneration = try await choice(day)
+        try await book.refresh()
+        XCTAssertNil(book.notice)
+        XCTAssertNil(book.noticeAction)
+        oldGeneration.run(book)
+        await Task.yield()
+        XCTAssertNil(book.textReading)
+        for target in [day, other] {
+            let action = try await choice(target, late: target == other)
+            book.notice = nil
+            action.run(book)
+            try await waitUntil { book.page?.day == target && book.textReading != nil }
+            XCTAssertEqual(book.showingLate, target == other)
+            XCTAssertFalse(book.editable)
+            XCTAssertFalse(book.writing)
+            XCTAssertNil(book.firstScreen)
+            XCTAssertNil(book.readingLayouts[target])
+            XCTAssertEqual(book.visible.first?.blocks.first, note.blocks.first)
+            XCTAssertEqual(book.visible.first?.blocks.last?.text, "〔照片〕\n图注还在")
+            XCTAssertEqual(book.visible.first?.media, [])
+            XCTAssertEqual(book.page, target == day ? original : additional)
+            let stored = try await store.entry(target)
+            XCTAssertEqual(stored, book.page)
+        }
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 120, height: 90)).pngData { _ in }
+        try store.media.save(png, as: file)
+        try await book.read(other, late: true)
+        XCTAssertNil(book.textReading)
+        XCTAssertNotNil(book.firstScreen)
+        XCTAssertEqual(book.visible, additional.late)
+        try await book.read(day)
+        XCTAssertTrue(book.editable)
+        try await book.start(day)
+        XCTAssertEqual(book.passages.first?.media, [file])
+        try await book.finish()
+        XCTAssertEqual(book.page, original)
     }
 }

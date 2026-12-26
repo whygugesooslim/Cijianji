@@ -2,7 +2,7 @@ import SwiftUI
 
 /// One position per scene. Both river finishes occupy the same position.
 enum ThemeArc {
-    static let themes: [SkyTheme] = [.whiteNebula, .mist, .nebula, .fragments, .galaxy, .cloudDream]
+    static let themes = ThemePreferences.themes
 
     static func index(_ theme: SkyTheme) -> Int {
         themes.firstIndex(of: theme.isRiver ? .mist : theme) ?? 0
@@ -70,11 +70,24 @@ struct SceneArt {
         guard let url, let image = UIImage(contentsOfFile: url.path) else { return UIImage() }
         return image.preparingForDisplay() ?? image
     }
+    struct FirstLight: Sendable {
+        let seed: UInt64
+        let center, scroll: CGFloat
+        let aim: SkyAim?
+        var offset: CGFloat { scroll - center }
+    }
+
     // A JPEG already in ImageIO cannot be interrupted. Queue only one decode
     // at a time, checking for a superseded target before allocating its pixels.
     static let decoder = Decoder()
     actor Decoder {
-        func portrait(_ index: Int) -> UIImage? {
+        func portrait(_ index: Int, firstLight: FirstLight?) -> UIImage? {
+            if index == 0, let firstLight {
+                guard !Task.isCancelled,
+                      let field = SkyTexture.window(.whiteNebula, seed: firstLight.seed, at: firstLight.center,
+                                                    replacing: nil, progress: nil, largeScreen: true) else { return nil }
+                return UIImage(cgImage: field.image)
+            }
             guard !Task.isCancelled, let url = SceneArt.all[index].still,
                   let image = UIImage(contentsOfFile: url.path), !Task.isCancelled else { return nil }
             let prepared = image.preparingForDisplay() ?? image
@@ -118,16 +131,43 @@ final class ScenePortraits {
     }
 
     private(set) var images: [Int: UIImage] = [:]
+    let firstLight: SceneArt.FirstLight?
+    @ObservationIgnored private(set) var firstLightOffset: CGFloat = 0
     @ObservationIgnored private var last: Frame?
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var pending: (index: Int, task: Task<UIImage?, Never>)?
+
+    init(sky: SkyArt? = nil, at position: CGFloat = 0, timeline: SkyTimeline? = nil) {
+        guard let sky, sky.theme == .whiteNebula, let timeline else { firstLight = nil; return }
+        let field = sky.field
+        let aim = SkyAim(timeline: timeline, at: position) { sky.landing($0, in: timeline).x }
+        let crop = SceneArt.FirstLight(seed: sky.seed, center: field.center,
+                                       scroll: field.bounded(position - timeline.fieldOrigin), aim: aim)
+        firstLight = crop
+        firstLightOffset = crop.offset
+        images[0] = UIImage(cgImage: field.image)
+    }
+
+    func firstLightShift(in projection: SkyProjection) -> CGPoint {
+        let x = firstLight?.aim?.offset(in: projection, for: .whiteNebula) ?? 0
+        return projection.vector(x: -x, y: firstLightOffset)
+    }
 
     // A fast tap or an arc crossing can change the window before its first
     // portrait finishes. Hand that exact decode to the next request.
     private func load(_ index: Int) async -> UIImage? {
         if let pending, pending.index == index { return await pending.task.value }
         pending?.task.cancel()
-        let task = Task { await SceneArt.decoder.portrait(index) }
+        let task = Task { () -> UIImage? in
+            if index == 0, SkyPlatform.largeScreen, firstLight == nil {
+                guard let sky = await SkyCache.load(.whiteNebula), !Task.isCancelled else { return nil }
+                // The current window can start above the centre if another
+                // scene has scrolled. Keep the image and its origin together.
+                firstLightOffset = sky.field.start + sky.field.length / 2 - 0.5
+                return UIImage(cgImage: sky.field.image)
+            }
+            return await SceneArt.decoder.portrait(index, firstLight: firstLight)
+        }
         pending = (index, task)
         let image = await task.value
         if pending?.task == task { pending = nil }

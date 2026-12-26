@@ -85,9 +85,11 @@ final class ComposerTests: XCTestCase {
             delegate.update(editor, view: view)
             for index in [0, 3] {
                 let attrs = view.textStorage.attributes(at: index, effectiveRange: nil)
-                XCTAssertEqual(try XCTUnwrap(attrs[.font] as? UIFont).pointSize, limit, accuracy: 0.01)
+                let displayed = limit * (UIDevice.current.userInterfaceIdiom == .pad ? 20 / 16.5 : 1)
+                XCTAssertEqual(try XCTUnwrap(attrs[.font] as? UIFont).pointSize, displayed, accuracy: 0.01)
                 XCTAssertEqual(try XCTUnwrap(attrs[.paragraphStyle] as? NSParagraphStyle).firstLineHeadIndent,
-                               limit * 2, accuracy: 0.01)
+                               displayed * 2, accuracy: 0.01)
+                XCTAssertEqual(JournalTypography(attrs).size, limit)
             }
         }
     }
@@ -227,7 +229,7 @@ final class ComposerTests: XCTestCase {
     }
 
     @MainActor func testLiningFiguresWhenTypingAndReopeningMixedText() throws {
-        let original = try XCTUnwrap(JournalTypography().attributes[.font] as? UIFont)
+        let original = try XCTUnwrap(JournalTypography().writingAttributes()[.font] as? UIFont)
         let editor = InkEditor(block: DiaryBlock(), passageID: UUID(), editing: true,
                                requested: false, cursor: InkCursor()) { _, _ in }
         let coordinator = editor.makeCoordinator()
@@ -700,6 +702,50 @@ final class ComposerTests: XCTestCase {
         return clip
     }
 
+    func testLocalAACIntegrityPersistsAcrossRelaunchAndProtectsBackupAndOriginalExport() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let recording = try aacFixture(in: store.media, silent: true)
+        var note = Sample.note("录音旁的字")
+        note.blocks.append(DiaryBlock(kind: .audio, assets: [recording]))
+        let day = try await Sample.write(store, [note]).day
+        let url = store.media.url(for: recording)
+        let bytes = try Data(contentsOf: url)
+        let archive = try await store.backup(password: "录音")
+        defer { archive.discard() }
+        let reopened = try JournalStore(folder: root)
+        var replaced = bytes
+        replaced[replaced.count - 1] ^= 1
+        for broken in [Data(bytes.prefix(128)), replaced] {
+            try broken.write(to: url)
+            let check = try await reopened.checkLibrary()
+            XCTAssertEqual(check, LibraryCheck(days: 1, originals: 1, unreadable: 1, firstIssue: day))
+            do {
+                let invalid = try await reopened.backup(password: "录音")
+                invalid.discard()
+                XCTFail("不能把已损坏的原件写进新备份")
+            } catch let error as BackupSourceIssue { XCTAssertEqual(error, .original(day)) }
+            do {
+                let invalid = try await reopened.export(.originals, days: [day])
+                invalid.discard()
+                XCTFail("原件导出也要核对已有摘要")
+            } catch JournalFailure.invalid {}
+            let kept = try await reopened.restore(archive.file, password: "录音", repairOnly: true)
+            XCTAssertEqual(kept.repaired, 0)
+            XCTAssertEqual(try Data(contentsOf: url), broken)
+        }
+        let text = try await reopened.export(.text, days: [day])
+        defer { text.discard() }
+        XCTAssertTrue(try String(contentsOf: text.file, encoding: .utf8).contains("录音旁的字"))
+        try FileManager.default.removeItem(at: url)
+        let restored = try await reopened.restore(archive.file, password: "录音", repairOnly: true)
+        XCTAssertEqual(restored.repaired, 1)
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        let sound = try AVAudioFile(forReading: url)
+        XCTAssertEqual(Double(sound.length) / sound.fileFormat.sampleRate, recording.duration, accuracy: 0.1)
+    }
+
     func testUnfinishedContainerDoesNotTrapWritingOrBlockMaintenance() async throws {
         let root = Sample.root()
         let fm = FileManager.default
@@ -1125,6 +1171,16 @@ final class ComposerTests: XCTestCase {
         for index in [0, 7] {
             let paragraph = page.attribute(.paragraphStyle, at: index, effectiveRange: nil) as? NSParagraphStyle
             XCTAssertEqual(paragraph?.firstLineHeadIndent, InkParagraph.body.size * 2)
+        }
+        if SkyPlatform.largeScreen {
+            // The margin palette stays usable with a candidate underlined.
+            view.setMarkedText("明", selectedRange: NSRange(location: 1, length: 0))
+            XCTAssertNotNil(view.markedTextRange)
+            delegate.apply(.bold)
+            XCTAssertNil(view.markedTextRange)
+            XCTAssertEqual(saved.last?.text, expected + "明")
+            XCTAssertTrue(saved.last?.styles?.last?.bold == true)
+            XCTAssertEqual(view.selectedRange, NSRange(location: (expected as NSString).length + 1, length: 0))
         }
     }
 
@@ -1701,6 +1757,12 @@ final class ComposerTests: XCTestCase {
         let visible = DiaryComposer.mediaTargets(in: book.visible, width: 440, viewportHeight: 850,
                                                   scale: 3, yRange: 0...850)
         XCTAssertEqual(visible.count, 2)
+        XCTAssertLessThanOrEqual(DiaryImages.cachedBytes, 12 << 20)
+        // Smaller iPad picture rows can both fit in the LRU. A full-size
+        // preview from another page forces eviction on both platforms.
+        let next = try XCTUnwrap(passages.last?.blocks.first?.assets.first)
+        DiaryImages.trim(keeping: [next.id])
+        _ = try await DiaryImages.load(next, in: store.media, pixels: 1650)
         XCTAssertLessThanOrEqual(DiaryImages.cachedBytes, 12 << 20)
         // At least one portrait has left the LRU. Both must still be ready
         // before the first geometry callback, even after the cache is trimmed.

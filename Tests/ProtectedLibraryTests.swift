@@ -106,6 +106,7 @@ final class ProtectedLibraryTests: XCTestCase {
         note.blocks.append(DiaryBlock(kind: .photo, text: "半池波光", assets: [photo]))
         try store.media.save(bytes, as: photo)
         let page = try await Sample.write(store, [note], mode: .seal)
+        let proof = try store.media.proof(photo.fileName)
         try await store.chooseSync(folderID: "test-only", link: FolderLink(bookmark: Data([3]), name: "授权目录"))
         let sync = try await store.agreement()
         let file = root.appending(path: "Journal.sqlite")
@@ -164,6 +165,7 @@ final class ProtectedLibraryTests: XCTestCase {
         XCTAssertEqual(value, page)
         XCTAssertEqual(agreement, sync)
         XCTAssertEqual(try Data(contentsOf: restored.media.url(for: photo)), bytes)
+        XCTAssertEqual(try JournalDatabase(folder: root).originalProof(photo.fileName), proof)
         XCTAssertFalse(FileManager.default.fileExists(atPath: LibraryProtection.workArea(root).path))
     }
 

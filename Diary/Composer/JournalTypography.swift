@@ -36,14 +36,14 @@ enum JournalFace: String, CaseIterable {
         }
     }
 
-    func font(_ size: CGFloat) -> UIFont {
+    func font(_ size: CGFloat) -> InkFont {
         switch self {
         case .original:
-            UIFont(name: "STSongti-SC-Regular", size: size)
-                ?? UIFont(name: "Georgia", size: size) ?? .systemFont(ofSize: size)
-        case .kai: UIFont(name: Self.kaiName, size: size) ?? .systemFont(ofSize: size)
-        case .song: UIFont(name: Self.songName, size: size) ?? .systemFont(ofSize: size)
-        case .light: UIFont(name: "PingFangSC-Light", size: size) ?? .systemFont(ofSize: size, weight: .light)
+            InkFont(name: "STSongti-SC-Regular", size: size)
+                ?? InkFont(name: "Georgia", size: size) ?? .systemFont(ofSize: size)
+        case .kai: InkFont(name: Self.kaiName, size: size) ?? .systemFont(ofSize: size)
+        case .song: InkFont(name: Self.songName, size: size) ?? .systemFont(ofSize: size)
+        case .light: InkFont(name: "PingFangSC-Light", size: size) ?? .systemFont(ofSize: size, weight: .light)
         }
     }
 }
@@ -61,7 +61,7 @@ extension InkTone: Identifiable {
         }
     }
 
-    private static let palette: [Self: UIColor] = [
+    private static let palette: [Self: InkColor] = [
         .ivory: WritingInk.pair(0x302e2a, 0.93, 0.92, 0.89),
         .gold: WritingInk.pair(0x825620, 0.92, 0.77, 0.55),
         .mist: WritingInk.pair(0x365e80, 0.71, 0.84, 0.94),
@@ -69,11 +69,11 @@ extension InkTone: Identifiable {
         .apricot: WritingInk.pair(0x984d3a, 0.90, 0.67, 0.60),
         .silver: WritingInk.pair(0x646269, 0.67, 0.66, 0.67)
     ]
-    var color: UIColor { Self.palette[self]! }
+    var color: InkColor { Self.palette[self]! }
 
     // Existing RTF, transparent drawings and the print palette share the original inks.
-    var storedColor: UIColor {
-        color.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark))
+    var storedColor: InkColor {
+        InkPlatform.resolved(color, dark: true)
     }
 }
 
@@ -118,6 +118,7 @@ enum InkAction {
 @MainActor
 struct JournalTypography: Hashable {
     typealias Attributes = [NSAttributedString.Key: Any]
+    static let pageScale: CGFloat = SkyPlatform.largeScreen ? 20 / InkParagraph.body.size : 1
 
     var paragraph: InkParagraph = .body
     var indented = true
@@ -135,15 +136,27 @@ struct JournalTypography: Hashable {
     private static let styleKey = NSAttributedString.Key("DiaryStyle")
     private static let headingKey = NSAttributedString.Key("DiaryHeading")
 
-    init(_ attributes: Attributes) {
+    private static func paragraphSpacing(_ scale: CGFloat) -> CGFloat { 0.68 * InkParagraph.body.size * scale }
+
+    init(_ attributes: Attributes, legacy: Bool = false) {
         if let style = attributes[Self.styleKey] as? Self {
             self = style
             return
         }
-        // Untagged pasted text and old RTF have only presentation attributes.
-        let font = attributes[.font] as? UIFont
+        // A committed IME candidate can lose the private style key. Only
+        // undo page magnification on our own typeset runs. Imported RTF and
+        // ordinary external fonts still express their original point sizes.
+        let font = attributes[.font] as? InkFont
         if let font {
-            size = min(30, max(12, font.pointSize))
+            var points = font.pointSize
+            if !legacy, Self.pageScale != 1,
+               let layout = attributes[.paragraphStyle] as? NSParagraphStyle,
+               layout.paragraphSpacing == Self.paragraphSpacing(Self.pageScale),
+               layout.minimumLineHeight > 0,
+               font.familyName == "Palatino" || font.familyName == JournalFace.current.font(points).familyName {
+                points /= Self.pageScale
+            }
+            size = min(30, max(12, points))
             let traits = font.fontDescriptor.symbolicTraits
             bold = traits.contains(.traitBold) || (attributes[.strokeWidth] as? NSNumber)?.doubleValue ?? 0 < 0
             italic = traits.contains(.traitItalic) || (attributes[.obliqueness] as? NSNumber)?.doubleValue ?? 0 > 0
@@ -157,8 +170,8 @@ struct JournalTypography: Hashable {
         }
         underlined = (attributes[.underlineStyle] as? NSNumber)?.intValue ?? 0 != 0
         struck = (attributes[.strikethroughStyle] as? NSNumber)?.intValue ?? 0 != 0
-        if let color = attributes[.foregroundColor] as? UIColor {
-            let source = Self.rgb(color)
+        if let color = attributes[.foregroundColor] as? InkColor {
+            let source = InkPlatform.rgb(color)
             tone = Self.samples.min(by: { a, b in
                 let lhs = a.1 - source, rhs = b.1 - source
                 return (lhs * lhs).sum() < (rhs * rhs).sum()
@@ -168,14 +181,8 @@ struct JournalTypography: Hashable {
 
     // TextKit may return the dynamic colour or either resolved appearance.
     private static let samples = InkTone.allCases.flatMap { tone in
-        let light = tone.color.resolvedColor(with: UITraitCollection(userInterfaceStyle: .light))
-        return [(tone, rgb(tone.storedColor)), (tone, rgb(light))]
-    }
-
-    private static func rgb(_ color: UIColor) -> SIMD3<Double> {
-        var red = CGFloat.zero, green = CGFloat.zero, blue = CGFloat.zero
-        color.getRed(&red, green: &green, blue: &blue, alpha: nil)
-        return SIMD3(Double(red), Double(green), Double(blue))
+        let light = InkPlatform.resolved(tone.color, dark: false)
+        return [(tone, InkPlatform.rgb(tone.storedColor)), (tone, InkPlatform.rgb(light))]
     }
 
     private static let numberFace = "Palatino-Roman"
@@ -184,7 +191,7 @@ struct JournalTypography: Hashable {
     // a digit can inherit its font. Keep the authored style in either case.
     static func alignFigures(in storage: NSTextStorage, range: NSRange) {
         storage.enumerateAttributes(in: range, options: .longestEffectiveRangeNotRequired) { attrs, run, _ in
-            guard let current = attrs[.font] as? UIFont else { return }
+            guard let current = attrs[.font] as? InkFont else { return }
             let inherited = current.familyName == "Palatino"
             if run.length == 1 {
                 let digit = (48...57).contains(storage.mutableString.character(at: run.location))
@@ -194,7 +201,7 @@ struct JournalTypography: Hashable {
             let changes = part.ranges(of: inherited ? /[^0-9]+/ : /[0-9]+/)
             guard !changes.isEmpty else { return }
             let size = current.pointSize
-            let base = inherited ? JournalFace.current.font(size) : UIFont(name: numberFace, size: size) ?? .systemFont(ofSize: size)
+            let base = inherited ? JournalFace.current.font(size) : InkFont(name: numberFace, size: size) ?? .systemFont(ofSize: size)
             let replacement = Self(attrs).fontAttributes(base)
             for change in changes {
                 var span = NSRange(change, in: part)
@@ -217,28 +224,23 @@ struct JournalTypography: Hashable {
         return value
     }
 
-    private static func styled(_ base: UIFont, traits: UIFontDescriptor.SymbolicTraits) -> UIFont {
-        guard !traits.isEmpty, let descriptor = base.fontDescriptor.withSymbolicTraits(traits) else { return base }
-        return UIFont(descriptor: descriptor, size: base.pointSize)
-    }
-
-    private var traits: UIFontDescriptor.SymbolicTraits {
-        var value: UIFontDescriptor.SymbolicTraits = []
+    private var traits: InkTraits {
+        var value: InkTraits = []
         if bold { value.insert(.traitBold) }
         if italic { value.insert(.traitItalic) }
         return value
     }
 
-    private func fontAttributes(_ base: UIFont) -> Attributes {
-        let font = Self.styled(base, traits: traits)
+    private func fontAttributes(_ base: InkFont) -> Attributes {
+        let font = InkPlatform.styled(base, traits: traits)
         var result: Attributes = [.font: font]
         if bold && !font.fontDescriptor.symbolicTraits.contains(.traitBold) { result[.strokeWidth] = -2.5 }
         if italic && !font.fontDescriptor.symbolicTraits.contains(.traitItalic) { result[.obliqueness] = 0.21 }
         return result
     }
 
-    static func captionAttributes(bodySize: CGFloat) -> Attributes {
-        let size = max(12, bodySize - 2.5)
+    static func captionAttributes(bodySize: CGFloat, scale: CGFloat = pageScale) -> Attributes {
+        let size = max(12, bodySize * scale - (scale > 1 ? 4 : 2.5))
         let style = NSMutableParagraphStyle()
         style.alignment = .center
         style.minimumLineHeight = size * 1.45
@@ -247,12 +249,15 @@ struct JournalTypography: Hashable {
                 .foregroundColor: InkTone.ivory.color.withAlphaComponent(0.70)]
     }
 
-    var attributes: Attributes {
+    var attributes: Attributes { attributes(scale: 1) }
+
+    private func attributes(scale: CGFloat) -> Attributes {
+        let size = self.size * scale
         let style = NSMutableParagraphStyle()
         style.firstLineHeadIndent = paragraph == .body && indented ? 2 * size : 0
         style.alignment = paragraph == .body ? .justified : .natural
-        style.minimumLineHeight = size * (paragraph == .body ? 1.90 : 1.56)
-        style.paragraphSpacing = 0.68 * InkParagraph.body.size
+        style.minimumLineHeight = size * (paragraph == .body ? (scale > 1 ? 1.78 : 1.90) : 1.56)
+        style.paragraphSpacing = Self.paragraphSpacing(scale)
         style.lineBreakMode = .byWordWrapping
         if paragraph == .body, size > 18 { style.lineBreakStrategy = .pushOut }
 
@@ -265,8 +270,10 @@ struct JournalTypography: Hashable {
         return result
     }
 
-    var writingAttributes: Attributes {
-        var result = attributes
+    // TextKit receives the page size. The style tag remains in authored
+    // points even across typing, formatting, splitting and joining blocks.
+    func writingAttributes(scale: CGFloat = Self.pageScale) -> Attributes {
+        var result = attributes(scale: scale)
         result[Self.styleKey] = self
         return result
     }
@@ -286,15 +293,11 @@ struct JournalTypography: Hashable {
         }
     }
 
-    // The diary owns screen and print scaling. Match the source and target
-    // so UIKit reads the stored points even for RTF written on a Mac.
     nonisolated static func legacyText(_ block: DiaryBlock) -> NSAttributedString? {
-        let scale = NSTextScalingType.standard.rawValue
         // Same import budget as the portable reader. Keep oversized originals intact.
         guard block.styles == nil, let data = block.legacyRTF, data.count <= 4 * 1024 * 1024,
               let rich = try? NSAttributedString(data: data,
-                    options: [.documentType: NSAttributedString.DocumentType.rtf,
-                              .sourceTextScaling: scale, .targetTextScaling: scale], documentAttributes: nil),
+                    options: InkPlatform.rtf, documentAttributes: nil),
               rich.string.utf16.elementsEqual(block.text.utf16) else { return nil }
         return rich
     }
@@ -310,20 +313,22 @@ struct JournalTypography: Hashable {
             for run in runs { include(run.authoredSize) }
         } else if let rich = legacyText(block) {
             rich.enumerateAttribute(.font, in: NSRange(location: 0, length: rich.length)) { value, _, _ in
-                include((value as? UIFont)?.pointSize)
+                include((value as? InkFont)?.pointSize)
             }
         }
         return limit
     }
 
-    static func render(_ block: DiaryBlock, bodySize: CGFloat = InkParagraph.body.size) -> NSAttributedString {
+    static func render(_ block: DiaryBlock, bodySize: CGFloat = InkParagraph.body.size,
+                       scale: CGFloat = 1) -> NSAttributedString {
         if block.supportsCaption {
-            return NSAttributedString(string: block.text, attributes: captionAttributes(bodySize: bodySize))
+            return NSAttributedString(string: block.text, attributes: captionAttributes(bodySize: bodySize, scale: scale))
         }
         var body = Self()
         body.size = bodySize
-        guard block.hasFormatting else { return NSAttributedString(string: block.text, attributes: body.writingAttributes) }
-        let result = NSMutableAttributedString(string: block.text, attributes: body.writingAttributes)
+        let ink = body.writingAttributes(scale: scale)
+        guard block.hasFormatting else { return NSAttributedString(string: block.text, attributes: ink) }
+        let result = NSMutableAttributedString(string: block.text, attributes: ink)
         if let runs = block.validStyles {
             for run in runs {
                 var style = body
@@ -335,13 +340,13 @@ struct JournalTypography: Hashable {
                 style.italic = run.italic == true
                 style.underlined = run.underline == true
                 style.struck = run.strike == true
-                result.setAttributes(style.writingAttributes, range: NSRange(location: run.start, length: run.length))
+                result.setAttributes(style.writingAttributes(scale: scale), range: NSRange(location: run.start, length: run.length))
             }
         } else if let rich = legacyText(block) {
             rich.enumerateAttributes(in: NSRange(location: 0, length: rich.length)) { attrs, range, _ in
-                var run = Self(attrs)
+                var run = Self(attrs, legacy: true)
                 if run.paragraph == .body, run.size == InkParagraph.storedBodySize { run.size = bodySize }
-                result.setAttributes(run.writingAttributes, range: range)
+                result.setAttributes(run.writingAttributes(scale: scale), range: range)
             }
         }
         return result
@@ -427,7 +432,7 @@ struct JournalTypography: Hashable {
             enumerateStyles(in: rich, range: target) { original, range in
                 var run = original
                 run.apply(action, reference: style)
-                rich.setAttributes(run.writingAttributes, range: range)
+                rich.setAttributes(run.writingAttributes(), range: range)
             }
             rich.endEditing()
         }
@@ -451,7 +456,7 @@ private struct InkButton: View {
         .accessibilityLabel(name)
         .accessibilityIdentifier("format." + symbol)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .foregroundStyle(selected ? Color(uiColor: InkTone.gold.color) : Color.primary.opacity(0.72))
+        .foregroundStyle(selected ? Color(InkTone.gold.color) : Color.primary.opacity(0.72))
     }
 }
 
@@ -465,7 +470,7 @@ struct InkColorPicker: View {
             ForEach(InkTone.allCases) { tone in
                 Button { change(tone) } label: {
                     Circle()
-                        .fill(Color(uiColor: drawing ? tone.storedColor : tone.color))
+                        .fill(Color(drawing ? tone.storedColor : tone.color))
                         .colorMultiply(drawing ? WritingInk.strokes : .white)
                         .frame(width: 18, height: 18)
                         .padding(4)

@@ -42,6 +42,13 @@
     <key>NSMicrophoneUsageDescription</key><string>录制并保存你放进日记的声音。</string>
     <key>NSPhotoLibraryUsageDescription</key><string>将你选择的照片原件保存到日记。</string>
     <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+    <key>UISupportedInterfaceOrientations~ipad</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationPortraitUpsideDown</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
     <key>UTExportedTypeDeclarations</key>
     <array>
         <dict>

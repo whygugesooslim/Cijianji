@@ -9,9 +9,10 @@ final class WaterLight: @unchecked Sendable {
         var projection: SIMD4<Float>  // centre, scale, offset along the bed
         var light: SIMD4<Float>       // clock, glass, reciprocal surface width and height
         var window: SIMD4<Float>      // local top, inverse width and height, seeded wave phase
+        var basis = SIMD4<Float>(1, 0, 0, 1)
     }
 
-    #if os(iOS)
+    #if !DIARY_BAKE
     /// Apply additive highlights to the pearl texture.
     /// Keeping the alpha outline avoids whitening a rectangle of water.
     static func sunlit(_ pearls: [CGImage]) -> [CGImage] {
@@ -37,7 +38,7 @@ final class WaterLight: @unchecked Sendable {
     private let queue: MTLCommandQueue
     private let waves: MTLTexture
     private let prism: MTLTexture
-    #if os(iOS)
+    #if !DIARY_BAKE
     var cost: Int { waves.skyBytes + prism.skyBytes }
     private static let program = SkyProgram<(MTLRenderPipelineState, MTLRenderPipelineState)>()
     #endif
@@ -47,8 +48,8 @@ final class WaterLight: @unchecked Sendable {
     private enum Failure: Error { case device, texture }
 
     private static func compile(_ gpu: MTLDevice) throws -> (MTLRenderPipelineState, MTLRenderPipelineState) {
-        #if os(macOS)
-        // Only the build-time renderer makes a six-second loop. On iPhone
+        #if DIARY_BAKE
+        // Only the build-time renderer makes a six-second loop. In the app
         // the live river continues with absolute time and the user's seed.
         let source = "#define ARC_LOOP 1\n" + Self.source
         #else
@@ -71,7 +72,7 @@ final class WaterLight: @unchecked Sendable {
         }
         device = gpu
         queue = commands
-        #if os(macOS)
+        #if DIARY_BAKE
         (surface, finish) = try Self.compile(gpu)
         var cuts = [UInt8](repeating: 0, count: 1728 * 4608 * 4)
         arc_prism(&cuts)
@@ -153,7 +154,7 @@ private extension WaterLight {
     #include <metal_stdlib>
     using namespace metal;
 
-    struct Scene { float4 projection, light, window; };
+    struct Scene { float4 projection, light, window, basis; };
     struct Screen { float4 position [[position]]; float2 uv; };
 
     vertex Screen screenVertex(uint vertexID [[vertex_id]]) {
@@ -173,7 +174,8 @@ private extension WaterLight {
     fragment float4 water(Screen pixel [[stage_in]], constant Scene &s [[buffer(0)]],
                           texture2d<float> bed [[texture(0)]], texture2d<float> wind [[texture(1)]],
                           texture2d<float> prism [[texture(2)]]) {
-        float2 at = (pixel.uv - .5*s.light.zw - s.projection.xy) / s.projection.z + .5;
+        float2 delta = (pixel.uv - .5*s.light.zw - s.projection.xy) / s.projection.z;
+        float2 at = float2(dot(delta,s.basis.xy),dot(delta,s.basis.zw)) + .5;
         float u = at.x, v = at.y - s.projection.w, t = s.light.x;
         // Keep the original perspective on the opening stretch. Extend its
         // tangent outside that range so deep scrolling never stretches a wave.

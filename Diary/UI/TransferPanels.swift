@@ -265,8 +265,9 @@ struct SyncFolderButton: View {
         .background {
             if !measuring {
                 FilePicker(request: $request, phase: $phase, anticipatedType: .folder) { url in
+                    guard book.ownsSettings else { return }
                     if archiving { tidy(archive: url) }
-                    else { Task { await sync.select(url) } }
+                    else { Task { if book.ownsSettings { await sync.select(url) } } }
                 }
                 .frame(width: 0, height: 0)
             }
@@ -412,7 +413,7 @@ struct BackupPanel: View {
     }
 
     private var hint: String {
-        if repaired != nil { return "仅补回本机缺失且日记内容一致的附件。已有原件和日记保持原样。" }
+        if repaired != nil { return "仅补回本机仍引用且能核对一致的缺失附件。已有原件、日记和封存记录保持原样。" }
         if mode == .restore { return "仅补入空缺的日期。有差异时保留本机原文。" }
         if mode == .verify { return "核对整份备份中的日记和附件，不写入本机日记库。" }
         if showingCard { return "只展示这一次。请另行保存，换机恢复和重设日记密码都用它。" }
@@ -427,7 +428,7 @@ struct BackupPanel: View {
                 GlassSegments(name: "备份方式", options: Mode.allCases, selected: mode,
                               title: \.rawValue) { value in
                     guard value != mode else { return }
-                    endEditing()
+                    book.endEditing()
                     clear()
                     mode = value
                 }
@@ -474,11 +475,11 @@ struct BackupPanel: View {
                                    anticipatedType: writing ? (book.days.isEmpty ? nil : .folder) : backupType,
                                    didOpen: { transfer(from: $0) },
                                    adopt: adoption.map { id in { adopt(id) } }))
-        .onAppear { if !measuring { lock.settingUp = true } }
+        .onAppear { if !measuring, book.ownsSettings { lock.settingUp = true } }
         .onChange(of: lock.revision) { cancel(); clear() }
         .onDisappear {
             guard !measuring else { return }
-            lock.settingUp = false
+            if book.ownsSettings { lock.settingUp = false }
             if request == nil { cancel(); clear() }
         }
     }
@@ -517,17 +518,13 @@ struct BackupPanel: View {
         adoption = nil
     }
 
-    private func endEditing() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-    }
-
     private func cancel() {
         progress.cancel()
         operation?.cancel()
     }
 
     private func generate(replacing: Bool = false) {
-        endEditing()
+        book.endEditing()
         clear()
         replacingKey = replacing
         card = RecoveryCard(RecoveryCode())
@@ -536,7 +533,7 @@ struct BackupPanel: View {
     private func proceed() {
         guard request == nil else { return }
         if busy { cancel(); return }
-        endEditing()
+        book.endEditing()
         if !writing { request = .open(backupType) }
         else if creating && card == nil { generate() }
         else if showingCard { confirming = true }
@@ -577,7 +574,7 @@ struct BackupPanel: View {
                             result = report.repairMessage
                             if let usage = try? await book.store.storageUsage() { repaired(usage) }
                         } else {
-                            try await book.refresh()
+                            try await book.refresh(afterLibraryChange: true)
                             result = report.message
                             fingerprint = report.recoveryFingerprint
                         }

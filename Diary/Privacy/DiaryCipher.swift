@@ -129,22 +129,6 @@ struct RecoveryCode: Sendable {
 
 enum UnlockMethod: String, Codable, CaseIterable, Sendable {
     case password, face, both
-
-    var title: String {
-        switch self {
-        case .password: "日记密码"
-        case .face: "面容 ID"
-        case .both: "面容与密码"
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .password: "用独立的日记密码回看。"
-        case .face: "用面容 ID 回看，也可以用日记密码。"
-        case .both: "回看时需要面容 ID 和日记密码。"
-        }
-    }
 }
 
 // Absent on earlier credentials. Never infer a weaker mode from hardware availability.

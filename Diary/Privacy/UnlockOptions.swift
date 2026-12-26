@@ -56,7 +56,7 @@ actor DeviceFaceKeys: FaceKeyStore {
         context.localizedReason = "回看日记"
         var error: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error),
-              context.biometryType == .faceID else {
+              context.hasDiaryBiometry else {
             throw PrivacyLock.faceError(error, fallback: .faceUnavailable)
         }
         var request = query(id)
@@ -74,5 +74,37 @@ actor DeviceFaceKeys: FaceKeyStore {
 
     func remove(_ id: UUID) {
         SecItemDelete(query(id) as CFDictionary)
+    }
+}
+
+extension LAContext {
+    var hasDiaryBiometry: Bool { biometryType == .faceID || biometryType == .touchID }
+}
+
+enum DiaryBiometry {
+    static let touch: Bool = {
+        let context = LAContext()
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        return context.biometryType == .touchID
+    }()
+    static let short = touch ? "指纹" : "面容"
+    static let name = touch ? "触控 ID" : "面容 ID"
+}
+
+extension UnlockMethod {
+    var title: String {
+        switch self {
+        case .password: "日记密码"
+        case .face: DiaryBiometry.name
+        case .both: "\(DiaryBiometry.short)与密码"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .password: "用独立的日记密码回看。"
+        case .face: "用\(DiaryBiometry.name) 回看，也可以用日记密码。"
+        case .both: "回看时需要\(DiaryBiometry.name) 和日记密码。"
+        }
     }
 }

@@ -268,7 +268,11 @@ struct ThemeSelector: View {
         let waterTop = h * 0.16
         let waterBottom = first ? entryY - 28 : h * 0.96
         return ZStack(alignment: .topLeading) {
-            dayPaper.mix(with: nightPaper, by: mix.night)
+            // The full-size sky already covers the window. Fading the paper
+            // and the image separately would expose the pale paper midway.
+            if !first || !SkyPlatform.largeScreen || mix.weight(0) < 1 {
+                dayPaper.mix(with: nightPaper, by: mix.night)
+            }
             SkyBackground(
                 mix: mix, size: size, crystal: crystal, switchingSurface: switchingSurface,
                 // A confirmed first choice keeps its motion until the live sky is ready.
@@ -518,11 +522,24 @@ private struct SkyBackground: View {
             // Keep the container stable for a reversible dissolve, without
             // decoding a full-screen still for the hidden side during a swipe.
             if needed, let image = portraits.images[i] {
-                Image(uiImage: image).resizable().interpolation(.high).scaledToFill()
-                    .frame(width: size.width + 20, height: size.height, alignment: i == 0 ? .bottom : .center)
-                    .clipped()
-                    .previewLight(i)
-                    .transition(.identity)
+                if i == 0, SkyPlatform.largeScreen {
+                    let projection = SkyProjection(size, expanded: true)
+                    let shift = portraits.firstLightShift(in: projection)
+                    Image(uiImage: image).resizable()
+                        .frame(width: projection.canvas.width * SkyArt.coverage,
+                               height: projection.canvas.height * 2)
+                        .rotationEffect(.radians(-projection.angle))
+                        .offset(x: shift.x, y: shift.y)
+                        .frame(width: size.width + 20, height: size.height)
+                        .clipped()
+                        .transition(.identity)
+                } else {
+                    Image(uiImage: image).resizable().interpolation(.high).scaledToFill()
+                        .frame(width: size.width + 20, height: size.height, alignment: i == 0 ? .bottom : .center)
+                        .clipped()
+                        .previewLight(i)
+                        .transition(.identity)
+                }
             }
             if needed, let url = art.movie {
                 // A multi-stop tap should not create a decoder for a passing scene.

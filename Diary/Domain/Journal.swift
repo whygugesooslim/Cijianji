@@ -102,7 +102,7 @@ struct JournalEntry: Codable, Equatable, Sendable {
     // original page can also hold a seal (or a deletion) for the same ID.
     private(set) var fixedLateAt: [UUID: Date]?
     // A later effective revision of the same writing, without changing the
-    // original stamp. Only needed for a restore or coalesced identical copies.
+    // original stamp. Used for restored, moved or coalesced identical copies.
     private(set) var restored: [UUID: Date]?
     var manualSeal: Date? { fixedIDs == nil ? nil : sealedAt }
     var additionalTitle: String {
@@ -121,14 +121,24 @@ struct JournalEntry: Codable, Equatable, Sendable {
     // A restored passage defeats stale deletion notices without changing its
     // actual writing time, last edit or identity on the other devices.
     mutating func reinstating(over missing: Self?, at now: Date) {
-        guard manualSeal == nil else { return }
-        let deleted = missing?.removals ?? [:]
-        removals.merge(deleted, uniquingKeysWith: max)
+        // A seal freezes this backup's pages, not everything that ever
+        // existed on that day. Keep deletions outside both restored pages.
+        var deleted = missing?.removals ?? [:]
         var versions = restored ?? [:]
-        for passage in passages {
-            let prior = removals.removeValue(forKey: passage.id)
-            versions[passage.id] = max(versions[passage.id] ?? .distantPast, now.advanced(past: prior))
+        for id in Set((passages + late).map(\.id)) {
+            let prior = deleted.removeValue(forKey: id)
+            if manualSeal != nil {
+                // A seal already protects the original. A receipt dated today
+                // would also silence an unseen edit destined for the other page.
+                guard let prior else { continue }
+                versions[id] = max(versions[id] ?? .distantPast, prior.nextRevision)
+            } else {
+                let removal = removals.removeValue(forKey: id)
+                let latest = max(prior ?? .distantPast, removal ?? .distantPast)
+                versions[id] = max(versions[id] ?? .distantPast, now.advanced(past: latest))
+            }
         }
+        removals.merge(deleted, uniquingKeysWith: max)
         restored = versions.isEmpty ? nil : versions
     }
 
@@ -148,6 +158,15 @@ struct JournalEntry: Codable, Equatable, Sendable {
         } ?? true
     }
 
+    // Repair cannot import day metadata. Natural expiry and unrelated
+    // tombstones don't change the identity of either page's originals.
+    func matchesOriginals(in saved: Self) -> Bool {
+        guard day == saved.day, !media.isEmpty, passages == saved.passages, late == saved.late,
+              manualSeal == saved.manualSeal, fixedIDs == saved.fixedIDs,
+              fixedAt == saved.fixedAt, fixedLateAt == saved.fixedLateAt else { return false }
+        return (passages + late).allSatisfy { removals[$0.id] == saved.removals[$0.id] }
+    }
+
     var media: [MediaFile] { (passages + late).flatMap(\.media) }
     var isEmpty: Bool { passages.isEmpty && late.isEmpty }
     var cloudHour: Int? {
@@ -161,6 +180,39 @@ struct JournalEntry: Codable, Equatable, Sendable {
     }
 
     func editable(in window: WritingWindow) -> Bool { sealedAt == nil && window.includes(day) }
+
+    // The same ID can be live on two days after an offline edit raced a
+    // move. Only coalesce identical writing, including its original stamp.
+    mutating func move(_ id: UUID, to target: inout Self, in window: WritingWindow) throws {
+        guard day != target.day, editable(in: window), target.editable(in: window),
+              let part = passages.first(where: { $0.id == id }) else { throw JournalFailure.sealed }
+        let existing = target.passages.first { $0.id == id }
+        if let existing, !part.sameStampedWriting(as: existing) { throw JournalFailure.moveConflict(target.day) }
+
+        // A move withdraws the version the user saw. A later arrival from
+        // another device must still beat it, even after an offline round trip.
+        let seen = max(part.revision, restored?[id] ?? .distantPast)
+        var destination = target
+        if existing == nil {
+            destination.passages.append(part)
+            destination.passages.sort(by: Passage.chronological)
+        }
+        let prior = destination.removals.removeValue(forKey: id)
+        let required = max(seen, prior?.nextRevision ?? .distantPast)
+        if required > max((existing ?? part).revision, destination.restored?[id] ?? .distantPast) {
+            var versions = destination.restored ?? [:]
+            versions[id] = required
+            destination.restored = versions
+        }
+        // In particular, moving two unrelated passages that share a media ID
+        // cannot make a previously readable page impossible to back up.
+        try destination.validate()
+        passages.removeAll { $0.id == id }
+        restored?[id] = nil
+        if restored?.isEmpty == true { restored = nil }
+        removals[id] = max(removals[id] ?? .distantPast, seen.nextRevision)
+        target = destination
+    }
 
     mutating func setContent(_ parts: [Passage], at now: Date) {
         var content = parts.filter { !$0.isEmpty }
@@ -237,7 +289,7 @@ struct JournalEntry: Codable, Equatable, Sendable {
                 if !deletedFirst && (first.at == seal || first.passage.revision <= seal) {
                     picked[id] = first.passage
                     fixed[id] = first.at
-                    if let other = records.lazy.filter({ !$0.passage.sameSealedWriting(as: first.passage) })
+                    if let other = records.lazy.filter({ !$0.passage.sameStampedWriting(as: first.passage) })
                         .min(by: Frozen.precedes) {
                         separate[id] = other.passage
                         fixedLate[id] = other.at
@@ -282,7 +334,7 @@ struct JournalEntry: Codable, Equatable, Sendable {
             if let deletion = result.removals[id], deletion >= version.clock { continue }
             result.removals[id] = nil
             let p = version.passage
-            if fixedLate[id] == nil && !p.sameSealedWriting(as: picked[id]) {
+            if fixedLate[id] == nil && !p.sameStampedWriting(as: picked[id]) {
                 let afterSeal = seal.map { p.revision > $0 || (p.beganAt ?? .distantFuture) > $0 } ?? false
                 if fixed[id] != nil || version.late || afterSeal {
                     separate[id] = p
@@ -295,7 +347,7 @@ struct JournalEntry: Codable, Equatable, Sendable {
             guard let stored = separate[id] ?? picked[id], version.clock > stored.revision else { continue }
             if fixedLate[id] != nil {
                 if let original = picked[id], version.clock <= original.revision { continue }
-                guard p.sameSealedWriting(as: stored) || p.sameSealedWriting(as: picked[id]) else { continue }
+                guard p.sameStampedWriting(as: stored) || p.sameStampedWriting(as: picked[id]) else { continue }
             }
             restored[id] = version.clock
         }
@@ -314,7 +366,7 @@ struct JournalEntry: Codable, Equatable, Sendable {
         let originals = Dictionary(uniqueKeysWithValues: passages.map { ($0.id, $0) })
         let additional = Dictionary(uniqueKeysWithValues: late.map { ($0.id, $0) })
         func retained(_ p: Passage) -> Bool {
-            p.sameSealedWriting(as: originals[p.id]) || p.sameSealedWriting(as: additional[p.id])
+            p.sameStampedWriting(as: originals[p.id]) || p.sameStampedWriting(as: additional[p.id])
         }
         for source in sources {
             if let ids = source.fixedIDs {
@@ -342,6 +394,10 @@ extension Passage {
 }
 
 extension Date {
+    // Smallest representable successor, below even the 1 ms increment
+    // used by an editor whose wall clock has moved backwards.
+    var nextRevision: Date { Date(timeIntervalSinceReferenceDate: timeIntervalSinceReferenceDate.nextUp) }
+
     /// Only local mutations advance the version. Never retime a replay or its original stamp.
     func advanced(past prior: Date?) -> Date {
         guard let prior, self <= prior else { return self }
@@ -356,7 +412,7 @@ extension Passage {
         blocks == original?.blocks && city == original?.city && place == original?.place
     }
 
-    fileprivate func sameSealedWriting(as original: Passage?) -> Bool {
+    fileprivate func sameStampedWriting(as original: Passage?) -> Bool {
         beganAt == original?.beganAt && offsetSeconds == original?.offsetSeconds &&
             dateOnly == original?.dateOnly && sameWriting(as: original)
     }
@@ -388,6 +444,7 @@ extension Passage {
 
 enum JournalFailure: LocalizedError {
     case sealed, expired, empty, invalid, busy, storage(String), unavailableMedia
+    case moveConflict(Day)
     var errorDescription: String? {
         switch self {
         case .sealed: "这一天已封存，无法更改。"
@@ -397,6 +454,7 @@ enum JournalFailure: LocalizedError {
         case .busy: "请先完成当前书写。"
         case .storage(let detail): "本机保存遇到问题。\(detail)"
         case .unavailableMedia: "有媒体尚未下载完成，请稍后再试。"
+        case .moveConflict(let day): "\(day) 已有这次落笔的另一版。两天的内容都已保留，本次未移动。"
         }
     }
 }

@@ -1,10 +1,11 @@
 import SwiftUI
 
-/// The glass travels beneath the type. Only its horizontal offset can animate.
+/// The selection travels beneath the type. Only its horizontal offset can animate.
 struct GlassSegments<Value: Hashable>: View {
     let name: String
     let options: [Value]
     let selected: Value
+    var underline = false
     let title: (Value) -> String
     let select: (Value) -> Void
 
@@ -29,7 +30,7 @@ struct GlassSegments<Value: Hashable>: View {
                 ForEach(options, id: \.self) { option in
                     Button { select(option) } label: {
                         Text(title(option))
-                            .font(.subheadline.weight(.medium))
+                            .font(underline ? .body : .subheadline.weight(.medium))
                             .lineLimit(1).minimumScaleFactor(0.78)
                             .foregroundStyle(highlighted == option ? WritingInk.gold : WritingInk.moon
                                 .opacity(contrast == .increased ? 1 : 0.72))
@@ -41,11 +42,19 @@ struct GlassSegments<Value: Hashable>: View {
             }
             .buttonStyle(SegmentPress())
             .background(alignment: .leading) {
-                Color.clear
-                    .frame(width: width, height: 30)
-                    .modifier(WritingGlass(shape: Capsule()))
-                    .offset(x: position * width)
-                    .allowsHitTesting(false)
+                Group {
+                    if underline {
+                        Capsule().fill(WritingInk.gold.opacity(0.76))
+                            .frame(width: min(18, width * 0.40), height: 1.5)
+                            .frame(width: width, height: 32, alignment: .bottom)
+                    } else {
+                        Color.clear
+                            .frame(width: width, height: 30)
+                            .modifier(WritingGlass(shape: Capsule()))
+                    }
+                }
+                .offset(x: position * width)
+                .allowsHitTesting(false)
             }
             // A horizontal drag must cancel the button where the finger went down.
             .highPriorityGesture(slide(width: width))
@@ -54,8 +63,10 @@ struct GlassSegments<Value: Hashable>: View {
         .padding(.horizontal, 3)
         .frame(height: 44)
         .background {
-            Capsule().fill(WritingInk.mist.opacity(dark ? 0.13 : 0.105))
-                .frame(height: 36)
+            if !underline {
+                Capsule().fill(WritingInk.mist.opacity(dark ? 0.13 : 0.105))
+                    .frame(height: 36)
+            }
         }
         // The drawer can change height in the very same tap. Move the track,
         // labels and glass as one before applying the local horizontal offset.
@@ -82,6 +93,20 @@ struct GlassSegments<Value: Hashable>: View {
                 let option = options[Int(end.rounded())]
                 if option != selected { select(option) }
             }
+    }
+}
+
+struct SearchRule: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let ink = WritingInk.moon.opacity(contrast == .increased ? 0.42 : 0.17)
+        LinearGradient(stops: [
+            .init(color: .clear, location: 0), .init(color: ink, location: 0.07),
+            .init(color: ink, location: 0.93), .init(color: .clear, location: 1)
+        ], startPoint: .leading, endPoint: .trailing)
+        .frame(height: 0.8)
+        .allowsHitTesting(false)
     }
 }
 

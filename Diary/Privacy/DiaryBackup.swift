@@ -17,7 +17,8 @@ enum DiaryBackup {
     private static let invalid = BackupCipher.Failure.invalidData
 
     static func write(count: Int, media: MediaVault, password: String, to url: URL,
-                      progress: Progress? = nil, entryAt: (Int) throws -> JournalEntry) throws {
+                      progress: Progress? = nil, expected: (String) throws -> AttachmentProof? = { _ in nil },
+                      entryAt: (Int) throws -> JournalEntry) throws {
         guard url.isFileURL, count >= 0 else { throw invalid }
         try check(progress, media.session)
         var days = Set<Day>()
@@ -57,8 +58,7 @@ enum DiaryBackup {
         progress?.completedUnitCount = Int64(count)
         for file in files.values.sorted(by: { $0.name < $1.name }) {
             do {
-                try media.withInput(media.directory.appendingPathComponent(file.name)) { size, read in
-                    guard size > 0 else { throw JournalFailure.unavailableMedia }
+                try media.withOriginal(file.name, expected: expected(file.name)) { size, read in
                     try frames.write(FileFrames.word(size))
                     let part = progress?.transferPart(Int64(clamping: size))
                     try FileFrames.chunks(size) { bytes in
@@ -67,7 +67,7 @@ enum DiaryBackup {
                         part?.completedUnitCount += Int64(bytes)
                     }
                 }
-            } catch JournalFailure.invalid, JournalFailure.unavailableMedia, CocoaError.fileReadNoSuchFile {
+            } catch JournalFailure.invalid, JournalFailure.unavailableMedia, CocoaError.fileReadNoSuchFile, is DecodingError {
                 throw BackupSourceIssue.original(file.day)
             }
         }
@@ -98,15 +98,18 @@ enum DiaryBackup {
     // Skipping a day or filtering individual files never skips frame authentication.
     static func read(from url: URL, password: String, staging: MediaVault, progress: Progress? = nil,
                      select: ((String) throws -> Bool)? = nil,
+                     onStaged: (AttachmentProof) -> Void = { _ in },
                      onVerified: (BackupSummary) -> Void = { _ in },
                      stageEntry: (JournalEntry) throws -> Bool) throws -> [URL] {
-        let result = try scan(url, password, staging.session, progress, staging: staging, select: select, stageEntry)
+        let result = try scan(url, password, staging.session, progress, staging: staging, select: select,
+                              onStaged: onStaged, stageEntry)
         onVerified(result.summary)
         return result.created
     }
 
     private static func scan(_ url: URL, _ password: String, _ session: VaultSession?, _ progress: Progress?,
                              staging: MediaVault?, select: ((String) throws -> Bool)?,
+                             onStaged: (AttachmentProof) -> Void = { _ in },
                              _ stageEntry: (JournalEntry) throws -> Bool) throws
         -> (summary: BackupSummary, created: [URL]) {
         try check(progress, session)
@@ -177,8 +180,10 @@ enum DiaryBackup {
             }
             if let staging, needed.contains(name), try select?(name) ?? true {
                 let target = staging.directory.appendingPathComponent(name)
-                try staging.write(target, size: bytes, read: next)
+                let measurement = AttachmentProof.Measurement()
+                try staging.write(target, size: bytes) { try measurement.add(next($0)) }
                 created.append(target)
+                onStaged(measurement.proof(name))
             } else {
                 try FileFrames.chunks(bytes) { _ = try next($0) }
             }
@@ -196,6 +201,7 @@ enum DiaryBackup {
 struct OriginalReference: Sendable {
     let name: String
     let day: Day
+    var expected: AttachmentProof?
 
     static func collect(_ entry: JournalEntry, in files: inout [UUID: Self]) throws {
         try entry.validate()

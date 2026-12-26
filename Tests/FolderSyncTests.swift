@@ -46,6 +46,50 @@ final class FolderSyncTests: XCTestCase {
         XCTAssertNotNil(sync.lastCheck, line: line)
     }
 
+    func testOfflineRoundTripBeforeAnEditArrivesDoesNotBecomeANewEdit() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let t = Sample.midday, window = WritingWindow(now: t, zone: .gmt)
+        let initial = Sample.note("共享的初稿")
+        for moverFirst in [false, true] {
+            let dir = try makeFolder(root, name: UUID().uuidString)
+            let stores = try (0..<3).map { _ in
+                try JournalStore(folder: root.appending(path: UUID().uuidString), access: VaultSession(.init(size: .bits256)))
+            }
+            let sync = stores.map { FolderSync(store: $0, keys: MemorySecrets()) }
+            let secret = try await create(dir, using: sync[0])
+            try await Sample.write(stores[0], [initial])
+            try await run(sync[0], manual: true)
+            try await join(dir, using: sync[1], secret: secret)
+            try await run(sync[1], manual: true)
+            for (day, time) in [(window.today, t + 5), (window.yesterday, t + 20)] {
+                let ticket = try await stores[0].begin(day, at: time, zone: .gmt)
+                XCTAssertEqual(ticket.entry.passages, [initial])
+                _ = try await stores[0].move(initial.id, in: ticket, at: time, zone: .gmt)
+                _ = try await stores[0].save([], in: ticket, revision: 1, mode: .finish, at: time, zone: .gmt)
+            }
+            let photo = MediaFile(name: "后来.jpg"), bytes = Data([1, 4, 8])
+            try stores[1].media.save(bytes, as: photo)
+            var changed = initial
+            changed.blocks.append(DiaryBlock(kind: .photo, text: "雨后", assets: [photo]))
+            // Include an actual edit made after a wall-clock correction.
+            changed.modifiedAt = moverFirst ? t - 3 : t + 10
+            let updated = try await Sample.write(stores[1], [changed], at: changed.revision)
+            let order = moverFirst ? [0, 1] : [1, 0]
+            for i in order + order { try await run(sync[i], manual: true) }
+            try await join(dir, using: sync[2], secret: secret)
+            try await run(sync[2], manual: true)
+            for store in stores {
+                try await store.pruneMedia()
+                let days = try await store.days()
+                let result = try await store.entry(window.today)
+                XCTAssertEqual(days, [window.today])
+                XCTAssertEqual(result?.passages, updated.passages)
+                XCTAssertEqual(try store.media.load(photo), bytes)
+            }
+        }
+    }
+
     func testIndependentSealSurvivesReplacementOfSharedDraftAndMediaPruning() async throws {
         // If B published the draft, an old head can accidentally rescue it.
         // When C published it, C's deletion replaces the last unsealed copy.
@@ -387,6 +431,9 @@ final class FolderSyncTests: XCTestCase {
         try fm.removeItem(at: copy)
         let db = try JournalDatabase(folder: root.appending(path: "a"))
         let candidates = try db.proofs(for: [file.id])
+        // Simulate a pre-upgrade library where only the sync acknowledgement
+        // contains the original's proof.
+        try db.execute("DELETE FROM original_proofs")
         let known = try await vault.inventory().pages
         // Stop after the move but before JournalStore can clear the local candidate.
         let moved = try await vault.tidy(known: known, candidates: candidates, cipher: key,
@@ -394,6 +441,8 @@ final class FolderSyncTests: XCTestCase {
         XCTAssertEqual(moved.archived, [file.id])
         let final = try await writer.tidy(vault, cipher: key, request: FolderCleanup(archive: archive), at: later)
         XCTAssertEqual(final.archived, [file.id])
+        XCTAssertNil(try db.verified(file))
+        XCTAssertEqual(try db.originalProof(file.fileName), try XCTUnwrap(candidates[file.id]))
         XCTAssertEqual(try Data(contentsOf: copy), bytes)
         XCTAssertFalse(fm.fileExists(atPath: dir.appending(path: name).path))
         let newStore = try JournalStore(folder: root.appending(path: "b"))
@@ -634,8 +683,22 @@ final class FolderSyncTests: XCTestCase {
         again.limited = false
         try await run(second)
         let settled = try fm.contentsOfDirectory(atPath: dir.path).sorted()
+        // Reading a result or lighting a day is private to this device.
+        // A check must neither publish a new page nor light up the other book.
+        let visit = try XCTUnwrap(Day(String(format: "%04d-%02d-%02d", source.day.year + 4,
+                                             source.day.month, source.day.number)))
+        try await reopened.remember(lights: [source.day], visit: visit, access: XCTUnwrap(reopened.media.session.openID))
+        let read = try await reopened.matches("手写图注")
+        XCTAssertEqual(read.map(\.id), [source.day])
+        let local = try await reopened.skyHistory(today: visit)
+        XCTAssertEqual(local.0, [source.day])
+        XCTAssertEqual(local.1, visit)
         try await run(again)
+        try await run(second)
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).sorted(), settled)
+        let remote = try await b.skyHistory(today: visit)
+        XCTAssertTrue(remote.0.isEmpty)
+        XCTAssertNil(remote.1)
 
         await again.stop()
         XCTAssertFalse(again.enabled)

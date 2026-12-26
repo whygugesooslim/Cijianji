@@ -30,28 +30,33 @@ final class Places: NSObject, CLLocationManagerDelegate {
         }
     }
 
+    private var authorized: Bool {
+        #if os(macOS)
+        manager.authorizationStatus == .authorizedAlways
+        #else
+        manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse
+        #endif
+    }
+
     func capture(for id: UUID, completion: @escaping (String) -> Void) {
-        switch manager.authorizationStatus {
-        case .authorizedAlways, .authorizedWhenInUse:
+        if authorized {
             requests[id] = completion
             manager.requestLocation()
-        case .notDetermined:
+        } else if manager.authorizationStatus == .notDetermined {
             requests[id] = completion
             manager.requestWhenInUseAuthorization()
-        default: break
         }
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            switch self.manager.authorizationStatus {
-            case .authorizedAlways, .authorizedWhenInUse:
+            if authorized {
                 if !requests.isEmpty || (nearbyRequest != nil && nearbyRequest?.search == nil) {
                     self.manager.requestLocation()
                 }
-            case .restricted, .denied: forget()
-            default: break
+            } else if self.manager.authorizationStatus != .notDetermined {
+                forget()
             }
         }
     }
@@ -87,8 +92,7 @@ final class Places: NSObject, CLLocationManagerDelegate {
     // Cancellation is distinct from an empty result, so leaving the page never shows an error.
     func nearby() async -> [NearbyPlace]? {
         guard !Task.isCancelled else { return nil }
-        guard manager.authorizationStatus == .authorizedWhenInUse ||
-                          manager.authorizationStatus == .authorizedAlways else { return [] }
+        guard authorized else { return [] }
         cancelNearby()
         let id = UUID()
         return await withTaskCancellationHandler {

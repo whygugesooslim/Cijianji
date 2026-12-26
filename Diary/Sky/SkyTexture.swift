@@ -88,7 +88,8 @@ struct SkyTexture: Sendable {
         image = result
     }
 
-    var density: CGFloat { CGFloat(span) * 2.0625 }
+    static let aspect: CGFloat = 2.0625
+    var density: CGFloat { CGFloat(span) * Self.aspect }
     var start: CGFloat { CGFloat(firstRow) / density }
     var length: CGFloat { CGFloat(image.height) / density }
     var center: CGFloat { 0.5 - start - length * 0.5 }
@@ -100,20 +101,22 @@ struct SkyTexture: Sendable {
     }
 
     static func window(_ theme: SkyTheme, seed: UInt64, at position: CGFloat, replacing old: SkyTexture?,
-                       progress: Progress?) -> SkyTexture? {
+                       progress: Progress?, largeScreen: Bool = false) -> SkyTexture? {
         #if targetEnvironment(simulator)
         let daytime = theme.isRiver ? 440 : 480
         #else
         let daytime = 480
         #endif
-        let span = theme.isDaylight ? daytime : theme == .fragments ? 630 : 680
+        let firstLight = largeScreen && theme == .whiteNebula
+        let span = firstLight ? 1680 : theme.isDaylight ? daytime : theme == .fragments ? 630 : 680
+        let old = old?.span == span ? old : nil
         let width = span * 6 / 5
-        let density = CGFloat(span) * 2.0625
+        let density = CGFloat(span) * Self.aspect
         let height = Int((2 * density).rounded())
         let top = Int((density * (0.5 - position) - CGFloat(height) / 2).rounded())
         let daylight: Daylight?
         if theme.isDaylight {
-            guard let source = old?.daylight ?? Daylight(theme, seed: seed) else { return nil }
+            guard let source = old?.daylight ?? Daylight(theme, seed: seed, firstLight: firstLight) else { return nil }
             daylight = source
         } else { daylight = nil }
         if let old, old.firstRow == top { return old }
@@ -161,7 +164,7 @@ struct SkyTexture: Sendable {
             let site = pixels.withUnsafeBytes { raw in
                 sky_sunlit_site(raw.bindMemory(to: UInt8.self).baseAddress, Int32(image.width), Int32(image.height),
                                 Int32(span), Int32(row), Float(preferred.x),
-                                Float(freedom.lowerBound), Float(freedom.upperBound))
+                                Float(freedom.lowerBound), Float(freedom.upperBound), daylight?.firstLight == true ? 1 : 0)
             }
             return CGPoint(x: CGFloat(site.x), y: preferred.y + CGFloat(site.offset))
         }
@@ -252,13 +255,18 @@ final class SkyArt: Sendable {
     let themeCost: Int
     let sharedCost: Int
 
+    func landing(_ index: Int, in timeline: SkyTimeline) -> CGPoint {
+        field.landing(timeline.suggested(index, theme: theme), theme: theme, freedom: timeline.freedom(index))
+    }
+
     init?(theme: SkyTheme, seed: UInt64 = SkyIdentity.local, at position: CGFloat = 0,
-          progress: Progress? = nil, sharing source: SkyArt? = nil) {
+          progress: Progress? = nil, sharing source: SkyArt? = nil, largeScreen: Bool = false) {
         let sharedRiver = theme.isRiver && source?.theme.isRiver == true
-        let prior = source?.seed == seed && (source?.theme == theme || sharedRiver) ? source : nil
+        let sameMaterial = theme != .whiteNebula || source?.field.daylight?.firstLight == largeScreen
+        let prior = source?.seed == seed && sameMaterial && (source?.theme == theme || sharedRiver) ? source : nil
         guard !Task.isCancelled, progress?.isCancelled != true,
               let field = SkyTexture.window(theme, seed: seed, at: position,
-                                            replacing: prior?.field, progress: progress),
+                                            replacing: prior?.field, progress: progress, largeScreen: largeScreen),
               !Task.isCancelled, progress?.isCancelled != true else { return nil }
         self.seed = seed
         self.theme = theme
@@ -282,6 +290,7 @@ final class SkyArt: Sendable {
         stars = shared?.stars ?? stamps(SkyStar, count: 2, side: 176)
         if let prior { chips = prior.chips }
         else if theme.isRiver { chips = Daylight.tiles("Pearls.png", rows: 3) }
+        else if theme == .whiteNebula && largeScreen { chips = stamps(SkyDayStar, count: 6, side: 256) }
         else if theme == .whiteNebula { chips = Daylight.tiles("Stellar.png", rows: 2) }
         else { chips = stamps(SkyNacre, count: theme == .fragments ? 9 : 0, side: 300) }
         guard stars.count == 2,
@@ -315,13 +324,17 @@ enum SkyCache {
             self.ahead = ahead
             let progress = Progress(totalUnitCount: 1)
             self.progress = progress
+            let large = SkyPlatform.largeScreen
             task = Task.detached(priority: ahead ? .utility : .userInitiated) {
-                SkyArt(theme: theme, at: position, progress: progress, sharing: source)
+                SkyArt(theme: theme, at: position, progress: progress, sharing: source, largeScreen: large)
             }
         }
     }
-    private static var loading: Paint?
-    static var camera = (scroll: CGFloat.zero, scale: CGFloat(1), pivot: UnitPoint.center)
+    // A backdrop and its window may join the same work. Two windows looking
+    // at different years must both receive their first complete frame.
+    private static var loading: [Paint] = []
+    static let initialCamera = (scroll: CGFloat.zero, scale: CGFloat(1), pivot: UnitPoint.center, offset: CGPoint.zero)
+    static var camera = initialCamera
 
     static func ready(_ theme: SkyTheme, at position: CGFloat? = nil) -> SkyArt? {
         let candidate = visible?.theme == theme ? visible : recent.first { $0.theme == theme }
@@ -333,36 +346,42 @@ enum SkyCache {
         recent.removeAll()
         // The current sky may be the one being left. A selected scene or
         // distant destination is still needed to complete the handoff.
-        if background || loading?.ahead == true { cancelPaint() }
+        cancelPaint { background || $0.ahead }
     }
 
-    private static func cancelPaint() {
-        loading?.progress.cancel()
-        loading?.task.cancel()
-        loading = nil
+    private static func cancelPaint(where shouldCancel: (Paint) -> Bool) {
+        loading.removeAll { paint in
+            guard shouldCancel(paint) else { return false }
+            paint.progress.cancel()
+            paint.task.cancel()
+            return true
+        }
     }
 
     private static func withdraw(_ client: UUID, from paint: Paint) {
-        guard loading === paint, paint.clients.remove(client) != nil else { return }
-        if paint.clients.isEmpty { cancelPaint() }
+        guard paint.clients.remove(client) != nil, paint.clients.isEmpty else { return }
+        cancelPaint { $0 === paint }
     }
 
-    static func load(_ theme: SkyTheme, at position: CGFloat = 0, advance: Bool = false) async -> SkyArt? {
+    static func load(_ theme: SkyTheme, at position: CGFloat = 0, advance: Bool = false,
+                     sharing current: SkyArt? = nil) async -> SkyArt? {
         guard !Task.isCancelled else { return nil }
         if !advance, let match = ready(theme, at: position) { return match }
+        let source = current ?? ready(theme) ?? visible ?? recent.first
+        let ahead = advance && source?.theme == theme && source?.field.bounded(position) == position
         let paint: Paint
-        if let pending = loading, pending.theme == theme, abs(pending.position - position) < 0.08 {
-            if !advance || visible?.field.bounded(position) != position { pending.ahead = false }
+        if let pending = loading.first(where: { $0.theme == theme && abs($0.position - position) < 0.08 }) {
+            if !ahead { pending.ahead = false }
             paint = pending
         } else {
-            let source = ready(theme) ?? visible ?? recent.first
-            let ahead = advance && source?.theme == theme && source?.field.bounded(position) == position
-            // A speculative extra row must not evict an actual destination.
-            if ahead, loading?.ahead == false { return nil }
-            cancelPaint()
+            if !SkyPlatform.largeScreen {
+                // Keep only one render in flight on a phone.
+                if ahead, loading.contains(where: { !$0.ahead }) { return nil }
+                cancelPaint { _ in true }
+            }
             recent.removeAll { $0 !== source }
             paint = Paint(theme: theme, position: position, sharing: source, ahead: ahead)
-            loading = paint
+            loading.append(paint)
         }
         // The first caller and every joiner have equal lifetimes. Closing
         // the reading backdrop cannot cancel the home already using its work.
@@ -377,19 +396,44 @@ enum SkyCache {
             withdraw(client, from: paint)
             return nil
         }
-        if loading === paint { loading = nil }
-        if !advance, let texture, loading == nil { keep(texture) }
+        loading.removeAll { $0 === paint }
+        if !advance, let texture { keep(texture) }
         return texture
     }
 
     static func keep(_ texture: SkyArt) {
-        if let loading, loading.theme != texture.theme { cancelPaint() }
+        cancelPaint { $0.theme != texture.theme && ($0.ahead || !SkyPlatform.largeScreen) }
         visible = texture
         // Charge shared type and glints once. Count any shared riverbed conservatively.
         recent.removeAll { $0.theme == texture.theme || $0.stars.first !== texture.stars.first }
         recent.insert(texture, at: 0)
-        while recent.count > 2 || recent.reduce(texture.sharedCost, { $0 + $1.themeCost }) > 26 * 1024 * 1024 {
+        while recent.count > 1 && (recent.count > 2 || recent.reduce(texture.sharedCost, { $0 + $1.themeCost }) > 26 * 1024 * 1024) {
             recent.removeLast()
+        }
+    }
+}
+
+// Keep one quiet reading surface across a spread. Its centre softens the
+// field beneath the type, while the margins retain the sky's orientation.
+struct PaperVeil: View {
+    @Environment(\.accessibilityReduceTransparency) private var solid
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if solid {
+            WritingInk.paper
+        } else {
+            GeometryReader { proxy in
+                let side = max(proxy.size.width, proxy.size.height)
+                let light = scheme == .light
+                let weight = contrast == .increased ? 0.17 : 0
+                RadialGradient(colors: [
+                    WritingInk.paper.opacity((light ? 0.65 : 0.81) + weight),
+                    WritingInk.paper.opacity((light ? 0.55 : 0.74) + weight),
+                    WritingInk.paper.opacity((light ? 0.36 : 0.62) + weight)
+                ], center: .center, startRadius: side * 0.11, endRadius: side * 0.59)
+            }
         }
     }
 }
@@ -401,6 +445,14 @@ struct SkyBackdrop: View {
     @Environment(\.accessibilityReduceTransparency) private var solid
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var camera = SkyCache.camera
+
+    init(theme: SkyTheme, layout: SkyLayout) {
+        self.theme = theme
+        if SkyPlatform.largeScreen {
+            _camera = State(initialValue: layout.camera)
+            if let scene = layout.scene, scene.theme == theme { _art = State(initialValue: scene) }
+        }
+    }
 
     // Prismatic ripples and distant stars are finer than cloud banks.
     private var diffusion: CGFloat {
@@ -414,7 +466,10 @@ struct SkyBackdrop: View {
     var body: some View {
         ZStack {
             WritingInk.paper
-            if !solid {
+            if SkyPlatform.largeScreen && !solid {
+                texture.blur(radius: diffusion, opaque: true)
+                PaperVeil()
+            } else if !solid {
                 texture
                     .blur(radius: diffusion, opaque: true)
                     .saturation(1.16)
@@ -436,10 +491,14 @@ struct SkyBackdrop: View {
                 // change. Let the new paper and ink take effect immediately.
                 if let source = SkyCache.ready(theme, at: camera.scroll) ?? art ?? SkyCache.ready(theme) {
                     let texture = source.field
+                    let projection = SkyProjection(size, expanded: SkyPlatform.largeScreen)
+                    let height = projection.canvas.height * texture.length
+                    let delta = projection.vector(x: -camera.offset.x, y: texture.start + texture.bounded(camera.scroll) + texture.length / 2 - 0.5 - camera.offset.y)
                     Image(decorative: texture.image, scale: 1)
                         .resizable()
-                        .frame(width: size.width * SkyArt.coverage, height: size.height * texture.length)
-                        .offset(y: (texture.start + texture.bounded(camera.scroll)) * size.height)
+                        .frame(width: projection.canvas.width * SkyArt.coverage, height: height)
+                        .rotationEffect(.radians(-projection.angle))
+                        .offset(x: delta.x, y: (size.height - height) * 0.5 + delta.y)
                         .opacity(source.theme.isDaylight == theme.isDaylight ? 1 : 0.5)
                         .id(source.theme)
                         .zIndex(1)

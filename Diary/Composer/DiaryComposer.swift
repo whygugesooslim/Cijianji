@@ -110,6 +110,7 @@ struct DiaryComposer: View {
     let editing: Bool
     let book: Notebook
     var turnPreview: ReadingLayout? = nil
+    var isReference = false
     private var media: MediaVault { book.store.media }
     let stamp: (UUID) -> AnyView
 
@@ -121,10 +122,12 @@ struct DiaryComposer: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.displayScale) private var displayScale
     @Environment(\.firstScreenImages) private var firstScreen
+    @Environment(\.paperHidden) private var hidden
     @Environment(\.diaryResourcesLimited) private var limited
     @Environment(PrivacyLock.self) private var lock: PrivacyLock?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var cursor = InkCursor()
+    @State private var resumeCursor: InkCursor?
     // Caption editing leaves the insertion point and formatting of the body intact.
     @State private var captionCursor = InkCursor()
     @State private var playback = DiaryPlayback()
@@ -145,7 +148,7 @@ struct DiaryComposer: View {
     @State private var importFailed = false
     @State private var priorMode: Bool?
 
-    private var active: Bool { phase == .active && lock?.covered != true }
+    private var active: Bool { !hidden && phase == .active && lock?.covered != true }
 
     private var captioning: Bool { captionCursor.keyboardRequested }
     private var activeCursor: InkCursor { captioning ? captionCursor : cursor }
@@ -155,12 +158,17 @@ struct DiaryComposer: View {
         GeometryReader { bounds in
             let viewport = bounds.size
             let width = viewport.width
+            let beside = editing && SkyPlatform.largeScreen && photos.isEmpty && PaperMeasure.toolsFit(in: viewport)
             VStack(spacing: 0) {
-                page(width: width, viewportHeight: bounds.size.height)
+                page(width: width, viewportHeight: viewport.height, beside: beside)
                     .environment(\.firstScreenImages, insertedImages ?? firstScreen)
                     .allowsHitTesting(photos.isEmpty)
-                if editing { toolbar(width: width) }
+                    .overlay(alignment: .bottomLeading) {
+                        if beside { marginTools(width: width).modifier(PaperControls()) }
+                    }
+                if editing && !beside { toolbar(width: width).modifier(PaperControls()) }
             }
+            .onChange(of: beside) { if !beside && activeCursor.keyboardRequested { shelf = nil } }
             .allowsHitTesting(!picking)
             .task(id: request) {
                 if let request { await importPhotos(request, began: Date(), viewport: viewport) }
@@ -175,9 +183,10 @@ struct DiaryComposer: View {
                 }
                 .background { mediaAppearance }
             }
-            .onChange(of: bounds.size.height) { _, _ in activeCursor.editor?.revealCaret() }
+            .onChange(of: bounds.size) { _, _ in activeCursor.editor?.revealCaret() }
         }
-        .preference(key: ComposerBusyKey.self, value: picking || !photos.isEmpty)
+        .preference(key: ComposerBusyKey.self, value: picking || !photos.isEmpty ||
+                    (SkyPlatform.largeScreen && (drawing || recording || preview != nil || (hidden && !isReference))))
         .onChange(of: editing, initial: true) { _, value in
             guard priorMode != value else { return }
             priorMode = value
@@ -193,6 +202,20 @@ struct DiaryComposer: View {
             cursor.focus(passage: point.passageID, block: point.blockID)
         }
         .onChange(of: activeCursor.keyboardOpen) { _, open in if open { shelf = nil } }
+        .onChange(of: hidden) { _, hidden in
+            guard editing else { return }
+            if hidden {
+                if activeCursor.keyboardRequested {
+                    resumeCursor = activeCursor
+                    activeCursor.dismiss()
+                }
+            } else if let resumeCursor {
+                self.resumeCursor = nil
+                if let passage = resumeCursor.passageID, let block = resumeCursor.blockID, active {
+                    resumeCursor.focus(passage: passage, block: block)
+                }
+            }
+        }
         .onChange(of: limited) { _, value in
             if value { lookahead.cancelAll() }
         }
@@ -304,8 +327,8 @@ struct DiaryComposer: View {
         guard hasImages || preview != nil else { return [] }
         let range = yRange ?? (0...(editing ? CGFloat.greatestFiniteMagnitude : max(1, viewportHeight) * 1.5))
         let (breathingRoom, bodySize) = preview?.sizing ?? pageLayout(passages, editing: editing)
-        let inset = min(72, max(20, width * (0.107 + breathingRoom * 0.014)))
-        let contentWidth = max(1, width - 2 * inset)
+        let measure = PaperMeasure(width: width, room: breathingRoom)
+        let contentWidth = measure.text
         if let heights {
             let face = JournalFace.current
             if heights.width != contentWidth || heights.bodySize != bodySize || heights.face != face {
@@ -326,14 +349,14 @@ struct DiaryComposer: View {
             #if DEBUG
             heights?.measurements += 1
             #endif
-            let text = JournalTypography.render(block, bodySize: bodySize)
+            let text = JournalTypography.render(block, bodySize: bodySize, scale: JournalTypography.pageScale)
             let rect = text.boundingRect(with: CGSize(width: contentWidth, height: .greatestFiniteMagnitude),
                                          options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
             let height = max(block.supportsCaption ? 22 : 32, ceil(rect.height))
             if heights != nil { next[block.id] = .init(block: block, height: height) }
             return height
         }
-        var cursorY = max(14, width * (0.046 + breathingRoom * 0.035))
+        var cursorY = measure.top
         var result: [MediaTarget] = []
         for passage in passages {
             if cursorY > range.upperBound { return result }
@@ -350,7 +373,7 @@ struct DiaryComposer: View {
                     cursorY += CGFloat(block.assets.count) * 50 + 8
                 } else {
                     cursorY += 4
-                    for row in DiaryImages.rows(block.assets, width: contentWidth) {
+                    for row in measure.rows(for: block) {
                         let endY = cursorY + row.height
                         if endY >= range.lowerBound && cursorY <= range.upperBound {
                             preview?.photoRows[block.id, default: []].append(row)
@@ -403,9 +426,9 @@ struct DiaryComposer: View {
         return (room, (size * 2).rounded() / 2)
     }
 
-    private func page(width: CGFloat, viewportHeight: CGFloat) -> some View {
+    private func page(width: CGFloat, viewportHeight: CGFloat, beside: Bool) -> some View {
         let (breathingRoom, bodySize) = turnPreview?.sizing ?? Self.pageLayout(passages, editing: editing)
-        let inset = min(72, max(20, width * (0.107 + breathingRoom * 0.014)))
+        let measure = PaperMeasure(width: width, room: breathingRoom)
         let shown = turnPreview.map { layout in passages.filter { layout.blockCounts[$0.id] != nil } } ?? passages
         return ScrollViewReader { scroll in
             ScrollView {
@@ -419,13 +442,14 @@ struct DiaryComposer: View {
                             VStack(spacing: 6) {
                                 let count = turnPreview?.blockCounts[passage.id] ?? passage.blocks.count
                                 ForEach(passage.blocks.prefix(count)) { block in
-                                    content(block, in: passage, width: max(1, width - 2 * inset),
+                                    content(block, in: passage, measure: measure,
                                             viewportHeight: viewportHeight, bodySize: bodySize)
                                         .id(block.id)
                                 }
                                 if !passage.isEmpty {
                                     stamp(passage.id)
-                                        .frame(maxWidth: .infinity, alignment: .trailing)
+                                        .frame(maxWidth: measure.text, alignment: .trailing)
+                                        .modifier(PaperControls())
                                 }
                             }
                             .opacity(active ? 1 : 0.62)
@@ -433,23 +457,30 @@ struct DiaryComposer: View {
                         }
                     }
                 }
-                .padding(.horizontal, inset)
-                .padding(.top, max(14, width * (0.046 + breathingRoom * 0.035)))
-                .padding(.bottom, editing ? 28 : 52)
+                .padding(.horizontal, measure.inset)
+                .padding(.top, measure.top)
+                .padding(.bottom, editing ? (beside ? 40 : 28) : 52)
                 .frame(maxWidth: .infinity)
                 .background(ScrollViewBridge { lookahead.scrollView = $0 })
             }
-            .onScrollGeometryChange(for: CGSize.self) { geo in
+            .onScrollPhaseChange { _, phase in
+                guard SkyPlatform.largeScreen, phase == .idle, !editing, turnPreview == nil,
+                      let scroll = lookahead.scrollView else { return }
+                lookahead.position.remember(scroll)
+            }
+            .onScrollGeometryChange(for: CGRect.self) { geo in
                 // A horizontal preview cannot be scrolled. Its first screen
                 // is already held; start vertical lookahead only on handoff.
-                turnPreview == nil ? CGSize(width: geo.contentOffset.y, height: geo.containerSize.height) : .zero
+                turnPreview == nil ? CGRect(origin: geo.contentOffset, size: geo.containerSize) : .zero
             } action: { old, new in
                 guard turnPreview == nil else { return }
-                lookahead.update(offsetY: new.width, previousY: old.width,
+                if SkyPlatform.largeScreen, !editing, old.width > 0, old.width != new.width,
+                   let scroll = lookahead.scrollView { lookahead.position.restore(scroll) }
+                lookahead.update(offsetY: new.minY, previousY: old.minY,
                                  viewportHeight: new.height > 0 ? new.height : viewportHeight,
                                  width: width, scale: displayScale, passages: passages,
                                  editing: editing, vault: media, active: active,
-                                 initial: editing ? nil : book.page.flatMap { book.readingLayouts[$0.day]?.heights })
+                                 initial: editing || isReference ? nil : book.page.flatMap { book.readingLayouts[$0.day]?.heights })
             }
             .scrollIndicators(.hidden)
             .defaultScrollAnchor(editing ? .bottom : .top, for: .initialOffset)
@@ -466,11 +497,12 @@ struct DiaryComposer: View {
         }
     }
 
-    @ViewBuilder private func content(_ block: DiaryBlock, in passage: Passage, width: CGFloat,
+    @ViewBuilder private func content(_ block: DiaryBlock, in passage: Passage, measure: PaperMeasure,
                                       viewportHeight: CGFloat, bodySize: CGFloat) -> some View {
         if block.kind == .text {
             if !block.text.isEmpty || (editing && (passage.isEmpty || cursor.blockID == block.id)) {
                 input(block, in: passage, cursor: cursor, bodySize: bodySize)
+                    .frame(maxWidth: measure.text)
             }
         } else if let index = passage.blocks.firstIndex(where: { $0.id == block.id }) {
             VStack(spacing: 6) {
@@ -478,13 +510,13 @@ struct DiaryComposer: View {
                                 previous: editing ? passage.neighbor(of: index, direction: -1).map { passage.blocks[$0] } : nil,
                                 next: editing ? passage.neighbor(of: index, direction: 1).map { passage.blocks[$0] } : nil,
                                 previewRows: turnPreview.map { $0.photoRows[block.id] ?? [] },
-                                width: width, editing: editing, vault: media, playback: playback) {
+                                measure: measure, editing: editing, vault: media, playback: playback) {
                     shelf = nil
                     captionCursor.focus(passage: passage.id, block: block.id)
                 } viewImage: { file in
                     activeCursor.dismiss()
                     playback.stop()
-                    openPreview(file, drawing: block.kind == .drawing, viewport: CGSize(width: width, height: viewportHeight))
+                    openPreview(file, drawing: block.kind == .drawing, viewport: CGSize(width: measure.text, height: viewportHeight))
                 } change: { command in
                     guard editing else { return }
                     cursor.editor?.settleComposition()
@@ -505,6 +537,7 @@ struct DiaryComposer: View {
                 if block.supportsCaption && (!block.caption.isEmpty ||
                     (editing && captioning && captionCursor.blockID == block.id)) {
                     input(block, in: passage, cursor: captionCursor, bodySize: bodySize)
+                        .frame(maxWidth: measure.text)
                 }
             }
             .padding(.vertical, 4)
@@ -517,16 +550,41 @@ struct DiaryComposer: View {
             guard editing, let index = passages.firstIndex(where: { $0.id == passage.id }) else { return }
             passages[index].replaceText(updated, replacing: previous, at: Date())
         }
+        .focusEffectDisabled(SkyPlatform.largeScreen)
+    }
+
+    private func writingTools(beside: Bool) -> some View {
+        DiaryWritingTools(add: { toggle(.media, beside: beside) },
+                          format: { toggle(.formatting, beside: beside) },
+                          dismissKeyboard: keyboard,
+                          keyboardPresented: activeCursor.keyboardRequested || shelf != nil,
+                          captioning: captioning, inMargins: beside)
+    }
+
+    // Neither opening a palette nor moving the docked keyboard should
+    // replace the text view or change the width of a line being composed.
+    private func marginTools(width: CGFloat) -> some View {
+        let margin = (width - PaperMeasure.fullText) / 2
+        return VStack(alignment: .leading, spacing: 12) {
+            if let shelf, !captioning {
+                palette(shelf)
+                    .frame(width: PaperMeasure.paletteWidth)
+                    .frame(width: margin)
+                    .transition(.opacity)
+            }
+            writingTools(beside: true)
+                .padding(.leading, PaperMeasure.dateInset(width))
+                .padding(.trailing, width * 0.075)
+        }
+        .padding(.bottom, 20)
     }
 
     @ViewBuilder private func toolbar(width: CGFloat) -> some View {
         if photos.isEmpty {
-            DiaryWritingTools(add: { toggle(.media) },
-                              format: { toggle(.formatting) },
-                              dismissKeyboard: keyboard,
-                              keyboardPresented: activeCursor.keyboardRequested || shelf != nil, captioning: captioning)
-                .padding(.horizontal, max(16, width * 0.06))
-                .padding(.vertical, 6)
+            writingTools(beside: false)
+                .padding(.horizontal, max(16, width * (SkyPlatform.largeScreen ? 0.079 : 0.06), (width - 820) / 2))
+                .padding(.top, 6)
+                .padding(.bottom, SkyPlatform.largeScreen ? 14 : 6)
         } else {
             HStack {
                 ProgressView(value: Double(batch?.completed ?? 0), total: Double(photos.count))
@@ -544,24 +602,29 @@ struct DiaryComposer: View {
             .frame(height: 56)
         }
         if let shelf {
-            Group {
-                switch shelf {
-                case .formatting:
-                    InkPalette(style: cursor.style) { cursor.editor?.apply($0) }
-                case .media:
-                    HStack(spacing: 2) {
-                        mediaButton("照片", .photo, "editor.photo", highlighted: picking) { picking = true }
-                        mediaButton("录音", .sound, "editor.audio", highlighted: recording) { recording = true }
-                        mediaButton("手绘", .nib, "editor.sketch", highlighted: drawing) { drawing = true }
-                    }
-                    .padding(10)
-                }
-            }
-            .modifier(WritingGlass(shape: RoundedRectangle(cornerRadius: 28, style: .continuous)))
-            .padding(.horizontal, 14)
-            .padding(.bottom, 6)
-            .transition(.opacity)
+            palette(shelf)
+                .frame(maxWidth: SkyPlatform.largeScreen ? 406 : .infinity)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+                .transition(.opacity)
         }
+    }
+
+    private func palette(_ panel: Shelf) -> some View {
+        Group {
+            switch panel {
+            case .formatting:
+                InkPalette(style: cursor.style) { cursor.editor?.apply($0) }
+            case .media:
+                HStack(spacing: 2) {
+                    mediaButton("照片", .photo, "editor.photo", highlighted: picking) { picking = true }
+                    mediaButton("录音", .sound, "editor.audio", highlighted: recording) { recording = true }
+                    mediaButton("手绘", .nib, "editor.sketch", highlighted: drawing) { drawing = true }
+                }
+                .padding(10)
+            }
+        }
+        .modifier(WritingGlass(shape: RoundedRectangle(cornerRadius: 28, style: .continuous)))
     }
 
     private var mediaAppearance: some View {
@@ -600,8 +663,12 @@ struct DiaryComposer: View {
         cursor.focus(passage: last.id, block: block.id)
     }
 
-    private func toggle(_ panel: Shelf) {
+    private func toggle(_ panel: Shelf, beside: Bool) {
         guard photos.isEmpty else { return }
+        if beside {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.21)) { shelf = shelf == panel ? nil : panel }
+            return
+        }
         if shelf == panel {
             shelf = nil
             keyboard()
@@ -655,18 +722,18 @@ struct DiaryComposer: View {
             // A completed write can race suspension or the user stopping the picker.
             // Only the first completion for this slot may enter the live draft.
             guard !stoppingImport, batch?.id == current.id, batch?.completed == offset else {
-                if let file { try? FileManager.default.removeItem(at: media.url(for: file)) }
+                if let file { try? media.removeOriginal(at: media.url(for: file)) }
                 continue
             }
             guard let index = passages.firstIndex(where: { $0.id == anchor.passageID }) else {
-                if let file { try? FileManager.default.removeItem(at: media.url(for: file)) }
+                if let file { try? media.removeOriginal(at: media.url(for: file)) }
                 importFailed = true
                 finishImport()
                 return
             }
             if Task.isCancelled && file == nil { return }
             if batch?.append(file, to: &passages[index]) != true, let file {
-                try? FileManager.default.removeItem(at: media.url(for: file))
+                try? media.removeOriginal(at: media.url(for: file))
             }
         }
         guard !Task.isCancelled, batch?.id == current.id else { return }
@@ -758,6 +825,7 @@ private struct ScrollViewBridge: UIViewRepresentable {
 @MainActor
 final class ScrollLookahead {
     weak var scrollView: UIScrollView?
+    lazy var position = PaperPosition()
     private struct Request {
         let pixels: Int
         let token: UUID
