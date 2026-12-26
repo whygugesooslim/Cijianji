@@ -1,153 +1,206 @@
+<div align="center">
+
 中文 · [English](README_EN.md)
 
 # 此间集
 
-> 天地之大，我取此间。无意著书，偶然成集。
+**天地之大，我取此间。无意著书，偶然成集。**
 
-**此间集**用来记下文字、照片、声音和手绘。你可以在六种景色中按日期翻阅，也可以搜索正文、图注或地点，找回一段记录。日记默认留在本机。
+一款本地优先、零账号的个人记录应用，原生支持 **iPhone、iPad 与 Mac**。<br>
+在六款实时绘制的时空景物中安放文字、照片、录音与手绘；以端到端加密文件夹跨端同步，以公开格式的 `.diary` 加密归档永久留存。
 
-**iPhone、iPad 与 Mac 源码预览 · 1.15.0（49）**　[运行方法](#从源码运行) · [发布说明](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.2) · [iPhone 正式版](https://github.com/whygugesooslim/Cijianji/releases/latest)
-
-- **iPhone**　双指展开，随手记下几句话。按住空白处，光尘会向写过的日子汇聚。沿着微光慢慢滑过去，松手就能读到那一天。
-- **iPad**　横屏时双指展开，或轻点空白处选羽毛笔。写到一半可以插入手绘。想对照另一天，先在阅读页轻点图钉，再翻开另一篇或写今天。窗口变窄后，点日期即可换页。
-- **Mac**　将指针移到星光上，按住空格暂读，松开回到原处。按 `⌘F` 检索，用上下键换篇。宽窗左侧列出日期和摘录，右侧直接读到命中句，按回车打开全文。按住 Shift 点一颗星留作参照，再选一篇并读。按 `⌘N` 落笔，`⌘↩` 完成。
-
-三个平台共用「天光初霁」和同一套日记格式。每个窗口各自保留阅读位置，本机同一份日记库一次由一个窗口书写。文件夹同步只传加密的日记、附件和合并所需的信息。
-
-[核心体验](#核心体验) · [隐私、同步与备份](#隐私同步与备份) · [从源码运行](#从源码运行) · [性能基线](#性能基线) · [使用许可](#使用许可) · [开发者自述](#开发者自述) · [版本记录](https://github.com/whygugesooslim/Cijianji/releases)
-
-<p align="center">
-  <a href="Screenshots/ipad-writing.webp"><img src="Screenshots/ipad-writing.webp" width="49%" alt="横屏 iPad 上的正文、录音、落款与屏幕键盘"></a>
-  <a href="Screenshots/mac-search.webp"><img src="Screenshots/mac-search.webp" width="49%" alt="Mac 上用方向键选择检索结果，在右页对照原句"></a>
-  <br>
-  <sub>iPad 横屏书写　·　Mac 检索与预读（示例日记）</sub>
+<p>
+  <a href="https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.2"><img src="https://img.shields.io/badge/预览版-v1.15.0_(49)-9A723A?style=flat-square" alt="v1.15.0 (49) 预览"></a>
+  <img src="https://img.shields.io/badge/平台-iOS%2026+%20%7C%20iPadOS%2026+%20%7C%20macOS%2026+-2E465E?style=flat-square" alt="iOS 26+ | iPadOS 26+ | macOS 26+">
+  <img src="https://img.shields.io/badge/技术栈-Swift%206%20%C2%B7%20Metal%20%C2%B7%20SQLCipher-4A6075?style=flat-square" alt="Swift 6 · Metal · SQLCipher">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/许可协议-非商业使用许可%201.0-6B7B8C?style=flat-square" alt="此间集非商业使用许可协议 1.0"></a>
 </p>
 
-![此间集的首页、选景、书写、阅读、月览和年览，以及六款主题](Screenshots/overview.webp)
+[三端体验](#三端体验) · [六景与手势](#六景与手势) · [书写与封存](#书写时间与封存) · [检索与那年今日](#那年今日与组合检索) · [隐私、同步与备份](#隐私同步与备份) · [从源码运行](#从源码运行) · [性能基线](#性能基线) · [开发者自述](#开发者自述)
+
+</div>
+
+![此间集 1.15.0 总览：天光初霁首页、初次选景、光尘汇聚、书写、图文与录音、月览、年览以及全部六款主题](Screenshots/overview.webp)
+
+> **当前分支说明**：本分支为 **1.15.0（49）三端源码预览**（[发布说明](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.2) · [从源码构建](#从源码运行)）。如需 iPhone 正式版，请前往 [Latest Release](https://github.com/whygugesooslim/Cijianji/releases/latest)。
 
 ---
 
-## 核心体验
+## 三端体验
 
-以下以 iPhone 为例。首页、光尘、选景、月览、年览、书写和阅读取自 1.15.0。部分媒体、设置及操作示意沿用早期版本。
+iPhone、iPad 与 Mac 共用同一套白金星云「天光初霁」、同一份日记数据结构与端到端加密同步格式，但每一端都顺应各自的屏幕比例与交互习惯重新设计——**各窗口独立保留阅读位置，本机同一份日记库一次仅由一个窗口落笔，确保多窗口切换不丢稿、不覆写。**
 
-### 六景与直觉手势
-
-首页没有常驻按钮。写过的日子化作微光，藏在云层、星河与水面里。轻点就能打开一篇日记。按住空白处，光尘从四周涌来，临近星心时收成细缕。慢慢滑向其中一颗，松手即可阅读。
-
-- **展开书写**　双指向外展开就能写，内容会自动保存。点「完成」阅读整篇，点右上角的羽毛笔可以续写。
-- **左右翻篇**　左滑看更早的记录，右滑看更晚的记录，自动跳过空白日期。日期、正文和落款随手指移动，背景保持不动。翻到一半可以停住，也可以往回滑。
-- **捏合回望**：在首页双指捏合一次进入**月览**（轻点日期直读，关闭回原月），再捏合进入**年览**。
-- **轻点空白**：唤出主题、搜索与随机回看；长按主屏幕应用图标也可直达「写下此刻」「搜索」或「随机回看」。
+| 平台 | 核心定位 | 标志性交互 |
+| --- | --- | --- |
+| **iPhone** | 随时落笔，掌中回望 | 双指展开写、捏合看月/年览；按住空白唤起全屏光尘，慢滑亮星、松手直读；左右跟手翻篇 |
+| **iPad** | 横屏对页，提笔从容 | 横屏单页留白书写，轻点图钉将旧篇留在左页对照续写；手绘直连 PencilKit，窄窗自动切为日期切换 |
+| **Mac** | 宽窗掠读，键盘直达 | 指针悬停星光按住 **Space** 暂读、松手回原处；`⌘F` 双栏实时检索预读；按住 **Shift** 点星并排对照 |
 
 <p align="center">
-  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="天光初霁首页"></a>
-  <a href="Screenshots/light-dust.webp"><img src="Screenshots/light-dust.webp" width="32%" alt="按住空白处，白金色光尘汇向星点"></a>
-  <a href="Screenshots/night-dust.webp"><img src="Screenshots/night-dust.webp" width="32%" alt="银汉无声里的光尘"></a>
+  <a href="Screenshots/ipad-spread.webp"><img src="Screenshots/ipad-spread.webp" width="49%" alt="iPad 横屏对页模式：左页图钉固定旧日记录，右页书写今日新篇"></a>
+  <a href="Screenshots/mac-search.webp"><img src="Screenshots/mac-search.webp" width="49%" alt="Mac 宽窗双栏检索：左侧列出命中日期与摘录，右侧实时展开原文并高亮关键词"></a>
   <br>
-  <sub>天光初霁　·　光尘汇聚　·　银汉无声</sub>
+  <sub>iPad 横屏对页对照书写　·　Mac 宽窗双栏检索与实时预读</sub>
+</p>
+
+<p align="center">
+  <a href="Screenshots/mac-spread.webp"><img src="Screenshots/mac-spread.webp" width="49%" alt="Mac 宽窗并排双页对照阅读两篇不同日期的记录"></a>
+  <a href="Screenshots/ipad-writing.webp"><img src="Screenshots/ipad-writing.webp" width="49%" alt="iPad 横屏单页沉浸书写，星云在纸面背后柔和透出"></a>
+  <br>
+  <sub>Mac 按住 Shift 双页并读　·　iPad 横屏单页沉浸书写</sub>
 </p>
 
 <details>
-<summary>查看月览与年览截图</summary>
+<summary>查看 Mac 键盘快捷键一览</summary>
+
+| 快捷键 | 操作 |
+| --- | --- |
+| `⌘N` / `⌘↩` | 写下此刻 / 完成书写 |
+| `⌘⇧N` | 新建独立窗口（各窗独立浏览，互不干扰） |
+| `⌘F` | 打开双栏检索（`↑` / `↓` 逐条预览命中段，`↩` 打开全文） |
+| `⌘Y` | 进入时间总览（月览 / 年览） |
+| `←` / `→` | 阅读更早 / 更近一篇（跳过空白日期） |
+| `Space`（按住） | 指针悬停星光时按住空格暂读，松开回到星空；按 `↩` 留下全文 |
+| `Shift` + 点星 / `⌘⇧P` | 将该篇留作参照页，与另一篇并排对照阅读 |
+| `⌘⇧I` | 书写时插入照片 |
+| `⌘⇧L` | 立即锁定（启用应用锁后） |
+| `Esc` | 返回来处（从阅读回检索，再按一次回到星空） |
+
+</details>
+
+---
+
+## 六景与手势
+
+首页没有常驻按钮与工具栏，静置时本身就是一幅缓缓流动的时空画卷。写过的日子化作细微星光，藏在云层、星河与水面之中。
+
+- **光尘汇聚**：在白星云或暗景空白处轻按停顿，细小的月白与淡金光尘从画面四周错落涌起，沿弧线交织分缕，汇向每一颗有记录的星心。慢滑靠近微亮，松手直读，移出取消。
+- **展开书写**：双指向外展开即刻落笔，自动防抖保存；轻点「完成」切入阅读，点右上角羽毛笔续写。
+- **跟手翻篇**：阅读时左滑看更早、右滑看更晚，自动跳过无记录的空白日期；日期、正文与落款跟手平移而底景静止，中途可停顿或反向收回。
+- **捏合回望**：首页双指捏合一次进入**月览**（轻点日期球直读当篇，关闭回原月），再捏合进入**年览**（楷体「壹、貳…拾貳」嵌入星团与云隙）。
+- **轻点空白**：唤出「主题」「检索」「随机回看」与「那年今日」；长按「主题」直达设置；长按主屏幕应用图标可直达「写下此刻」「搜索」或「随机回看」。
 
 <p align="center">
-  <a href="Screenshots/month.webp"><img src="Screenshots/month.webp" width="40%" alt="月览中的日期分布"></a>
-  <a href="Screenshots/year.webp"><img src="Screenshots/year.webp" width="40%" alt="年览中的月份分布"></a>
+  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="天光初霁首页：清透白金与银蓝星云中点缀着纤细星芒"></a>
+  <a href="Screenshots/light-dust.webp"><img src="Screenshots/light-dust.webp" width="32%" alt="在天光初霁空白处按住，月白淡金光尘成股汇向星点"></a>
+  <a href="Screenshots/night-dust.webp"><img src="Screenshots/night-dust.webp" width="32%" alt="在银汉无声空白处按住，银金色光尘弧线掠过深空银河"></a>
   <br>
-  <sub>月览看日期　·　年览看月份</sub>
+  <sub>天光初霁　·　白昼光尘汇聚　·　银汉无声光尘汇聚</sub>
+</p>
+
+<details>
+<summary>查看交互动图演示与月览、年览实景</summary>
+
+<p align="center">
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp" width="32%" alt="沿浅弧横滑预览六款主题"></a>
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp" width="32%" alt="双指展开触发羽毛笔进入书写页"></a>
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp" width="32%" alt="捏合在首页、月览和年览间连续缩放"></a>
+  <br>
+  <sub>浅弧选景　·　双指展开书写　·　连续捏合缩放（早期交互录屏）</sub>
+</p>
+
+<p align="center">
+  <a href="Screenshots/month.webp"><img src="Screenshots/month.webp" width="36%" alt="2026 年十二月月览中的手写日号光球"></a>
+  <a href="Screenshots/year.webp"><img src="Screenshots/year.webp" width="36%" alt="2026 年年览中的楷体月份星团"></a>
+  <br>
+  <sub>月览（点日直读）　·　年览（楷体月份）</sub>
 </p>
 
 </details>
 
-### 书写、时间与封存
+---
 
-同一天的多次落笔按动笔时间顺排，每段末尾留有一行独立落款，记录当时的当地时间与可选的城市或地点。
+## 书写、时间与封存
 
-- **午夜归昨天**：凌晨 5:00 前动笔默认记在昨天那一页（昨天已封存时写入今天），落款照实记录当下时间。书写时轻点页首日期可在今天与昨天之间切换或删篇；两天均未封存时，点落款可将单段移至另一天并保留原时间。
-- **落笔无悔**：今天与昨天的记录可续写、修改或删除，更早的日子自动封存为只读；长按「完成」至圆环走满可提前封存。若当天存在封存后的另存段落，可在阅读页右上角切换对照。
-- **图文声画**：轻点「＋」可穿插或单独留下照片、录音和手绘。
-  - **文字**：点「Aa」设置标题、小标题、字号、墨色与行内样式；阅读纯文字短句时，字号与留白会随篇幅自然舒展。
-  - **照片**　同一段里相邻的无图注照片会按原序和原比例自动拼排。长按可写图注、调整顺序、拆分或合并照片组。轻点照片可全屏查看，放大后拖动图片即可看清局部细节。
-  - **录音**　沿波形左右拖动调整播放进度，上下滑动翻看正文。来电或耳机断开时自动暂停，轻点波形从原处继续听。录音结束后若保存中断，下次打开并解锁时会按原日期补入。无法完整恢复的录音会单独保留在本机，并在应用内提示。
-  - **手绘**：独立画布支持换色、粗细、橡皮与撤销，长按可添加或修改图注。
+同一天内的多次落笔按动笔时间自然顺排，每段末尾留有一行低调的落款，忠实记下当时的**当地时间**以及可选的**城市或地点**（跨时区旅行后回看仍保持写下那一刻的当地时刻）。
+
+- **凌晨五点前归昨天**：当地 `00:00 – 04:59` 动笔默认翻到昨天那一页（昨天已封存则归今天），落款照实写着此刻的日期与时间。书写时轻点页首日期可在今天与昨天之间切换或删篇；两天均未封存时，轻点落款可将单段移至另一天并保留原始落款。
+- **落笔无悔，两日自动封存**：今天与昨天的记录可自由续写、润色或删除，更早的日子自动封存为只读；长按「完成」至淡金圆环走满可主动提前封存。若封存后又有新补充（或跨设备冲突版本），将以「另存页」形式妥善保留在右上角供对照查看。
+- **文字、照片、录音与手绘**：轻点「＋」可穿插或单独留下任意媒体，原件独立加密保存（系统相册删图后依然可看、可导出）。
+  - **排版与样式**：点「Aa」设置标题、小标题、字号、墨色与行内强调（UTF-16 独立样式范围保存，不割裂数字字体）；回读纯文字短句时，字号与留白会随篇幅自然放大舒展。
+  - **照片拼排与大图细节**：同段内相邻无图注照片按原序和原比例自动拼排矩形，长按可加图注、调序、拆组或合组；全屏查看 4,800 万像素高清大图时按需局部解码，保留拍摄信息与广色域细节。
+  - **流式加密录音**：波形横拖调进度、竖拖滚正文，来电或断耳机自动暂停；长录音按需分块解密流式播放，不落盘明文副本。录音收尾遇意外中断时支持跨进程自动补入，异常文件独立保护并提示。
+  - **透明留白手绘**：独立画布支持换色、笔刷、橡皮、撤销与图注，阅读时隐去画框，保留原始笔迹与透明留白。
 
 <p align="center">
-  <a href="Screenshots/writing.webp"><img src="Screenshots/writing.webp" width="32%" alt="键盘上方的正文和落款"></a>
-  <a href="Screenshots/reading.webp"><img src="Screenshots/reading.webp" width="32%" alt="读一段关于河边散步的记录"></a>
-  <a href="Screenshots/photos-audio.webp"><img src="Screenshots/photos-audio.webp" width="32%" alt="按顺序拼排的湖景照片、图注和录音波形"></a>
+  <a href="Screenshots/writing.webp"><img src="Screenshots/writing.webp" width="32%" alt="天光初霁纸面上的清爽书写界面与液态玻璃控件"></a>
+  <a href="Screenshots/reading.webp"><img src="Screenshots/reading.webp" width="32%" alt="简洁呼吸感的随笔阅读排版"></a>
+  <a href="Screenshots/photos-audio.webp"><img src="Screenshots/photos-audio.webp" width="32%" alt="自动拼排的湖景照片、居中图注、城市落款与录音波形"></a>
   <br>
-  <sub>书写　·　阅读　·　照片与录音</sub>
+  <sub>书写　·　阅读　·　照片拼排、图注与录音</sub>
 </p>
 
 <details>
-<summary>查看短句、录音与长文排版示例</summary>
+<summary>查看短句、文字配录音与长文排版示例</summary>
 
 <p align="center">
-  <a href="Screenshots/short-note.webp"><img src="Screenshots/short-note.webp" width="32%" alt="一句话的字号和留白"></a>
-  <a href="Screenshots/voice-note.webp"><img src="Screenshots/voice-note.webp" width="32%" alt="段落之间的录音播放控件"></a>
-  <a href="Screenshots/long-note.webp"><img src="Screenshots/long-note.webp" width="32%" alt="带标题的长文排版"></a>
+  <a href="Screenshots/short-note.webp"><img src="Screenshots/short-note.webp" width="32%" alt="一句话短句自动放大字号并舒展留白"></a>
+  <a href="Screenshots/voice-note.webp"><img src="Screenshots/voice-note.webp" width="32%" alt="段落之间的录音波形播放控件"></a>
+  <a href="Screenshots/long-note.webp"><img src="Screenshots/long-note.webp" width="32%" alt="带标题的长文阅读排版"></a>
   <br>
-  <sub>短句　·　文字与录音　·　长文</sub>
+  <sub>短句自适应字号　·　图文与录音混排　·　长文层次</sub>
 </p>
 
 </details>
 
-### 那年今日与组合检索
+---
+
+## 那年今日与组合检索
 
 给偶遇和寻找各留一条路：
 
-- **那年今日**：往年的今天有记录时，轻点首页空白即可看到「那年今日」，从最近一年读起，左右翻页或点页底年份跳转。当天读过后首页自动收起，在空白搜索页中仍可随时重看。
-- **组合检索**：同时检索正文、图注、城市、地点与另存段落，支持按整年或起止日期筛选，以及在「全部 / 照片 / 录音 / 手绘」间切换。
-
-| 输入 | 搜索结果 |
-| --- | --- |
-| `杭州 雨` | 用空格分开关键词，查找同一天内同时出现「杭州」和「雨」的记录（可跨段落与落款） |
-| `杭州 雨 -西湖` | 在上述结果中，排除当天提到「西湖」的记录 |
-| `下雨` | 原词匹配优先，随后列出按字序合计最多隔三个汉字的匹配（如「下了一夜雨」） |
-| `“下雨”` | 用中文或英文双引号查找连续出现的原词 |
-| `！？` | 查找连用这两个标点的记录 |
-| `雨 -😊` | 查找写到「雨」的日子，排除出现过 😊 的日期 |
-| `二〇二六 café` | 查找同一天写到「二〇二六」和 `café` 的记录。后一个词也能匹配 `Cafe` 和 `CAFÉ` |
-
-<details>
-<summary>更多筛选说明</summary>
-
-- 轻点日历图标可选整年或指定起止日期（含首尾两天）。
-- 搜索框留空时，切换到「照片」或「手绘」按篇列出当天首条图注；无图注时显示媒体类型，无需解码原件。
-- 检索时间较长时，搜索框下方会显示「正在检索…」。结果摘要会把多行原文连成一行，标出匹配的文字。
-
-</details>
-
-### 主题与字体
-
-三款亮景（天光初霁、一川入梦、云间朝暮）与三款暗景（星海拾遗、银汉无声、吉光片羽）沿底部浅弧排列。选中「一川入梦」后再点水面或标题，可在**水纹**与**琉璃**间切换；「云间朝暮」的云隙光色会随当天首笔当地时间变化。
-
-长按菜单里的「主题」，或点选景页右上角齿轮进入设置，可预览并切换正文字体（默认手写楷体，另含原版、宋体、细苹方），并配置「跟随系统切换主题」与「每次随机」。
+- **那年今日**：当往年的今天留有记录时，轻点首页空白即可看到楷体题字「那年今日」，从最近一年读起，左右翻看或点页底年份直达。当天读过后首页不再打扰，在空白检索面板中仍可随时重看。
+- **组合检索**：毫秒级跨字段检索正文、照片/手绘图注、城市、地点与另存段落；支持叠加**整年 / 起止日期范围**与 **全部 / 照片 / 录音 / 手绘** 媒体筛选。空词切换至「照片」或「手绘」时直接列出图注摘要，不解码原图。
 
 <p align="center">
-  <a href="Screenshots/theme-arc.webp"><img src="Screenshots/theme-arc.webp" width="32%" alt="首次选景时，天光初霁的缩略图位于浅弧正中"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp" width="32%" alt="一川入梦的水面从连续的波纹渐变为彩色琉璃切面"></a>
-  <a href="Screenshots/theme-fragments.webp"><img src="Screenshots/theme-fragments.webp" width="32%" alt="选中吉光片羽时，选景背景、题字和进入按钮随之转为深色主题"></a>
+  <a href="Screenshots/search-on-this-day.webp"><img src="Screenshots/search-on-this-day.webp" width="32%" alt="iPhone 底部检索抽屉：关键词搜索、媒体筛选玻璃滑块与那年今日年份入口"></a>
+  <a href="Screenshots/mac-search.webp"><img src="Screenshots/mac-search.webp" width="64%" alt="Mac 宽窗双栏检索与右侧实时预读高亮"></a>
   <br>
-  <sub>天光初霁　·　一川入梦的水纹与琉璃（早期演示）　·　吉光片羽</sub>
+  <sub>iPhone 检索抽屉与「那年今日」　·　Mac 宽窗双栏检索与实时预读</sub>
+</p>
+
+| 查询示例 | 匹配逻辑 |
+| --- | --- |
+| `杭州 雨` | 空格分词，查找**同一天**同时出现「杭州」和「雨」的记录（可跨段落、图注与落款） |
+| `杭州 雨 -西湖` | 同上，同时排除当天任意字段提到「西湖」的日期 |
+| `下雨` | 原词命中优先，随后列出按字序合计隔至多三个汉字的近距匹配（如「下了一夜雨」） |
+| `“下雨”` | 中英文双引号强制精确查找连续原词 |
+| `！？` / `雨 -😊` | 原生支持标点连用与 Emoji 精确检索及排除 |
+| `二〇二六 café` | 兼容年份中的 `〇`、扩展汉字、大小写与重音折叠（可匹配 `Cafe`、`CAFÉ`） |
+
+---
+
+## 主题与字体
+
+三款亮景（**天光初霁**、**一川入梦**、**云间朝暮**）与三款暗景（**星海拾遗**、**银汉无声**、**吉光片羽**）沿底部清透浅弧排列，全部由代码实时或 Metal 预制生成，不短循环、不挪旧点。
+
+- **一川入梦**：选中后再轻点水面或题字，可在**水纹**与**琉璃**两种材质间柔和过渡。
+- **云间朝暮**：云隙透光色温随当天第一笔记录的确切当地时间自然流转。
+- **自动换景与字体**：支持「跟随系统切换主题」（明暗各记手选）与「每次随机」；内置授权字体，支持**手写楷体**（默认）、原版、宋体与细苹方实时预览切换。
+
+<p align="center">
+  <a href="Screenshots/theme-arc.webp"><img src="Screenshots/theme-arc.webp" width="32%" alt="初次选景时的浅弧主题轮盘，天光初霁居中"></a>
+  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp" width="32%" alt="一川入梦在水纹与琉璃切面之间渐变"></a>
+  <a href="Screenshots/theme-fragments.webp"><img src="Screenshots/theme-fragments.webp" width="32%" alt="选景页选中吉光片羽时的深色界面"></a>
+  <br>
+  <sub>天光初霁浅弧选景　·　一川入梦（水纹 / 琉璃）　·　吉光片羽</sub>
 </p>
 
 <details>
-<summary>查看六款主题的首页实景</summary>
+<summary>展开查看全部六款主题首页实景</summary>
 
 <p align="center">
-  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="天光初霁的白色星云和细星"></a>
-  <a href="Screenshots/clouds.webp"><img src="Screenshots/clouds.webp" width="32%" alt="云间朝暮的云层与光隙"></a>
-  <a href="Screenshots/river.webp"><img src="Screenshots/river.webp" width="32%" alt="一川入梦的水面与波光"></a>
+  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="天光初霁"></a>
+  <a href="Screenshots/clouds.webp"><img src="Screenshots/clouds.webp" width="32%" alt="云间朝暮"></a>
+  <a href="Screenshots/river.webp"><img src="Screenshots/river.webp" width="32%" alt="一川入梦"></a>
   <br>
   <sub>天光初霁　·　云间朝暮　·　一川入梦</sub>
 </p>
 
 <p align="center">
-  <a href="Screenshots/starlight.webp"><img src="Screenshots/starlight.webp" width="32%" alt="星海拾遗的深色星云"></a>
-  <a href="Screenshots/milky-way.webp"><img src="Screenshots/milky-way.webp" width="32%" alt="银汉无声的银河与星光"></a>
-  <a href="Screenshots/fragments.webp"><img src="Screenshots/fragments.webp" width="32%" alt="吉光片羽的明亮碎片"></a>
+  <a href="Screenshots/starlight.webp"><img src="Screenshots/starlight.webp" width="32%" alt="星海拾遗"></a>
+  <a href="Screenshots/milky-way.webp"><img src="Screenshots/milky-way.webp" width="32%" alt="银汉无声"></a>
+  <a href="Screenshots/fragments.webp"><img src="Screenshots/fragments.webp" width="32%" alt="吉光片羽"></a>
   <br>
   <sub>星海拾遗　·　银汉无声　·　吉光片羽</sub>
 </p>
@@ -158,83 +211,65 @@
 
 ## 隐私、同步与备份
 
-使用此间集无需注册账号。应用锁和加密备份共用一把恢复密钥，文件夹同步使用独立的同步恢复密钥。
+此间集**不设账号体系、不接入任何自有服务器**。你的数据只存在于本机、你自主授权的同步目录，以及你亲自导出的加密备份里。
 
-| 能力 | 存放与流转方式 | 加密与凭据 | 核心特性 |
+| 防护层 | 存储与流转 | 加密与凭据 | 核心设计 |
 | --- | --- | --- | --- |
-| **应用锁** | 本机 SQLCipher 数据库 + 分块加密媒体 | 日记密码 / 面容 ID / 双重验证 + **应用锁恢复密钥** | 锁定时隐藏旧稿但允许**免解锁隔离书写**，下次解锁自动合入 |
-| **文件夹同步** | 用户自选的专用空文件夹（如 iCloud 云盘） | 本机端到端加密后写入 + **独立同步恢复密钥** | 不上传数据库与密钥；多端离线合篇，封存冲突另存对照 |
-| **加密备份** | 单个 `.diary` 加密归档文件 | 与**应用锁共用恢复密钥**（32 位十六进制） | 支持整包验证、只补缺日恢复，以及本机完整性检查与缺失附件补回 |
-| **离线读取与导出** | App 明文导出 / 电脑端离线解包 | 公开格式 + [`Tools/unpack_diary.py`](Tools/unpack_diary.py) | 无需此间集、Apple 账号或网络，可导出按天 Markdown、原件与 JSON |
+| **应用锁** | 本机 SQLCipher 数据库 + 1 MiB 分块 AES-GCM 媒体流 | 日记密码 / 面容 ID / 双重验证 + **应用锁恢复密钥** | 锁定时完全隐去旧稿，仍支持**免解锁隔离书写**，下次解锁自动合入 |
+| **文件夹同步** | 用户自选专用空目录（如 iCloud 云盘任意目录） | 端到端本机加密批次 + **独立同步恢复密钥** | 绝不上传数据库与密钥；多端离线合篇，**1.15.0 新增「核对异稿」**保护同段并发改删 |
+| **加密备份** | 单文件 `.diary` 认证归档 | 与应用锁**共用恢复密钥**（32 位十六进制） | 逐块核验至文件尾、非破坏性补缺恢复、本机完整性检查与缺失附件单件补回 |
+| **永久离线解包** | App 明文/PDF 导出 + 电脑端开源解包脚本 | 公开[二进制规范](Tools/FORMAT.md) + [`unpack_diary.py`](Tools/unpack_diary.py) | 仅需 Python 即可离线解出按天 Markdown、原件与 JSON，不依赖此间集、Apple 账号或网络 |
 
-> **提示**：应用锁/备份恢复密钥（8 组 × 4 字符）与文件夹同步恢复密钥（8 组 × 8 字符）彼此独立，且**均只在首次生成时显示一次**，请与备份文件分开妥善保管。
-
-<details>
-<summary>应用锁设置、解锁方式与锁定时书写</summary>
-
-- **解锁方式**：支持日记密码（六位数字、自定数字或混合密码）、面容 ID 快捷解锁（同时可用日记密码）、以及面容与密码双重验证。切到后台立即遮挡画面，默认 1 分钟后上锁，可在设置中调整锁定间隔。
-- **本机回看记录**　河面上已点亮的日期和「那年今日」的查看日期随本机记录一起保存。开启应用锁后，两者一同加密，上锁时从内存中清除。
-- **锁定时书写**：应用锁定时，首页隐藏全部旧记录。只要 iPhone 已解锁，仍可双指展开写下新内容；点「完成」仅可回读和续改本次内容，离开后需解锁查看。新内容单独加密暂存，下次解锁时自动并入对应日期（遇已封存篇则另存）。
-- **应急解锁与重设**：重新录入面容后，先用日记密码解锁并重新授权面容 ID。面容失效或忘记密码时，通过 iPhone 系统身份验证配合完整恢复密钥即可进入或重设密码。
+> **重要**：**应用锁/备份恢复密钥**（8 组 × 4 字符）与**文件夹同步恢复密钥**（8 组 × 8 字符）彼此完全独立，且**均只在首次生成时显示一次**，请与备份文件分开妥善留存。
 
 <p align="center">
-  <a href="Screenshots/theme-settings.webp"><img src="Screenshots/theme-settings.webp" width="32%" alt="主题页右上角的齿轮打开设置"></a>
-  <a href="Screenshots/settings.webp"><img src="Screenshots/settings.webp" width="32%" alt="设置中可管理应用锁、备份恢复、导出和本机储存空间"></a>
-  <a href="Screenshots/app-lock.webp"><img src="Screenshots/app-lock.webp" width="32%" alt="开启应用锁时可选六位数字、自定数字或混合密码"></a>
+  <a href="Screenshots/theme-settings.webp"><img src="Screenshots/theme-settings.webp" width="32%" alt="主题页右上角齿轮进入设置"></a>
+  <a href="Screenshots/settings.webp"><img src="Screenshots/settings.webp" width="32%" alt="1.15.0 设置页：应用锁、正文字体、文件夹同步、加密备份、导出与本机储存空间"></a>
+  <a href="Screenshots/app-lock.webp"><img src="Screenshots/app-lock.webp" width="32%" alt="应用锁配置页：支持日记密码、面容 ID 与双重验证及自动锁定时间"></a>
   <br>
-  <sub>设置入口　·　设置与储存空间参考　·　密码类型</sub>
+  <sub>设置入口　·　1.15.0 设置总览　·　应用锁与解锁方式</sub>
 </p>
 
-</details>
-
 <details>
-<summary>文件夹同步配置步骤与合并规则</summary>
+<summary>应用锁详解：解锁方式、锁定时书写与应急重设</summary>
 
-每台设备分别选择同一个专用文件夹。可以把它建在 iCloud 云盘里。「我的 iPhone」或「我的 iPad」里的本地文件夹只留在这台设备。
-
-1. iPad 和 iPhone 打开「设置」→「文件夹同步」，Mac 打开「此间」→「资料与同步…」。在第一台设备上新建并选择一个**专用的空文件夹**。
-2. 按顺序记下同步恢复密钥（8 组 × 8 字符），完成核对后开启同步。
-3. 待云盘将文件夹同步至另一台设备后，在该设备选择同一个文件夹并输入同一把同步恢复密钥。
-
-**记录如何合并**
-
-- 正文、图注、删除记录与附件均在本机加密后再写入文件夹，每台设备独立维护本机数据库与搜索索引。
-- 回到前台、解锁或完成书写时自动核对，也可点「现在同步」手动触发；同步时间取决于云盘自身的传输进度。
-- 同一天在不同设备上写下的段落按落笔时间排列。主动封存后，另一台设备对原文的修改会另存，方便对照阅读。如果两台设备封存的版本有冲突，此间集会保留本机和文件夹里的两个版本，暂缓合并当天的记录。
-- 同一段在离线期间被分别改写，或一端改写、另一端删除时，先保留异稿和原件，其他日期照常同步。打开「核对异稿」，按日期查看。尚未封存且能确认来源时，选择「保留各稿」即可分别留下不同内容。遇到删除，保留另一端的修改。
-- 1.14.8 及更早版本沿用兼容的文件夹格式，但缺少上述未封存段落的保护。所有设备升级到 1.15.0 前，请避免在不同设备上同时改写或删除同一段。
-- 同步按日期分批进行。某天缺少附件或某个批次的文件损坏时，其余完整的记录仍可同步。补齐附件或修复文件后，再次同步即可补入。
-- 关闭同步后，本机和文件夹里的记录都会保留。本机保存的同步密钥可用于重新连接同一文件夹。要换文件夹，先关闭同步。
-- 如需移除密钥，关闭同步后点「忘记本机保存的同步密钥」。可以只忘记上次连接的文件夹，也可以清除本机保存的全部同步密钥。再次连接时，输入对应的同步恢复密钥。
-
-**整理同步文件夹**
-
-在「文件夹同步」里点「整理同步文件夹」，选择「整理旧批次」。此间集会先核对新批次，再清理已被替代的旧批次。整理时还会清除同步留下的临时文件，前提是能确认文件来源，且创建和最后修改时间都在 30 天以前。
-
-若有超过 30 天未被记录引用的附件，还可以选「同时移出未引用附件…」，另选一个空文件夹。附件会以加密形式另存，核对通过后才从同步文件夹移出。
+- **解锁与锁定策略**：支持 6 位数字、自定长度数字或混合密码（至少 8 位），可选面容 ID 快捷解锁或「面容 + 密码」双重验证。切到后台立即遮挡画面，支持立即 / 1 分钟（默认）/ 5 分钟 / 15 分钟 / 自定分钟 / 仅重启时上锁；连续输错采用跨重启单调时钟指数退避。
+- **本机回看痕迹保护**：河面点亮记录与「那年今日」查看日期随主库一同加密，上锁时从内存中彻底清除。
+- **锁定时隔离书写**：上锁后首页只显示无私人痕迹的纯净天空，但仍可双指展开或通过桌面快捷方式写下此刻。本次内容以独立临时密钥加密暂存，点「完成」仅可回读本次，离开即隐藏，下次认证解锁时自动合入对应日期（若当天已封存则安全另存）。
+- **应急解锁与重设**：重新录入面容后先用日记密码解锁再重新授权；忘记密码或生物识别不可用时，通过系统设备认证配合完整恢复密钥即可进入或重设密码，且不会悄悄更换恢复密钥。
 
 </details>
 
 <details>
-<summary>加密备份、导出与电脑端离线解包</summary>
+<summary>文件夹同步详解：跨端配置、异稿保护与目录整理</summary>
 
-在「设置」→「加密备份与恢复」中，可以导出、验证或恢复一份 `.diary` 备份。打开备份时，使用创建这份文件时的恢复密钥。
+在 iPhone / iPad 打开「设置 → 文件夹同步」，或在 Mac 打开「此间 → 资料与同步…」，选择建在 **iCloud 云盘**（或其他支持文件提供方的云盘）中的同一个**专用空文件夹**：
 
-| 操作 | 说明 |
-| --- | --- |
-| 导出加密备份 | 将全部记录与媒体原件封装为单个加密的 `.diary` 文件 |
-| 选择备份并验证 | 逐块核验至文件末尾，显示天数与原件数，不改动本机记录 |
-| 选择备份并恢复 | 补入本机缺少的日期。已有记录的日期保留本机版本，遇到差异时列出相应日期 |
+1. 首台设备新建并选中专用空文件夹，抄录并核对 **同步恢复密钥（8 组 × 8 字符）** 后开启同步。
+2. 待目录同步至其他设备后，在新设备选择同一目录并输入同一把同步恢复密钥即可双向合入。
 
-在「本机储存空间」里点「检查完整性」。如果缺少原件，点「补回缺失附件」并选择一份备份。恢复记录和补回附件时，即使正文相同，封存时间或删除记录有差异的日期也会列出来。
+**合并与容错机制**
 
-在「导出日记」里，可选单篇、多篇、日期范围或全部记录。选「日记册 PDF」时，录音以波形和时长呈现。要保留可播放的录音，选「文字和原始媒体」。也可以单独导出「纯文字」。这些文件以明文保存，照片原件保留拍摄信息。
+- 每台设备维护独立的本机数据库与搜索索引，同步目录中只存放不可变的端到端加密批次与附件，不依赖设备时钟或文件修改时间。
+- 同一天不同设备的独立落笔按实际动笔时间顺排；主动封存后的异机修改保留在另存页对照。
+- **1.15.0 异稿保护**：同一未封存段落在离线期间被多端分别改写，或一端改写、另一端删除时，系统先暂缓该日合并并完整保留各方正文与附件，其余日期继续正常同步；打开「**核对异稿**」即可按日审阅并选择「保留各稿」。（1.14.8 及更早版本目录格式兼容，但在全部设备升级至 1.15.0 前请避免跨端同时改删同一未封存段落。）
+- 某天缺件或单个批次损坏时，仅隔离该批次，其余完整日期照常同步；关闭同步不删两端数据，并可按需选择「忘记本机保存的同步密钥」。
+- **整理同步文件夹**：支持「整理旧批次」（先校验替代批次，并清理超过 30 天且来源可辨的临时文件）与「移出超过 30 天未引用的附件」（加密另存至独立空目录并回读校验后再移出）。
 
-备份和导出时，此间集在后台逐日读取记录。如果期间保存了新改动，应用会丢弃这次生成的文件，保留最新记录。导出 PDF 时，即使正在排版长文或多张照片，也可以中途取消。
+</details>
+
+<details>
+<summary>加密备份、明文/PDF 导出与电脑端离线解包</summary>
+
+- **`.diary` 加密备份（设置 → 加密备份与恢复）**：
+  - **导出加密备份**：以 60 万轮 PBKDF2-HMAC-SHA256 与 1 MiB 分块 AES-256-GCM 将全部日记与原件打包为单个认证文件。
+  - **验证备份**：逐块认证至文件末尾并校验结束帧，报告天数与去重原件数，不修改本机库。
+  - **恢复与补回附件**：恢复只补缺日，遇到同日差异（含封存时间与删除记录差异）保留本机并列出日期；在「本机储存空间 → 检查完整性」发现缺失原件时，可直接从历史备份中单件校验补回。
+- **明文与日记册导出**：支持单篇、多选、日期范围或全库导出为 **日记册 PDF**（录音以波形与时长排版）、**文字与原始媒体**（保留完整可播录音与照片 EXIF）或 **纯文字**。后台逐日读取，编辑发生时自动丢弃过期成品，排版全程可随时取消。
 
 **电脑端离线解包（无需此间集、Apple 账号或网络）**
 
-准备 Python 3.9+，在 `Tools` 目录运行（Windows 可将 `python3` 换为 `py`）：
+准备 Python 3.9+，在 `Tools/` 目录执行（Windows 可将 `python3` 换为 `py`）：
 
 ```sh
 python3 -m pip install cryptography
@@ -242,7 +277,7 @@ python3 unpack_diary.py 日记.diary --verify
 python3 unpack_diary.py 日记.diary --output 我的记录 --json
 ```
 
-安装依赖后即可完全离线运行，按提示隐藏输入恢复密钥即可。输出目录包含按天命名的 `YYYY-MM-DD.md`（保留标题与样式，照片、手绘内嵌，录音链接指向 `media/`）以及可选的 `journal.json`。完整二进制布局与数据结构见 [Tools/FORMAT.md](Tools/FORMAT.md)。
+在隐藏提示中输入恢复密钥即可离线校验，或解包为按天命名的 `YYYY-MM-DD.md`（保留标题、样式、内嵌照片/手绘、图注与 `media/` 录音链接）及可选结构化 `journal.json`。完整格式说明见 [Tools/FORMAT.md](Tools/FORMAT.md)。
 
 </details>
 
@@ -250,48 +285,55 @@ python3 unpack_diary.py 日记.diary --output 我的记录 --json
 
 ## 从源码运行
 
-建议用独立的应用标识、样本日记和新建的专用文件夹试用。真机 Apple Pencil、Mac 个人团队签名和三台设备通过 iCloud 云盘的完整联测仍待验证。
+> **预览试用建议**：建议使用独立应用标识、样本日记与新建专用同步目录试用。真机 Apple Pencil、Mac 个人团队签名以及三端经 iCloud 云盘的长期联测仍待进一步验证。
 
-在 Mac 上安装 Xcode 26.3 或更新版本，使用 Swift 6。运行目标为 iPadOS 26、macOS 26 或 iOS 26 及以上。以下命令取得本次预览的源码。
+### 环境要求与克隆
+
+- **工具链**：macOS 装有 **Xcode 26.3+**（Swift 6）
+- **运行系统**：iOS 26+ / iPadOS 26+ / macOS 26+
 
 ```sh
-git clone --branch v1.15.0-preview.2 --single-branch https://github.com/whygugesooslim/Cijianji.git
+git clone --branch preview/three-platforms --single-branch https://github.com/whygugesooslim/Cijianji.git
 cd Cijianji
 open Diary.xcodeproj
 ```
 
-在 Xcode 选择方案和设备后按 `⌘R`。首次构建会拉取 [SQLCipher.swift 4.22.0](https://github.com/sqlcipher/SQLCipher.swift/tree/4.22.0)。
+选择对应方案与设备按 `⌘R` 运行。首次构建会自动拉取 [SQLCipher.swift 4.22.0](https://github.com/sqlcipher/SQLCipher.swift/tree/4.22.0)，并自动调用 [选景预制工具](Tools/Scenery/bake.sh)（Metal）或 [Mac 图标工具](Tools/mac_icon.py)。
 
-| 平台 | 方案 | 运行目标 |
+| 目标平台 | Xcode 方案 | 运行目标 |
 | --- | --- | --- |
-| iPad | `Diary` | iPad 模拟器或已签名的 iPad |
-| Mac | `DiaryMac` | My Mac |
-| iPhone | `Diary` | iPhone 模拟器或已签名的 iPhone |
+| **iPhone** | `Diary` | iPhone 模拟器或已签名 iPhone |
+| **iPad** | `Diary` | iPad 模拟器或已签名 iPad |
+| **Mac** | `DiaryMac` | My Mac |
 
-iPad 和 iPhone 共用[选景预制工具](Tools/Scenery/bake.sh)，Mac 的[图标工具](Tools/mac_icon.py)从同一枚日间图标生成桌面图标。Xcode 构建时会自动运行相应工具。
+### 真机与签名配置
 
-模拟器可直接运行。真机或需要使用系统钥匙串的 Mac 构建，请在 Xcode 登录 Apple 账号，将[签名模板](Config/Local.xcconfig.example)复制为 `Config/Local.xcconfig`，填写自己的 `DIARY_BUNDLE_ID` 与 `DEVELOPMENT_TEAM`。Mac 目标会自动追加 `.mac`。[工程配置](Config/Diary.xcconfig)只在本机读取这份文件。试用时请使用与在用版本不同的标识。
+模拟器可直接免配置运行。如需部署至真机或使用系统钥匙串的 Mac 构建：
 
-### 目录结构
+1. 在 Xcode 登录 Apple 账号。
+2. 将 [Config/Local.xcconfig.example](Config/Local.xcconfig.example) 复制为 `Config/Local.xcconfig`（已被 `.gitignore` 忽略）。
+3. 填入自己的 `DIARY_BUNDLE_ID` 与 `DEVELOPMENT_TEAM`（Mac 目标会自动追加 `.mac`）。[Config/Diary.xcconfig](Config/Diary.xcconfig) 会自动加载该本机配置。
 
-| 路径 | 职责 |
+### 工程架构
+
+| 目录 | 职责说明 |
 | --- | --- |
-| `Diary/App/` | 应用入口、全局状态协调与文件夹同步接入 |
-| `Diary/Domain/` | 日记领域模型、凌晨归日、落款与封存规则 |
-| `Diary/Storage/` | SQLCipher 持久化、检索索引、同步合并与锁定书写暂存 |
-| `Diary/Sky/` | 六款时空景物构图、光尘动画与离屏/Metal 绘制 |
-| `Diary/Composer/` | 富文本样式范围、照片拼排、录音与手绘编辑器 |
-| `Diary/Privacy/` | 应用锁、恢复密钥与 1 MiB 分块加密媒体流 |
-| `Diary/Transfer/` | `.diary` 加密备份、验证恢复与 PDF/明文导出 |
-| `Diary/UI/` | 首页、月览、年览、读写转场与设置面板 |
-| `Diary/Mac/`、`MacTests/` | 原生 Mac 窗口、书写、检索与定向测试 |
-| `Tools/` | 离线解包脚本 [`unpack_diary.py`](Tools/unpack_diary.py)、[备份格式说明](Tools/FORMAT.md) 与选景生成工具 |
+| `Diary/App/` | 应用入口、多窗口协调（`LibraryWindows`）、快捷入口与文件夹同步调度 |
+| `Diary/Domain/` | 日历归属日（5:00 AM 分界）、落款与主动/自然封存领域模型 |
+| `Diary/Storage/` | SQLCipher 持久化、混合检索索引、分批同步合并、异稿核对与锁定写入暂存 |
+| `Diary/Sky/` | 六款时空景物构图、统一 `FirstLight` 白星云公式、光尘物理与 C/Metal 绘制 |
+| `Diary/Composer/` | UTF-16 样式范围富文本、照片拼排、流式加密录音与 PencilKit 手绘 |
+| `Diary/Privacy/` | 应用锁、PBKDF2 凭据、恢复密钥与 1 MiB 分块 AES-GCM 媒体流 |
+| `Diary/Transfer/` | `.diary` 加密归档生成/校验/恢复与可取消 PDF/明文导出 |
+| `Diary/UI/` | iPhone / iPad 共享界面、横屏对页（`PadSpread`）、浅弧选景与液态玻璃控件 |
+| `Diary/Mac/`、`MacTests/` | 原生 AppKit/SwiftUI Mac 窗口、空格暂读、双栏检索、并读与桌面专项测试 |
+| `Tools/` | 离线解包脚本 [`unpack_diary.py`](Tools/unpack_diary.py)、[归档格式规范](Tools/FORMAT.md)、选景与图标生成工具 |
 
 <details>
-<summary>运行自动化测试</summary>
+<summary>运行自动化测试与跨语言归档验证</summary>
 
-- 在 Xcode 中按 `⌘U` 运行单元测试与界面测试。如需运行系统相册和文件选择器集成测试，请使用名称以 `DiaryIntegration-` 开头的专用模拟器，并在相册中放入至少两张样本照片。
-- 安装 Python 3.9+ 与 `cryptography` 后，可在仓库根目录执行 `python3 -B Tools/test_archive.py`，由 Swift 生成临时备份并与 Python 离线工具交叉校验。
+- **Xcode 测试**：按 `⌘U` 运行对应方案的单元与界面测试。如需运行系统相册与文件选择器集成测试，请使用名称以 `DiaryIntegration-` 开头的专用模拟器，并在相册放入至少两张样本图。
+- **跨语言备份互验**：安装 Python 3.9+ 与 `cryptography` 后，在仓库根目录运行 `python3 -B Tools/test_archive.py`，由 Swift 生成临时加密归档并与 Python 离线解包器交叉核对。
 
 </details>
 
@@ -299,19 +341,18 @@ iPad 和 iPhone 共用[选景预制工具](Tools/Scenery/bake.sh)，Mac 的[图�
 
 ## 性能基线
 
-以下数据来自 iPhone 模拟器和 Mac 本机上的样本测试。
+以下数据均在 iPhone 模拟器与 Mac 本机上使用合成样本实测：
 
-| 场景 | 样本条件 | 实测结果 | 测试入口 |
+| 场景 | 测试样本与条件 | 实测结果 | 测试入口 |
 | --- | --- | --- | --- |
-| **加密照片预览与放大（1.14.7）** | iPhone 模拟器，4,800 万像素 JPEG，先载入宽 1,170 像素的预览，再读取 1,600 × 1,200 像素的局部 | 预览约 43 毫秒，局部约 18 毫秒，测试进程峰值内存约 68 MiB | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
-| **多语检索（1.14.6）** | 模拟器上的加锁库含 3,650 天记录，每天 2,048 字，另加常用符号。两个关键词各查 3 次 | 查 `二〇二六` 的耗时中位数为 73 毫秒，查 `café` 为 79 毫秒 | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
-| **图文长篇滚动（1.14.4）** | 在一篇含 200 张照片的记录中上下滚动，往返一次 | 照片进入可视区域共 384 次，每次都已载入。位图缓存峰值为 `31.5 MiB` | [ComposerTests.swift](Tests/ComposerTests.swift) |
-| **混合检索（1.14.2）** | 加锁库含 3,650 天的记录，每天 2,048 字，另加常用符号。选取 `iPhone拍照`、`5公里`、`！？`、`😊` 等 10 组查询，每组测 3 次 | 各组查询耗时的中位数为 `66～77 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
-| **单/组合检索首批返回** | 3,650 天 × 2,048 字加锁库，各测 24 次（含防抖） | 单关键词 p95 约 `154 ms`，组合约 `187 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
-| **文件夹同步** | Mac 双加锁库，3,650 天 + 730 份附件（115 批） | 逐篇与逐字节一致，二次同步零新增文件 | [FolderSyncTests.swift](Tests/FolderSyncTests.swift) · [SynchronizationTests.swift](Tests/SynchronizationTests.swift) |
-| **高清照片细节放大（1.12.4）** | 8,064 × 6,048 的加密照片和 16,384 × 3,800 的全景照片，各依次读取两块细节 | 进程峰值内存分别为 `98 MiB` 和 `111 MiB` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
-| **返回首页绘制** | 六款主题各同屏七篇，预绘命中各测 5 次 | 主线程定位与绘制中位数 `0.09～0.28 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
-| **备份验证与完整性检查** | 64 MiB 加密附件（1 MiB 分块）/ 3,650 天库 | 验证 `123–129 ms` / 约 `275 ms`，内存增量 `< 3 MiB` | [test_archive.py](Tools/test_archive.py) |
+| **加密大图预览与局部放大** | 4,800 万像素加密 JPEG：先载 1,170px 预览，再读 1,600×1,200 局部 | 预览 `~43 ms`，局部 `~18 ms`，进程峰值 `~68 MiB` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
+| **多语与特殊符号检索** | 3,650 天 × 2,048 字加锁库，查 `二〇二六` / `café` 与 10 组混排/Emoji 词 | 数据库中位数 `66 – 79 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
+| **首批检索延迟（含防抖）** | 3,650 天 × 2,048 字加锁库，24 次采样 | 单关键词 p95 `~154 ms`，组合检索 p95 `~187 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
+| **200 图长篇往返滚动** | 单篇 200 张照片往返滚动一次 | 384/384 次入屏即就绪，位图缓存峰值 `31.5 MiB` | [ComposerTests.swift](Tests/ComposerTests.swift) |
+| **十年库双端文件夹同步** | Mac 双加锁库，3,650 天 + 730 份附件（115 批） | 逐篇与逐字节一致，二次同步零新增文件 | [FolderSyncTests.swift](Tests/FolderSyncTests.swift) · [SynchronizationTests.swift](Tests/SynchronizationTests.swift) |
+| **超清与全景双细节放大** | 8,064×6,048 加密图与 16,384×3,800 全景图串行读取双局部 | 进程峰值内存 `98 MiB` / `111 MiB` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
+| **返回首页绘制** | 六款主题各同屏 7 篇，预绘命中各测 5 次 | 主线程定位与绘制中位数 `0.09 – 0.28 ms` | [PerformanceTests.swift](Tests/PerformanceTests.swift) |
+| **备份验证与完整性检查** | 64 MiB 分块加密附件 / 3,650 天归档 | `123 – 129 ms` / `~275 ms`，内存增量 `< 3 MiB` | [test_archive.py](Tools/test_archive.py) |
 
 <details>
 <summary>早期版本的优化前后对照记录（1.8.3 – 1.12.x）</summary>
