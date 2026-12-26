@@ -658,25 +658,6 @@ final class PerformanceTests: XCTestCase {
         }
     }
 
-    func testWhiteDustMatchesEveryOpacityIncludingUnalignedTail() {
-        // Deliberately offset the surface and leave canaries at both ends.
-        let count = 8 + 256 + 7
-        var pixels = [UInt8](repeating: 0, count: count * 4 + 2)
-        pixels[0] = 13
-        pixels[pixels.count - 1] = 71
-        var expected = pixels
-        for i in 8..<count {
-            let opacity = (i - 8) % 256
-            let offset = 1 + 4 * i
-            pixels[offset + 3] = UInt8(opacity)
-            let d = 255 - opacity
-            let value = UInt8(255 - (d * d * d + 32512) / 65025)
-            for j in 0..<4 { expected[offset + j] = value }
-        }
-        pixels.withUnsafeMutableBufferPointer { sky_white_dust($0.baseAddress! + 1, Int32(count)) }
-        XCTAssertEqual(pixels, expected)
-    }
-
     func testSkyRenderingAndDustBaseline() throws {
         func ms(_ d: Duration) -> Double {
             Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15

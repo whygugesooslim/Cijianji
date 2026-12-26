@@ -17,6 +17,8 @@ struct WritingReview: Identifiable, Sendable {
 }
 
 extension JournalStore {
+    func hasIncomingWriting() throws -> Bool { try db.hasStagedDays() }
+
     func conflictDays(cipher: SyncCipher) throws -> [Day] {
         try db.stagedDays().compactMap { try pendingReview($0.day, cipher: cipher)?.day }.sorted(by: >)
     }

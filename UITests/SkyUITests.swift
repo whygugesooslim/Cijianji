@@ -37,16 +37,24 @@ final class SkyUITests: XCTestCase {
         XCTAssertTrue(button.waitForNonExistence(timeout: 4))
     }
 
+    // A coarse grid keeps the cloud contours without comparing individual
+    // grains, shimmering day markers or small changes in the sky clock.
+    private func luminance(_ field: XCUIElement, width: Int = 12, height: Int = 26) throws -> [UInt8] {
+        let image = try XCTUnwrap(field.screenshot().image.cgImage)
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        try pixels.withUnsafeMutableBytes { bytes in
+            let gray = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+            gray.interpolationQuality = .high
+            gray.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        return pixels
+    }
+
     // Sample the actual paper behind the text, independent of the simulator's appearance.
     private func checkPaper(_ field: XCUIElement, light: Bool) throws {
-        let image = try XCTUnwrap(field.screenshot().image.cgImage)
-        var pixels = [UInt8](repeating: 0, count: 64)
-        try pixels.withUnsafeMutableBytes { bytes in
-            let gray = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: 8, height: 8,
-                bitsPerComponent: 8, bytesPerRow: 8, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
-            gray.draw(image, in: CGRect(x: 0, y: 0, width: 8, height: 8))
-        }
-        let level = pixels.reduce(0) { $0 + Int($1) } / 64
+        let pixels = try luminance(field, width: 8, height: 8)
+        let level = pixels.reduce(0) { $0 + Int($1) } / pixels.count
         if light { XCTAssertGreaterThan(level, 170) }
         else { XCTAssertLessThan(level, 100) }
     }
@@ -457,6 +465,26 @@ final class SkyUITests: XCTestCase {
         wait(app.buttons["theme.confirm"]).tap()
         let all = app.descendants(matching: .any)
         let sky = wait(all["sky.surface"])
+        // Leave the launch window before opening the selector. A first
+        // entry has no earlier day to bookmark when returning from paper.
+        let blank = sky.coordinate(withNormalizedOffset: CGVector(dx: 0.18, dy: 0.24))
+        blank.press(forDuration: 0.04, thenDragTo: sky.coordinate(withNormalizedOffset: CGVector(dx: 0.18, dy: 0.79)),
+                    withVelocity: .fast, thenHoldForDuration: 0.3)
+        blank.tap()
+        wait(app.buttons["sky.theme"]).tap()
+        wait(app.buttons["theme.river"]).tap()
+        wait(app.buttons["theme.whiteNebula"]).tap()
+        wait(app.buttons["theme.close"])
+        let selected = try luminance(app)
+        func checkCloud(_ reference: [UInt8], _ home: [UInt8], line: UInt = #line) {
+            // Omit the title, status bar and fan of theme cards.
+            let rows = (12 * 4)..<(12 * 16)
+            let error = rows.reduce(0) { $0 + abs(Int(reference[$1]) - Int(home[$1])) }
+            XCTAssertLessThan(error, 9 * rows.count, "天光初霁取景跳变", line: line)
+        }
+        app.buttons["theme.close"].tap()
+        let before = try luminance(wait(sky))
+        checkCloud(selected, before)
         sky.pinch(withScale: 2, velocity: 1.5)
         let editor = wait(app.textViews["editor.text"].firstMatch)
         editor.tap()
@@ -466,6 +494,7 @@ final class SkyUITests: XCTestCase {
         wait(app.buttons["reader.close"]).tap()
 
         let day = wait(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sky.day.'")).firstMatch)
+        checkCloud(before, try luminance(sky))
         let date = String(day.identifier.dropFirst("sky.day.".count))
         let period = String(date.prefix(7))
         wait(sky).pinch(withScale: 0.5, velocity: -1.5)

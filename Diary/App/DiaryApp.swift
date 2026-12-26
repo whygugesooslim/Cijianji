@@ -559,8 +559,9 @@ private struct Home: View {
 
     private func compose() {
         guard !book.writing else { return }
-        let offset = SkyPlatform.largeScreen && theme == .whiteNebula && book.page == nil
-            ? skyLayout.camera.scroll : nil
+        // A new entry has no day bookmark yet. Keep the visible cloud until the page closes.
+        let camera = SkyPlatform.largeScreen ? skyLayout.camera : SkyCache.camera
+        let offset = theme == .whiteNebula && book.page == nil ? camera.scroll : nil
         book.perform {
             try await book.start()
             writingScroll = offset
@@ -631,6 +632,7 @@ private struct Home: View {
         }
         .onChange(of: lock.status) { _, state in
             if state == .locked, !publicDesk {
+                writingScroll = nil
                 book.firstScreen?.clear()
                 if !book.busy { panel = nil }
                 overview = false
@@ -676,7 +678,7 @@ private struct Home: View {
                     guard ready == theme, !covered, phase == .active,
                           ready != .cloudDream || book.cloudHours != nil else { return }
                     readyTheme = ready
-                    if !book.writing { writingScroll = nil }
+                    if book.page == nil || book.returning { writingScroll = nil }
                     if book.returning {
                         if let visit = book.revisit, visit.source == .search {
                             panel = .search(visit.bookmark, returningTo: book.page?.day)

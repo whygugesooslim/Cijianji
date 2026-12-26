@@ -6,14 +6,22 @@
 
 **Cijianji** is a journal for text, photos, voice recordings, and sketches. Browse by date across six landscapes or search by text, caption, or place. Your entries stay on your device by default.
 
-**iPad and Mac source preview · 1.15.0 (49)**　[Build instructions](#build-from-source) · [Release notes](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.1) · [Stable iPhone release](https://github.com/whygugesooslim/Cijianji/releases/latest)
+**iPhone, iPad and Mac source preview · 1.15.0 (49)**　[Build instructions](#build-from-source) · [Release notes](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.2) · [Stable iPhone release](https://github.com/whygugesooslim/Cijianji/releases/latest)
 
+- **iPhone**　Spread two fingers to start writing. Hold a quiet spot in the sky and watch the light gather around days with entries. Slide toward a star and lift to read.
 - **iPad**　In landscape, spread two fingers or tap the sky and choose the quill to write. Insert a sketch as you go. Pin an entry while reading, then open another day or write alongside it. Tap the date to switch pages in a narrow window.
-- **Mac**　Point to a star and hold Space to read. Release to return, or press Return to keep the entry open. Use `⌘F` and the arrow keys to read matching passages in a wide window. Shift-click a star to pin it, then choose another to read alongside it. Use `⌘N` to write and `⌘↩` to finish.
+- **Mac**　Point to a star and hold Space to read. Release to return. Press `⌘F` to search and use the arrow keys to move between results. A wide window shows the matching sentence beside the results. Press Return for the full entry. Shift-click a star to keep it open alongside another day. Use `⌘N` to write and `⌘↩` to finish.
 
-Each window keeps its own reading position. One window can write to a library at a time. Folder Sync carries encrypted entries, attachments, and the metadata required to merge them. Try this preview with sample entries and a new, dedicated folder. Apple Pencil on hardware, personal-team signing on Mac, and three-device sync over iCloud Drive still need testing.
+All three apps share the Daybreak Nebula sky and the same journal format. Each window remembers its own reading position. One window at a time can write to a local library. Folder Sync transfers encrypted entries, attachments and the information needed to merge them.
 
 [Core Experience](#core-experience) · [Privacy, Sync & Backup](#privacy-sync--backup) · [Build from Source](#build-from-source) · [Performance Baseline](#performance-baseline) · [License](#license) · [Developer's Note](#developers-note) · [Releases](https://github.com/whygugesooslim/Cijianji/releases)
+
+<p align="center">
+  <a href="Screenshots/ipad-writing.webp"><img src="Screenshots/ipad-writing.webp" width="49%" alt="Writing beside a recording with the onscreen keyboard open on iPad"></a>
+  <a href="Screenshots/mac-search.webp"><img src="Screenshots/mac-search.webp" width="49%" alt="Finding a passage in a Mac window with the matching sentence beside the results"></a>
+  <br>
+  <sub>iPad in landscape · Search and read on Mac (sample entries)</sub>
+</p>
 
 ![Overview of Cijianji's home screen, theme picker, writing, reading, month and year views, and six themes](Screenshots/overview.webp)
 
@@ -21,11 +29,11 @@ Each window keeps its own reading position. One window can write to a library at
 
 ## Core Experience
 
-The screenshots below show the iPhone app.
+The examples below show the iPhone app. Home, light trails, theme selection, calendar views, writing and reading were captured in 1.15.0. Some media, settings and gesture examples come from earlier releases.
 
 ### Six Worlds & Intuitive Gestures
 
-The home screen has no persistent buttons—left alone, it reads like a living wallpaper. Days you have written about rest as quiet points of light inside clouds, nebulae, and water. Tap to open an entry, or press and hold empty space to watch fine motes of light drift toward your recorded days; slide slowly to illuminate one, and lift to read.
+The home screen has no persistent buttons. Days with entries glimmer in the clouds, stars and water. Tap a light to open a day. Hold empty space to see broad streams of dust taper into fine threads as they reach the stars. Slide to a light and lift to read.
 
 - **Spread to write**. Spread two fingers on the home screen to start writing. Your work saves automatically. Tap **Done** to read the entry or the quill in the upper right to continue writing.
 - **Swipe between entries**. Swipe left for earlier entries and right for later ones. Days without entries are skipped. The date, text, and stamps follow your finger while the background stays still. You can pause or reverse direction mid-swipe.
@@ -33,11 +41,11 @@ The home screen has no persistent buttons—left alone, it reads like a living w
 - **Tap empty space**: Reveal themes, search, and a random memory. Long-pressing the app icon on the Home Screen also offers quick actions for writing, searching, and revisiting a random day.
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp" width="32%" alt="Swiping along the arc to preview all six themes"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp" width="32%" alt="Spreading two fingers on the home screen to open the writing page"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp" width="32%" alt="Pinching from the home screen into month view and year view"></a>
+  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="Daybreak Nebula at rest"></a>
+  <a href="Screenshots/light-dust.webp"><img src="Screenshots/light-dust.webp" width="32%" alt="Light gathering around entries in Daybreak Nebula"></a>
+  <a href="Screenshots/night-dust.webp"><img src="Screenshots/night-dust.webp" width="32%" alt="Light trails in the Milky Way"></a>
   <br>
-  <sub>Arc theme picker · Spread to write · Pinch for month & year views</sub>
+  <sub>Daybreak Nebula · Gathering light · Milky Way</sub>
 </p>
 
 <details>
@@ -65,8 +73,8 @@ Multiple notes written on the same day flow together chronologically, each closi
   - **Sketches**: Dedicated canvas with color, stroke width, eraser, and undo; long-press to add or edit captions.
 
 <p align="center">
-  <a href="Screenshots/writing.webp"><img src="Screenshots/writing.webp" width="32%" alt="Writing interface with keyboard, body text, and passage stamp"></a>
-  <a href="Screenshots/reading.webp"><img src="Screenshots/reading.webp" width="32%" alt="Reading layout of the completed entry"></a>
+  <a href="Screenshots/writing.webp"><img src="Screenshots/writing.webp" width="32%" alt="Writing with the keyboard open"></a>
+  <a href="Screenshots/reading.webp"><img src="Screenshots/reading.webp" width="32%" alt="Reading a short entry about a walk by the river"></a>
   <a href="Screenshots/photos-audio.webp"><img src="Screenshots/photos-audio.webp" width="32%" alt="Automatically tiled photos with caption and audio waveform"></a>
   <br>
   <sub>Writing · Reading · Photos & voice</sub>
@@ -122,7 +130,7 @@ Long-press **Themes** from the home menu—or tap the gear icon in the theme pic
   <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp" width="32%" alt="River of Dreams transitioning between ripples and glass facets"></a>
   <a href="Screenshots/theme-fragments.webp"><img src="Screenshots/theme-fragments.webp" width="32%" alt="Fleeting Fragments dark theme preview"></a>
   <br>
-  <sub>Daybreak Nebula · River of Dreams (Ripples & Glass) · Fleeting Fragments</sub>
+  <sub>Daybreak Nebula · River of Dreams (earlier surface demo) · Fleeting Fragments</sub>
 </p>
 
 <details>
@@ -182,7 +190,7 @@ You can use Cijianji without an account. App Lock and encrypted backups share on
 <details>
 <summary>Folder Sync setup & merge behavior</summary>
 
-To read and write the same journal across multiple devices, place the dedicated sync folder in iCloud Drive (choosing "On My iPhone" keeps files local to that device):
+Choose the same dedicated folder on each device. You can use a folder in iCloud Drive. Folders in On My iPhone or On My iPad stay on that device.
 
 1. On iPad or iPhone, open **Settings → Folder Sync**. On Mac, open **此间 → 资料与同步…**. Create and choose a **dedicated empty folder** on the first device.
 2. Record the Sync Recovery Key (8 groups × 8 characters) in order, complete the confirmation check, and enable sync.
@@ -193,7 +201,8 @@ To read and write the same journal across multiple devices, place the dedicated 
 - Text, captions, tombstones, and attachments are encrypted locally before writing; each device maintains its own local database and search index.
 - Sync checks run automatically on launch, foregrounding, unlock, and finishing an entry, or manually via **Sync Now**. Delivery latency between devices depends on your cloud drive provider.
 - Passages written on different devices for the same day appear in the order you wrote them. After you seal an entry, later edits from another device are kept separately for comparison. If two sealed versions conflict, Cijianji keeps both the local copy and the copy in the sync folder and defers merging that day.
-- If two devices edit the same passage offline, or one deletes it while another edits it, this preview keeps both versions and their original media for review. Only the affected day waits. Older clients lack this protection. Avoid concurrent edits to a passage when mixing versions.
+- If two devices edit the same passage offline, or one edits it while the other deletes it, the app keeps the conflicting versions and their original media. Other days continue syncing. Open **核对异稿** to review a day. For an unsealed entry with a known history, **保留各稿** lets you keep the distinct versions. An edit survives a concurrent deletion.
+- Version 1.14.8 and earlier use a compatible folder format but lack this protection for unsealed passages. Until every device runs 1.15.0, avoid editing or deleting the same passage concurrently on different devices.
 - Sync runs in batches of complete days. A missing attachment or a damaged batch can wait while other entries sync. Once the files are repaired or restored, sync again to bring in the remaining entries.
 - Turning sync off keeps your entries on the device and in the folder. The device keeps the sync key so you can reconnect to the same folder. Turn sync off before switching folders.
 - To remove saved keys, turn sync off and tap **忘记本机保存的同步密钥**. You can forget the most recent folder’s key or all sync keys on this device. To reconnect, enter the corresponding Sync Recovery Key.
@@ -241,10 +250,12 @@ Enter your recovery key at the hidden prompt. Output includes daily `YYYY-MM-DD.
 
 ## Build from Source
 
+Use a separate app identifier, sample entries and a new dedicated folder for the preview. Hardware testing with Apple Pencil, Mac signing with a personal team and a three-device iCloud Drive trial are still pending.
+
 Use Xcode 26.3 or later on a Mac with Swift 6. Targets require iPadOS 26, macOS 26, or iOS 26 or later. To check out this preview, run
 
 ```sh
-git clone --branch v1.15.0-preview.1 --single-branch https://github.com/whygugesooslim/Cijianji.git
+git clone --branch v1.15.0-preview.2 --single-branch https://github.com/whygugesooslim/Cijianji.git
 cd Cijianji
 open Diary.xcodeproj
 ```

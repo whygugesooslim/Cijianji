@@ -23,8 +23,8 @@ struct SkyProjection {
         let w = size.width, h = size.height
         angle = smooth(0.5 + log(w / h) / 0.62) * .pi / 2
         c = cos(angle); s = sin(angle)
-        let span = max(c * w + s * h, (s * w + c * h) / SkyTexture.aspect)
-        canvas = CGSize(width: span, height: span * SkyTexture.aspect)
+        let span = max(c * w + s * h, (s * w + c * h) / SkyCanvas.aspect)
+        canvas = CGSize(width: span, height: span * SkyCanvas.aspect)
         inverse = SIMD4(Float(c * w / span), Float(-s * h / span),
                         Float(s * w / canvas.height), Float(c * h / canvas.height))
     }

@@ -59,7 +59,7 @@ struct DesktopPage: View {
     let size: CGSize
     let role: Role
     let active: Bool
-    var hit: Match?
+    var hit: DesktopSearchPreview?
     @State private var alternate = false
     @State private var palette = false
     @State private var expanded: UUID?
@@ -73,12 +73,17 @@ struct DesktopPage: View {
         return !writing && !entry.late.isEmpty && (entry.passages.isEmpty || (role == .primary ? book.late : alternate))
     }
     private var parts: [Passage] {
-        if let hit { return hit.passage(in: entry).map { [$0] } ?? [] }
+        if let hit { return [hit.passage] }
         if writing { return book.passages }
-        return secondary ? entry.late : entry.passages
+        let original = secondary ? entry.late : entry.passages
+        let onlyText = right ? book.desk == nil && book.textOnly : role == .reference && book.textReference
+        return onlyText ? original.map(\.textForReading) : original
     }
-    private var measure: PaperMeasure { PaperMeasure(width: size.width, room: 0.6, height: size.height) }
-    private var header: CGFloat { min(124, max(84, size.height * 0.135)) }
+    private var measure: PaperMeasure {
+        // Search already accounts for the column gap and outer margins.
+        PaperMeasure(width: size.width, room: 0.6, height: size.height, pageMargin: hit == nil ? nil : 14)
+    }
+    private var header: CGFloat { DesktopFirstScreen.header(size.height) }
     private var side: CGFloat { max(27, min(78, size.width * 0.072)) }
     private var right: Bool { role == .primary }
 
@@ -102,7 +107,7 @@ struct DesktopPage: View {
                         ForEach(parts) { part in
                             passage(part)
                         }
-                        if right, !writing, let origin = book.anniversary {
+                        if right, book.desk == nil, !writing, let origin = book.anniversary {
                             ScrollView(.horizontal) {
                                 HStack(spacing: 18) {
                                     ForEach(book.years, id: \.self) { day in
@@ -122,7 +127,7 @@ struct DesktopPage: View {
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.top, min(40, size.height * 0.035))
+                    .padding(.top, hit == nil ? DesktopFirstScreen.inset(size.height) : 9)
                     .padding(.bottom, 78)
                     .scrollTargetLayout()
                 }
@@ -131,8 +136,15 @@ struct DesktopPage: View {
                 .onChange(of: book.focusBlock, initial: true) { _, id in
                     if writing, let id { reader.scrollTo(id, anchor: .center) }
                 }
+                .onAppear {
+                    if let hit, hit.location {
+                        expanded = hit.passage.id
+                        reader.scrollTo(hit.passage.id)
+                    }
+                }
                 .mask {
-                    LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.038),
+                    LinearGradient(stops: [.init(color: .clear, location: 0),
+                                           .init(color: .black, location: hit == nil ? 0.038 : min(0.038, 9 / max(1, size.height))),
                                            .init(color: .black, location: 0.948), .init(color: .clear, location: 1)],
                                    startPoint: .top, endPoint: .bottom)
                 }
@@ -173,15 +185,29 @@ struct DesktopPage: View {
             }
             if role == .reference {
                 symbol("pin.slash", "取消并读") { book.unpin() }
-            } else if right && !writing && !book.comparing {
+            } else if right && book.desk == nil && !writing && !book.comparing {
                 symbol("pin", "留作参照") { book.pin(entry.day, in: store) }
             }
             Spacer(minLength: 3)
             if writing {
                 tools
-                DiaryFinishButton(isWriting: true, action: { book.run { try await book.finish() } },
-                                  seal: { book.run { try await book.finish(sealing: true) } })
-                    .help("完成书写 ⌘↩　长按满圈封存")
+                if book.desk != nil {
+                    Button { book.run { try await book.finish() } } label: { JournalGlyph.check }
+                        .buttonStyle(JournalButtonStyle()).accessibilityLabel("完成书写")
+                        .help("完成书写 ⌘↩")
+                } else {
+                    DiaryFinishButton(isWriting: true, action: { book.run { try await book.finish() } },
+                                      seal: { book.run { try await book.finish(sealing: true) } })
+                        .help("完成书写 ⌘↩　长按满圈封存")
+                }
+            } else if book.desk != nil, let library = book.library {
+                if entry.editable(in: WritingWindow()) {
+                    DiaryFinishButton(isWriting: false, action: {
+                        book.compose(in: library, day: entry.day, locked: true)
+                    }, seal: {}).help("继续书写")
+                }
+                symbol("xmark", "结束本次书写") { book.run { try await book.commitForClose() } }
+                    .keyboardShortcut(.cancelAction)
             } else if role != .preview {
                 if !entry.late.isEmpty && !entry.passages.isEmpty {
                     symbol(secondary ? "book" : "clock.arrow.circlepath", secondary ? "回看原文" : entry.additionalTitle) {
@@ -189,7 +215,7 @@ struct DesktopPage: View {
                     }
                 }
                 if right {
-                    if !secondary, entry.editable(in: WritingWindow()), let library = book.library {
+                    if !secondary, !book.textOnly, entry.editable(in: WritingWindow()), let library = book.library {
                         DiaryFinishButton(isWriting: false, action: { book.compose(in: library, day: entry.day) }, seal: {})
                             .help("继续书写")
                     } else if entry.sealedAt != nil {
@@ -236,7 +262,7 @@ struct DesktopPage: View {
             ForEach(part.blocks) { block in
                 if block.kind == .text {
                     if writing || !block.isEmpty {
-                        DesktopInk(book: book, passage: part.id, block: block, editing: writing, active: active)
+                        DesktopInk(book: book, passage: part.id, block: block, editing: writing, active: active, preview: hit)
                             .frame(width: measure.text, alignment: .leading)
                             .overlay(alignment: .topLeading) {
                                 if writing && part.isEmpty && parts.allSatisfy(\.isEmpty) {
@@ -250,13 +276,14 @@ struct DesktopPage: View {
                 } else {
                     let caption = block.supportsCaption && (writing || !block.text.isEmpty)
                     let audio = block.kind == .audio
-                    DesktopAttachment(block: block, measure: measure, media: store.media, editing: writing, active: active)
+                    DesktopAttachment(block: block, measure: measure, media: store.media, editing: writing,
+                                      firstScreen: right ? book.firstScreen : nil, active: active)
                         .frame(width: audio ? measure.single : measure.text)
                         .padding(.top, audio ? 7 : 16)
                         .padding(.bottom, audio ? 0 : caption ? 6 : 10)
                         .contextMenu { if writing { mediaActions(part, block) } }
                     if caption {
-                        DesktopInk(book: book, passage: part.id, block: block, editing: writing, active: active)
+                        DesktopInk(book: book, passage: part.id, block: block, editing: writing, active: active, preview: hit)
                             .frame(width: measure.text).padding(.bottom, 7).id(block.id)
                     }
                 }
@@ -279,6 +306,7 @@ struct DesktopPage: View {
                 .padding(.top, 16).padding(.bottom, 22)
                 .frame(width: measure.text, alignment: .trailing)
                 .help(writing ? "修改地点或移动这次落笔" : part.displayPlace ?? "")
+                .id(part.id)
             }
         }
     }

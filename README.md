@@ -6,14 +6,22 @@
 
 **此间集**用来记下文字、照片、声音和手绘。你可以在六种景色中按日期翻阅，也可以搜索正文、图注或地点，找回一段记录。日记默认留在本机。
 
-**iPad 和 Mac 源码预览 · 1.15.0（49）**　[运行方法](#从源码运行) · [发布说明](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.1) · [iPhone 正式版](https://github.com/whygugesooslim/Cijianji/releases/latest)
+**iPhone、iPad 与 Mac 源码预览 · 1.15.0（49）**　[运行方法](#从源码运行) · [发布说明](https://github.com/whygugesooslim/Cijianji/releases/tag/v1.15.0-preview.2) · [iPhone 正式版](https://github.com/whygugesooslim/Cijianji/releases/latest)
 
+- **iPhone**　双指展开，随手记下几句话。按住空白处，光尘会向写过的日子汇聚。沿着微光慢慢滑过去，松手就能读到那一天。
 - **iPad**　横屏时双指展开，或轻点空白处选羽毛笔。写到一半可以插入手绘。想对照另一天，先在阅读页轻点图钉，再翻开另一篇或写今天。窗口变窄后，点日期即可换页。
-- **Mac**　将指针移到星光上，按住空格暂读，松开回到原处，按回车留下这一篇。用 `⌘F` 检索，宽窗里可用上下键逐条读命中段落。按住 Shift 点一颗星留作参照，再选一篇并读。`⌘N` 落笔，`⌘↩` 完成。
+- **Mac**　将指针移到星光上，按住空格暂读，松开回到原处。按 `⌘F` 检索，用上下键换篇。宽窗左侧列出日期和摘录，右侧直接读到命中句，按回车打开全文。按住 Shift 点一颗星留作参照，再选一篇并读。按 `⌘N` 落笔，`⌘↩` 完成。
 
-每个窗口保留自己的阅读位置，同一份日记库一次由一个窗口书写。文件夹同步只传日记、附件和合并所需的加密数据。预览建议用独立样本库和新建的专用目录试用。真机 Apple Pencil、Mac 个人团队签名和三台设备经 iCloud 云盘的完整联测仍待验证。
+三个平台共用「天光初霁」和同一套日记格式。每个窗口各自保留阅读位置，本机同一份日记库一次由一个窗口书写。文件夹同步只传加密的日记、附件和合并所需的信息。
 
 [核心体验](#核心体验) · [隐私、同步与备份](#隐私同步与备份) · [从源码运行](#从源码运行) · [性能基线](#性能基线) · [使用许可](#使用许可) · [开发者自述](#开发者自述) · [版本记录](https://github.com/whygugesooslim/Cijianji/releases)
+
+<p align="center">
+  <a href="Screenshots/ipad-writing.webp"><img src="Screenshots/ipad-writing.webp" width="49%" alt="横屏 iPad 上的正文、录音、落款与屏幕键盘"></a>
+  <a href="Screenshots/mac-search.webp"><img src="Screenshots/mac-search.webp" width="49%" alt="Mac 上用方向键选择检索结果，在右页对照原句"></a>
+  <br>
+  <sub>iPad 横屏书写　·　Mac 检索与预读（示例日记）</sub>
+</p>
 
 ![此间集的首页、选景、书写、阅读、月览和年览，以及六款主题](Screenshots/overview.webp)
 
@@ -21,11 +29,11 @@
 
 ## 核心体验
 
-以下截图以 iPhone 为例。
+以下以 iPhone 为例。首页、光尘、选景、月览、年览、书写和阅读取自 1.15.0。部分媒体、设置及操作示意沿用早期版本。
 
 ### 六景与直觉手势
 
-首页没有常驻按钮，单拿出来就是一张流动的景物。写过的日子化作微光藏在云层、星河与水面中：轻点即可翻开；按住空白处，细小的光尘会向有记录的位置汇聚，慢滑靠近微亮，松手直读。
+首页没有常驻按钮。写过的日子化作微光，藏在云层、星河与水面里。轻点就能打开一篇日记。按住空白处，光尘从四周涌来，临近星心时收成细缕。慢慢滑向其中一颗，松手即可阅读。
 
 - **展开书写**　双指向外展开就能写，内容会自动保存。点「完成」阅读整篇，点右上角的羽毛笔可以续写。
 - **左右翻篇**　左滑看更早的记录，右滑看更晚的记录，自动跳过空白日期。日期、正文和落款随手指移动，背景保持不动。翻到一半可以停住，也可以往回滑。
@@ -33,11 +41,11 @@
 - **轻点空白**：唤出主题、搜索与随机回看；长按主屏幕应用图标也可直达「写下此刻」「搜索」或「随机回看」。
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp" width="32%" alt="沿浅弧横滑，依次预览天光初霁、一川入梦、星海拾遗、吉光片羽、银汉无声和云间朝暮"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp" width="32%" alt="首页上的两个指印向外分开，羽毛笔落下，画面切到随笔书写页"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp" width="32%" alt="在首页捏合查看当月日期，再捏合查看全年十二个月"></a>
+  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="天光初霁首页"></a>
+  <a href="Screenshots/light-dust.webp"><img src="Screenshots/light-dust.webp" width="32%" alt="按住空白处，白金色光尘汇向星点"></a>
+  <a href="Screenshots/night-dust.webp"><img src="Screenshots/night-dust.webp" width="32%" alt="银汉无声里的光尘"></a>
   <br>
-  <sub>滑动选景　·　双指展开书写　·　捏合查看月览和年览</sub>
+  <sub>天光初霁　·　光尘汇聚　·　银汉无声</sub>
 </p>
 
 <details>
@@ -65,8 +73,8 @@
   - **手绘**：独立画布支持换色、粗细、橡皮与撤销，长按可添加或修改图注。
 
 <p align="center">
-  <a href="Screenshots/writing.webp"><img src="Screenshots/writing.webp" width="32%" alt="书写界面的键盘、正文和落款"></a>
-  <a href="Screenshots/reading.webp"><img src="Screenshots/reading.webp" width="32%" alt="同一段文字完成后的阅读排版"></a>
+  <a href="Screenshots/writing.webp"><img src="Screenshots/writing.webp" width="32%" alt="键盘上方的正文和落款"></a>
+  <a href="Screenshots/reading.webp"><img src="Screenshots/reading.webp" width="32%" alt="读一段关于河边散步的记录"></a>
   <a href="Screenshots/photos-audio.webp"><img src="Screenshots/photos-audio.webp" width="32%" alt="按顺序拼排的湖景照片、图注和录音波形"></a>
   <br>
   <sub>书写　·　阅读　·　照片与录音</sub>
@@ -122,7 +130,7 @@
   <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp" width="32%" alt="一川入梦的水面从连续的波纹渐变为彩色琉璃切面"></a>
   <a href="Screenshots/theme-fragments.webp"><img src="Screenshots/theme-fragments.webp" width="32%" alt="选中吉光片羽时，选景背景、题字和进入按钮随之转为深色主题"></a>
   <br>
-  <sub>天光初霁　·　一川入梦的水纹与琉璃　·　吉光片羽</sub>
+  <sub>天光初霁　·　一川入梦的水纹与琉璃（早期演示）　·　吉光片羽</sub>
 </p>
 
 <details>
@@ -182,7 +190,7 @@
 <details>
 <summary>文件夹同步配置步骤与合并规则</summary>
 
-要在多台设备间读写同一份记录，可将专用同步文件夹建在 iCloud 云盘（选「我的 iPhone」则仅留本机）：
+每台设备分别选择同一个专用文件夹。可以把它建在 iCloud 云盘里。「我的 iPhone」或「我的 iPad」里的本地文件夹只留在这台设备。
 
 1. iPad 和 iPhone 打开「设置」→「文件夹同步」，Mac 打开「此间」→「资料与同步…」。在第一台设备上新建并选择一个**专用的空文件夹**。
 2. 按顺序记下同步恢复密钥（8 组 × 8 字符），完成核对后开启同步。
@@ -193,7 +201,8 @@
 - 正文、图注、删除记录与附件均在本机加密后再写入文件夹，每台设备独立维护本机数据库与搜索索引。
 - 回到前台、解锁或完成书写时自动核对，也可点「现在同步」手动触发；同步时间取决于云盘自身的传输进度。
 - 同一天在不同设备上写下的段落按落笔时间排列。主动封存后，另一台设备对原文的修改会另存，方便对照阅读。如果两台设备封存的版本有冲突，此间集会保留本机和文件夹里的两个版本，暂缓合并当天的记录。
-- 同一段在离线期间被两端分别改写，或一端改写、另一端删除时，会保留两边的内容与原件，暂缓当天的合并，等你核对。旧版缺少这项保护，混用时请避免同时改同一段。
+- 同一段在离线期间被分别改写，或一端改写、另一端删除时，先保留异稿和原件，其他日期照常同步。打开「核对异稿」，按日期查看。尚未封存且能确认来源时，选择「保留各稿」即可分别留下不同内容。遇到删除，保留另一端的修改。
+- 1.14.8 及更早版本沿用兼容的文件夹格式，但缺少上述未封存段落的保护。所有设备升级到 1.15.0 前，请避免在不同设备上同时改写或删除同一段。
 - 同步按日期分批进行。某天缺少附件或某个批次的文件损坏时，其余完整的记录仍可同步。补齐附件或修复文件后，再次同步即可补入。
 - 关闭同步后，本机和文件夹里的记录都会保留。本机保存的同步密钥可用于重新连接同一文件夹。要换文件夹，先关闭同步。
 - 如需移除密钥，关闭同步后点「忘记本机保存的同步密钥」。可以只忘记上次连接的文件夹，也可以清除本机保存的全部同步密钥。再次连接时，输入对应的同步恢复密钥。
@@ -241,10 +250,12 @@ python3 unpack_diary.py 日记.diary --output 我的记录 --json
 
 ## 从源码运行
 
+建议用独立的应用标识、样本日记和新建的专用文件夹试用。真机 Apple Pencil、Mac 个人团队签名和三台设备通过 iCloud 云盘的完整联测仍待验证。
+
 在 Mac 上安装 Xcode 26.3 或更新版本，使用 Swift 6。运行目标为 iPadOS 26、macOS 26 或 iOS 26 及以上。以下命令取得本次预览的源码。
 
 ```sh
-git clone --branch v1.15.0-preview.1 --single-branch https://github.com/whygugesooslim/Cijianji.git
+git clone --branch v1.15.0-preview.2 --single-branch https://github.com/whygugesooslim/Cijianji.git
 cd Cijianji
 open Diary.xcodeproj
 ```

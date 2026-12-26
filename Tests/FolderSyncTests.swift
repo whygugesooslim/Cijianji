@@ -536,6 +536,69 @@ final class FolderSyncTests: XCTestCase {
         }
     }
 
+    func testPairingWhileEditingLeavesTheFolderAndSecretsUntouched() async throws {
+        let root = Sample.root(), keys = MemorySecrets()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let store = try JournalStore(folder: root.appending(path: "a"))
+        let sync = FolderSync(store: store, keys: keys)
+        sync.active = true
+        await sync.select(dir)
+        let request = try XCTUnwrap(sync.pairing)
+        let key = try XCTUnwrap(request.creating)
+        let ticket = try await store.begin()
+        do {
+            try await sync.confirm(request, input: key.groups[request.challenge])
+            XCTFail("书写中不能授权目录")
+        } catch JournalFailure.busy {}
+        let saved = await keys.savedFolders(), plan = try await store.agreement()
+        XCTAssertTrue(saved.isEmpty)
+        XCTAssertNil(plan)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path), [])
+        try await store.abandonOpening(ticket)
+        try await sync.confirm(request, input: key.groups[request.challenge])
+        XCTAssertTrue(sync.enabled)
+    }
+
+    func testLimitedReopenCanReviewLocalConflictWithFolderOffline() async throws {
+        let root = Sample.root(), keys = MemorySecrets()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let a = try JournalStore(folder: root.appending(path: "a"))
+        let b = try JournalStore(folder: root.appending(path: "b"))
+        let first = FolderSync(store: a, keys: MemorySecrets()), second = FolderSync(store: b, keys: keys)
+        let secret = try await create(dir, using: first)
+        let t = Sample.midday, note = Sample.note("屋檐")
+        let original = try await Sample.write(a, [note])
+        try await run(first)
+        try await join(dir, using: second, secret: secret)
+        try await run(second)
+        var east = note, west = note
+        east.blocks[0].text = "东边有雨"
+        east.modifiedAt = t + 1
+        west.blocks[0].text = "西边放晴"
+        west.modifiedAt = t + 2
+        try await Sample.write(a, [east], at: t + 1)
+        try await Sample.write(b, [west], at: t + 2)
+        try await run(first)
+        await second.update(manual: true) {}
+        XCTAssertTrue(second.hasConflicts)
+        second.active = false
+        try fm.moveItem(at: dir, to: root.appending(path: "离线"))
+        let resumed = FolderSync(store: b, keys: keys)
+        resumed.active = true
+        resumed.limited = true
+        await resumed.update(manual: false) { XCTFail("低电时只读本机来稿") }
+        XCTAssertTrue(resumed.hasConflicts)
+        XCTAssertNil(resumed.message)
+        XCTAssertNil(resumed.lastCheck)
+        let review = try await resumed.review(original.day)
+        XCTAssertEqual(review.local?.passages, [west])
+        XCTAssertEqual(review.incoming.flatMap(\.passages), [east])
+        resumed.active = false
+        XCTAssertFalse(resumed.hasConflicts)
+    }
+
     func testRetryAfterPublishingOnlyTheFolderIdentity() async throws {
         let root = Sample.root()
         defer { try? fm.removeItem(at: root) }

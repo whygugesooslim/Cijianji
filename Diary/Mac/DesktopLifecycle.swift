@@ -74,7 +74,7 @@ struct DesktopHost: NSViewRepresentable {
         func windowShouldClose(_ sender: NSWindow) -> Bool {
             guard let book else { return true }
             guard !closing, !book.busy, book.library?.lock.busy != true else { return false }
-            guard book.editing else { return original?.windowShouldClose?(sender) ?? true }
+            guard book.editing || book.desk != nil else { return original?.windowShouldClose?(sender) ?? true }
             closing = true
             Task {
                 let saved = await book.saveForClose()

@@ -206,6 +206,38 @@ final class ComposerTests: XCTestCase {
         }
     }
 
+    @MainActor func testReadingBlankLinesAndPhotoPositionSurviveSwitchingToEditAndBack() throws {
+        let text = String(repeating: "过了桥，才想起那家小店。\n\n", count: 12) + "还是照旧开着。"
+        let block = DiaryBlock(text: text)
+        let image = DiaryBlock(kind: .photo, assets: [MediaFile(name: "桥.jpg", width: 900, height: 600)])
+        let part = Passage(blocks: [block, image])
+        let cursor = InkCursor(), view = UITextView()
+        func editor(_ editing: Bool) -> InkEditor {
+            InkEditor(block: block, passageID: part.id, editing: editing, requested: false, cursor: cursor) {
+                _, _ in XCTFail("切换阅读模式不应改写日记")
+            }
+        }
+        let coordinator = editor(false).makeCoordinator()
+        let cache = DiaryComposer.TextHeights()
+        var positions: [CGFloat] = []
+        for editing in [false, true, false] {
+            coordinator.update(editor(editing), view: view)
+            XCTAssertEqual(view.text, text)
+            let blank = (text as NSString).range(of: "\n\n").location + 1
+            let style = try XCTUnwrap(view.textStorage.attribute(.paragraphStyle, at: blank, effectiveRange: nil) as? NSParagraphStyle)
+            XCTAssertEqual(style.maximumLineHeight > 0, SkyPlatform.largeScreen && !editing)
+            func top(_ heights: DiaryComposer.TextHeights?) throws -> CGFloat {
+                let rows = DiaryComposer.mediaTargets(in: [part], width: 880, viewportHeight: 758, scale: 2,
+                                                      editing: editing, yRange: 0...10000, heights: heights)
+                return try XCTUnwrap(rows.first?.minY)
+            }
+            positions.append(try top(cache))
+            XCTAssertEqual(positions.last, try top(nil))
+        }
+        XCTAssertEqual(positions.first, positions.last)
+        if SkyPlatform.largeScreen { XCTAssertLessThan(positions[0], positions[1]) }
+    }
+
     @MainActor func testReadingSizeKeepsStoredEmphasisHeadingsAndManualSizes() throws {
         var body = JournalTypography()
         body.bold = true
@@ -625,6 +657,40 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(envelope.peaks.min(), 0)
     }
 
+    @MainActor func testInactiveEditorKeepsItsParagraphUntilTheKeyboardReturns() {
+        let cursor = InkCursor(), lookahead = ScrollLookahead()
+        let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 540, height: 340))
+        scroll.contentSize = CGSize(width: 540, height: 1800)
+        lookahead.scrollView = scroll
+        let ink = InkTextView(frame: CGRect(x: 0, y: 520, width: 540, height: 220))
+        ink.isScrollEnabled = false
+        ink.text = "雨停了，窗外有一小片蓝天。"
+        let selection = NSRange(location: 4, length: 2)
+        ink.selectedRange = selection
+        scroll.addSubview(ink)
+        scroll.contentOffset.y = 500
+        ink.layoutIfNeeded()
+        lookahead.rememberPosition(cursor)
+
+        // Earlier paragraphs gained 200 points of height in split view.
+        scroll.frame.size.width = 390
+        ink.frame.origin.y += 200
+        cursor.focus(passage: UUID(), block: UUID())
+        lookahead.restorePosition(cursor)
+        XCTAssertEqual(scroll.contentOffset.y, 500, accuracy: 1)
+        cursor.dismiss()
+        lookahead.restorePosition(cursor)
+        XCTAssertEqual(scroll.contentOffset.y, 700, accuracy: 1)
+        XCTAssertEqual(ink.selectedRange, selection)
+
+        cursor.keyboardOpen = true
+        lookahead.rememberPosition(cursor)
+        scroll.contentOffset.y = 820
+        cursor.keyboardOpen = false
+        lookahead.restorePosition(cursor)
+        XCTAssertEqual(scroll.contentOffset.y, 820, accuracy: 1)
+    }
+
     #if targetEnvironment(simulator)
     @MainActor func testBackgroundSketchPreservesInkAndTransparentMargin() async throws {
         let points: [PKStrokePoint] = (0..<6).map { i in
@@ -637,10 +703,19 @@ final class ComposerTests: XCTestCase {
         let traits = UITraitCollection(userInterfaceStyle: .light)
         for height in [160, 960] {
             let bounds = CGRect(x: 0, y: 0, width: 124, height: height)
+            let canvas = DrawingCanvas(frame: bounds)
+            canvas.drawing = drawing
+            XCTAssertEqual(canvas.exportBounds, bounds)
+            canvas.rememberPaper()
+            canvas.frame.size = CGSize(width: 42, height: 44)
+            canvas.layoutIfNeeded()
+            canvas.contentOffset = CGPoint(x: 10, y: 12)
+            XCTAssertEqual(canvas.contentSize, bounds.size)
+            XCTAssertEqual(canvas.exportBounds, bounds)
             let scale = min(3, 2400 / bounds.height)
             var reference: UIImage?
             traits.performAsCurrent { reference = drawing.image(from: bounds, scale: scale) }
-            let bytes = try await SketchSheet.png(drawing, bounds: bounds, traits: traits)
+            let bytes = try await SketchSheet.png(canvas.drawing, bounds: canvas.exportBounds, traits: traits)
             let saved = try XCTUnwrap(UIImage(data: bytes)?.cgImage)
             let previous = try XCTUnwrap(reference?.cgImage)
             XCTAssertEqual(saved.width, previous.width)
@@ -657,6 +732,11 @@ final class ComposerTests: XCTestCase {
             XCTAssertEqual(result[3], 0)
             XCTAssertEqual(result, try pixels(previous))
         }
+        // A stroke finishing across a resize can extend past the recorded page.
+        let canvas = DrawingCanvas(frame: CGRect(x: 0, y: 0, width: 40, height: 32))
+        canvas.rememberPaper()
+        canvas.drawing = drawing
+        XCTAssertTrue(canvas.exportBounds.contains(drawing.bounds))
     }
 
     // The signal is only decoded offline. Playback uses a separate all-zero recording.

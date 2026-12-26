@@ -14,9 +14,9 @@ struct DesktopSearch: View {
     @State private var failure: String?
     @State private var hover: Day?
     @State private var scroll = ScrollPosition(idType: Day.self)
-    @State private var shown: (selection: Selection, entry: JournalEntry)?
+    @State private var shown: (selection: Selection, entry: JournalEntry, preview: DesktopSearchPreview)?
 
-    private struct Query: Equatable {
+    private struct Query: Hashable {
         let term: String
         let filter: MediaFilter
         let dates: ClosedRange<Day>?
@@ -26,7 +26,7 @@ struct DesktopSearch: View {
         var empty: Bool { term.isEmpty && filter == .all && dates == nil }
     }
 
-    private struct Selection: Equatable {
+    private struct Selection: Hashable {
         let query: Query
         let day: Day
         let passage: Int
@@ -47,12 +47,16 @@ struct DesktopSearch: View {
             let size = bounds.size
             let wide = size.width >= 890
             let inset = min(88, max(22, size.width * 0.059))
-            let span = min(1260, size.width - inset * 2)
+            let span = min(1060, size.width - inset * 2)
+            let column = floor(span * 0.36)
+            let page = min(PaperMeasure.fullText, span - column - max(44, span * 0.065))
             let split = wide && !calendar && matches.first?.passageIndex != nil
-            VStack(spacing: wide ? 16 : 8) {
-                let layout = wide ? AnyLayout(HStackLayout(spacing: 34)) : AnyLayout(VStackLayout(spacing: 8))
+            VStack(spacing: wide ? 19 : 8) {
+                let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 8))
                 layout {
                     field.padding(.trailing, wide ? 0 : 46)
+                        .frame(width: wide ? column : nil)
+                    if wide { Spacer(minLength: 18) }
                     filters.frame(maxWidth: wide ? min(390, span * 0.43) : 392)
                 }
                 .padding(.trailing, wide ? 58 : 0)
@@ -73,11 +77,12 @@ struct DesktopSearch: View {
                             .accessibilityLabel("清除日期")
                     }.foregroundStyle(WritingInk.gold)
                 }
-                HStack(alignment: .top, spacing: span * 0.047) {
+                HStack(alignment: .top, spacing: 0) {
                     results(split: split)
-                        .frame(maxWidth: split ? span * 0.36 : 760, maxHeight: .infinity, alignment: .top)
+                        .frame(maxWidth: split ? column : 760, maxHeight: .infinity, alignment: .top)
                     if split {
-                        preview
+                        Spacer(minLength: 0)
+                        preview.frame(width: page)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -180,12 +185,12 @@ struct DesktopSearch: View {
             return Selection(query: request, day: hit.id, passage: index, late: hit.late)
         }()
         return GeometryReader { bounds in
-            if let target, let hit, let shown, shown.selection == target {
+            if let target, let shown, shown.selection == target {
                 DesktopPage(book: book, store: store, entry: shown.entry, size: bounds.size,
-                            role: .preview, active: current, hit: hit)
-                    .id(hit.id)
+                            role: .preview, active: current, hit: shown.preview)
+                    .id(target)
                     .accessibilityElement(children: .contain)
-                    .accessibilityLabel("命中的落笔 " + hit.id.description)
+                    .accessibilityLabel("命中的落笔 " + target.day.description)
                     .accessibilityIdentifier("search.preview")
                     .transition(.opacity)
             }
@@ -197,8 +202,8 @@ struct DesktopSearch: View {
             let query = target.query
             guard let entry = try? await store.previewEntry(for: hit, term: query.term, filter: query.filter),
                   !Task.isCancelled, store.media.session.openID == query.access, current,
-                  book.selectedResult == hit.id else { return }
-            withAnimation(reduced ? nil : .easeOut(duration: 0.18)) { shown = (target, entry) }
+                  book.selectedResult == hit.id, let preview = DesktopSearchPreview(hit, in: entry) else { return }
+            withAnimation(reduced ? nil : .easeOut(duration: 0.18)) { shown = (target, entry, preview) }
         }
         .onDisappear { shown = nil }
     }
@@ -231,7 +236,7 @@ struct DesktopSearch: View {
                     ForEach(matches) { match in
                         let selected = book.selectedResult == match.id
                         Button { open(match) } label: {
-                            VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 9) {
                                     Text(match.id.description.replacingOccurrences(of: "-", with: " · "))
                                         .font(.custom("Georgia", size: 14)).tracking(0.7).fixedSize()
@@ -241,11 +246,11 @@ struct DesktopSearch: View {
                                     }
                                 }
                                 Text(match.marked).font(.system(size: 16)).lineSpacing(5)
-                                    .lineLimit(split ? 3 : 4).multilineTextAlignment(.leading)
+                                    .lineLimit(split ? 2 : 4).multilineTextAlignment(.leading)
                                     .opacity(!split || selected || hover == match.id ? 1 : 0.78)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 14).padding(.vertical, 17).contentShape(Rectangle())
+                            .padding(.horizontal, 12).padding(.vertical, 14).contentShape(Rectangle())
                             .overlay(alignment: .leading) {
                                 Capsule().fill(WritingInk.gold.opacity(selected ? 0.63 : hover == match.id ? 0.28 : 0))
                                     .frame(width: 1.6, height: 28)
@@ -327,7 +332,7 @@ extension JournalStore {
     func previewEntry(for hit: Match, term: String, filter: MediaFilter) throws -> JournalEntry? {
         try Task.checkCancellation()
         guard hit.passageIndex != nil, let found = try matches(term, media: filter, dates: hit.id...hit.id).first,
-              found.passageIndex == hit.passageIndex, found.late == hit.late, found.excerpt == hit.excerpt,
+              found.source == hit.source, found.late == hit.late, found.excerpt == hit.excerpt,
               let entry = try entry(hit.id), found.passage(in: entry) != nil else { return nil }
         return entry
     }

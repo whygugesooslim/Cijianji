@@ -44,9 +44,16 @@ struct Match: Identifiable, Sendable {
     let excerpt: String
     let late: Bool
     var highlighted = IndexSet()
-    // In the order of this search snapshot, across both pages of the day.
-    // Date-only and media-only browsing do not have a text anchor.
-    var passageIndex: Int?
+    // Snapshot only. Each passage has three search fields (body, city, place).
+    // The excerpt flattens newlines, so keep the first fragment's original
+    // byte offset and character marks for a reader displaying the source.
+    struct Source: Equatable, Sendable {
+        let part: Int
+        let offset: Int
+        let marks: IndexSet
+    }
+    var source: Source?
+    var passageIndex: Int? { source.map { $0.part / 3 } }
 
     func passage(in entry: JournalEntry) -> Passage? {
         guard id == entry.day, let passageIndex else { return nil }

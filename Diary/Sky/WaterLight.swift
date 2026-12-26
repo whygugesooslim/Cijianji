@@ -90,7 +90,7 @@ final class WaterLight: @unchecked Sendable {
         #endif
         var slopes = [Float](repeating: 0, count: 512 * 512 * 2)
         sky_wind(&slopes)
-        let spectrum = slopes.map { Float16($0) }.withUnsafeBytes { raw in
+        let spectrum = slopes.map { sky_wind_channel($0) }.withUnsafeBytes { raw in
             Self.upload(gpu, 512, 512, raw.baseAddress!, format: .rg16Float)
         }
         guard let spectrum else { throw Failure.texture }

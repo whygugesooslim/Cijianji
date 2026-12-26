@@ -38,9 +38,10 @@ private struct DesktopWindow: View {
         ZStack {
             WritingInk.paper.ignoresSafeArea()
                 .environment(\.colorScheme, (library.themes.current ?? .whiteNebula).isDaylight ? .light : .dark)
-            if let desk = book.desk, let entry = book.session?.entry {
+            if let desk = book.desk, let entry = book.deskPage {
                 DesktopSpread(book: book, store: desk, entry: entry, active: visible)
                     .opacity(visible ? 1 : 0).allowsHitTesting(visible).accessibilityHidden(!visible)
+                    .privacySensitive()
             } else if lock.status == .locked && !lock.concealed {
                 CredentialPanel(initial: .unlock, notice: lock.unlockNotice, retryIn: lock.waitSeconds)
                     .id(lock.revision)
@@ -150,8 +151,7 @@ private struct DesktopSurface: View {
         .task(id: theme) { if theme == .cloudDream { await library.loadHours() } }
         .dropDestination(for: URL.self) { urls, _ in
             guard book.editing, book.sheet == nil, readable, !urls.isEmpty else { return false }
-            book.importPhotos(urls)
-            return true
+            return book.importPhotos(urls) != nil
         }
     }
 

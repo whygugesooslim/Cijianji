@@ -8,8 +8,8 @@ art="$root/Tools/Scenery"
 cache="$root/.build/Diary/Scenery"
 mkdir -p "$cache"
 cd "$root"
-paint="SkyPaint SkyMarks SkyDaylight"
-inputs="Diary/Sky/SkyComposition.h Diary/Sky/SkyBrush.h Diary/Sky/SkyBridge.h Diary/Sky/WaterLight.swift"
+paint="SkyPaint SkyMarks SkyDaylight FirstLight"
+inputs="Diary/Sky/SkyComposition.h Diary/Sky/SkyBrush.h Diary/Sky/SkyBridge.h Diary/Sky/WaterLight.swift Diary/Sky/FirstLightMap.swift"
 for unit in $paint; do inputs="$inputs Diary/Sky/$unit.c"; done
 hash=$(/usr/bin/shasum -a 256 $inputs Tools/Scenery/* | /usr/bin/shasum -a 256 | cut -d ' ' -f1)
 valid() {
@@ -30,7 +30,7 @@ if ! valid; then
   for unit in $paint; do xcrun --sdk macosx clang -O3 -fblocks -c "$sky/$unit.c"; done
   xcrun --sdk macosx clang++ -std=c++17 -O3 -fblocks -I "$sky" -c "$art/Fragments.cpp" "$art/Prism.cpp"
   xcrun --sdk macosx swiftc -parse-as-library -D DIARY_BAKE -O -I "$sky" -sdk "$SDKROOT" -import-objc-header "$art/Art.h" \
-    "$art/Bake.swift" "$sky/WaterLight.swift" Sky*.o Prism.o Fragments.o -lc++ -o Render
+    "$art/Bake.swift" "$sky/WaterLight.swift" "$sky/FirstLightMap.swift" Sky*.o FirstLight.o Prism.o Fragments.o -lc++ -o Render
   ./Render "$art" "$stage"
   mv Arc*.jpg Arc*.mp4 "$cache"
   echo "$hash" > "$cache/version"

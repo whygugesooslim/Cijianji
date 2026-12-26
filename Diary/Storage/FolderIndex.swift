@@ -237,6 +237,10 @@ extension JournalDatabase {
             """)
     }
 
+    func hasStagedDays() throws -> Bool {
+        try query("SELECT 1 FROM folder_inbox LIMIT 1") > 0
+    }
+
     func stagedDays() throws -> [StagedDay] {
         var days = [StagedDay]()
         try query("""
@@ -354,7 +358,7 @@ extension JournalDatabase {
     /// Eligibility only. A missing local index or any unfinished transfer blocks
     /// consideration. Other installations' latest snapshots remain independent.
     func orphanCandidates(at now: Date) throws -> Set<UUID> {
-        guard try query("SELECT 1 FROM folder_inbox LIMIT 1") == 0,
+        guard try !hasStagedDays(),
               try query("SELECT 1 FROM folder_refs WHERE owner='staging' LIMIT 1") == 0,
               try query("SELECT 1 FROM days WHERE dirty=1 LIMIT 1") == 0,
               try query("SELECT 1 FROM folder_files WHERE NOT EXISTS (SELECT 1 FROM folder_refs WHERE file=folder_files.id) LIMIT 1") > 0,

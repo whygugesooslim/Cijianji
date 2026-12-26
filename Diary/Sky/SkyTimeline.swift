@@ -291,10 +291,12 @@ struct SkyTimeline {
     // the altitude of the bookmarked day and the opening by the same amount.
     private var openingAltitude: CGFloat?
     var fieldOrigin: CGFloat { last - (openingAltitude ?? 0) }
-    var baseline: CGFloat { openingAltitude == nil ? Self.horizon : 0.5 }
+    private(set) var baseline = SkyTimeline.horizon
 
-    mutating func frameFirstLight(_ enabled: Bool, keeping old: SkyTimeline? = nil,
+    mutating func frameFirstLight(_ enabled: Bool, centered: Bool = true, keeping old: SkyTimeline? = nil,
                                   from before: CGFloat = 0, to after: CGFloat = 0, worldScroll: CGFloat = 0) {
+        // Phones keep their seven positions. The wider projection frames its central axis.
+        baseline = enabled && centered ? 0.5 : Self.horizon
         guard enabled else { openingAltitude = nil; return }
         // A selector may already be showing a patch far from the first screen.
         guard let old, let anchor = old.openingAltitude else {
@@ -325,8 +327,8 @@ struct SkyTimeline {
     }
 
     mutating func restoreFirstLight(_ mark: SkyBookmark) {
-        guard openingAltitude != nil, let offset = mark.lightOffset, let index = focus(mark.day) else { return }
-        openingAltitude = entries[index].altitude - offset
+        guard openingAltitude != nil, let offset = mark.lightOffset, let entry = entries.first(where: { $0.civil == mark.day }) else { return }
+        openingAltitude = entry.altitude - offset
     }
 
     func rank(_ index: Int) -> Int { entries.count - 1 - index }

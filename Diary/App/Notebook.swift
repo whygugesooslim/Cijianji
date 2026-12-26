@@ -16,6 +16,7 @@ final class Notebook {
     let windowID: UUID
     @ObservationIgnored private weak var windows: LibraryWindows?
     @ObservationIgnored private var readerUpdate: Task<Void, Never>?
+    @ObservationIgnored private var refreshing = false
     let skyHistory = SkyHistory()
     private(set) var days = [Day]() {
         didSet {
@@ -108,7 +109,10 @@ final class Notebook {
     func receiveChange(_ entry: JournalEntry?) {
         guard !writing else { return }
         if let entry, entry.day == reference?.day { updateReference(entry) }
-        if let entry, page?.day != entry.day, days.contains(entry.day) == !entry.isEmpty {
+        // An in-flight refresh owns both the index and the open page. If we
+        // invalidate its revision we must replace the whole read, even for B
+        // arriving while A is waiting for its first image.
+        if !refreshing, let entry, page?.day != entry.day, days.contains(entry.day) == !entry.isEmpty {
             entryCache[entry.day] = nil
             readingLayouts[entry.day] = nil
             homeTask?.cancel()
@@ -193,8 +197,7 @@ final class Notebook {
         guard let reference else { return }
         guard let fresh, !fresh.isEmpty else { dropReference(); return }
         let late = fresh.passages.isEmpty || (reference.late && !fresh.late.isEmpty)
-        let parts = reference.textOnly ? Self.textPage(fresh, late: late)
-            : (late ? fresh.late : fresh.passages).map(\.groupingPhotos)
+        let parts = (late ? fresh.late : fresh.passages).map { reference.textOnly ? $0.textForReading : $0.groupingPhotos }
         guard late != reference.late || parts != reference.passages else { return }
         self.reference = Reference(day: fresh.day, late: late, textOnly: reference.textOnly, passages: parts)
         referenceImages = nil
@@ -240,8 +243,12 @@ final class Notebook {
         libraryRevision &+= 1
         let generation = libraryRevision
         guard let access = store.media.session.openID else { throw CancellationError() }
+        refreshing = true
+        defer { if generation == libraryRevision { refreshing = false } }
         cacheAccess = access
-        func current() -> Bool { generation == libraryRevision && access == store.media.session.openID }
+        func current() -> Bool {
+            !Task.isCancelled && generation == libraryRevision && access == store.media.session.openID
+        }
         window = WritingWindow()
         try await store.settle()
         let index = try await store.skyIndex()
@@ -269,7 +276,7 @@ final class Notebook {
                 if fresh != page {
                     firstScreen = prepared
                     display(fresh)
-                    if onlyText { textReading = Self.textPage(fresh, late: showingLate) }
+                    if onlyText { textReading = (showingLate ? fresh.late : fresh.passages).map(\.textForReading) }
                 }
             } else if fresh == nil {
                 activeTurn?.reset()
@@ -413,21 +420,6 @@ final class Notebook {
         return DiaryComposer.ReadingLayout(source, viewport: viewport, scale: displayScale)
     }
 
-    // This projection never becomes the stored entry, the draft or a cache
-    // of originals. Keep the text runs, captions and block positions intact.
-    private static func textPage(_ entry: JournalEntry, late: Bool) -> [Passage] {
-        (late ? entry.late : entry.passages).map { part in
-            var copy = part
-            copy.blocks = part.blocks.map { block in
-                guard block.kind != .text else { return block }
-                let count = block.assets.count > 1 ? " × \(block.assets.count)" : ""
-                let label = "〔\(block.mediaLabel)\(count)〕"
-                return DiaryBlock(id: block.id, text: block.caption.isEmpty ? label : label + "\n" + block.caption)
-            }
-            return copy
-        }
-    }
-
     func prepareReading(_ day: Day, late: Bool = false, containing passage: UUID? = nil,
                         textOnly: Bool = false) async throws -> Reading {
         try Task.checkCancellation()
@@ -452,7 +444,8 @@ final class Notebook {
             let useLate = (late && !entry.late.isEmpty) || entry.passages.isEmpty
                 || (passage != nil && entry.late.contains { $0.id == passage })
             let layout = textOnly
-                ? DiaryComposer.ReadingLayout(Self.textPage(entry, late: useLate), viewport: viewport, scale: displayScale)
+                ? DiaryComposer.ReadingLayout((useLate ? entry.late : entry.passages).map(\.textForReading),
+                                              viewport: viewport, scale: displayScale)
                 : layout(for: entry, late: useLate)
             let prepared: FirstScreenImages?
             do {

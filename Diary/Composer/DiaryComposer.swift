@@ -201,7 +201,10 @@ struct DiaryComposer: View {
             guard invalid, let point = cursor.insertion(in: passages) else { return }
             cursor.focus(passage: point.passageID, block: point.blockID)
         }
-        .onChange(of: activeCursor.keyboardOpen) { _, open in if open { shelf = nil } }
+        .onChange(of: activeCursor.keyboardOpen) { _, open in
+            if open { shelf = nil }
+            if SkyPlatform.largeScreen && editing { lookahead.rememberPosition(activeCursor) }
+        }
         .onChange(of: hidden) { _, hidden in
             guard editing else { return }
             if hidden {
@@ -307,6 +310,7 @@ struct DiaryComposer: View {
         }
         fileprivate var width: CGFloat = 0
         fileprivate var bodySize: CGFloat = 0
+        fileprivate var editing = false
         fileprivate var face: JournalFace?
         fileprivate var entries: [UUID: Entry] = [:]
         #if DEBUG
@@ -331,10 +335,11 @@ struct DiaryComposer: View {
         let contentWidth = measure.text
         if let heights {
             let face = JournalFace.current
-            if heights.width != contentWidth || heights.bodySize != bodySize || heights.face != face {
+            if heights.width != contentWidth || heights.bodySize != bodySize || heights.face != face || heights.editing != editing {
                 heights.entries.removeAll()
                 heights.width = contentWidth
                 heights.bodySize = bodySize
+                heights.editing = editing
                 heights.face = face
             }
             next.reserveCapacity(heights.entries.count)
@@ -349,7 +354,7 @@ struct DiaryComposer: View {
             #if DEBUG
             heights?.measurements += 1
             #endif
-            let text = JournalTypography.render(block, bodySize: bodySize, scale: JournalTypography.pageScale)
+            let text = JournalTypography.page(block, bodySize: bodySize, editing: editing)
             let rect = text.boundingRect(with: CGSize(width: contentWidth, height: .greatestFiniteMagnitude),
                                          options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
             let height = max(block.supportsCaption ? 22 : 32, ceil(rect.height))
@@ -464,9 +469,8 @@ struct DiaryComposer: View {
                 .background(ScrollViewBridge { lookahead.scrollView = $0 })
             }
             .onScrollPhaseChange { _, phase in
-                guard SkyPlatform.largeScreen, phase == .idle, !editing, turnPreview == nil,
-                      let scroll = lookahead.scrollView else { return }
-                lookahead.position.remember(scroll)
+                guard SkyPlatform.largeScreen, phase == .idle, turnPreview == nil else { return }
+                lookahead.rememberPosition(activeCursor)
             }
             .onScrollGeometryChange(for: CGRect.self) { geo in
                 // A horizontal preview cannot be scrolled. Its first screen
@@ -474,8 +478,9 @@ struct DiaryComposer: View {
                 turnPreview == nil ? CGRect(origin: geo.contentOffset, size: geo.containerSize) : .zero
             } action: { old, new in
                 guard turnPreview == nil else { return }
-                if SkyPlatform.largeScreen, !editing, old.width > 0, old.width != new.width,
-                   let scroll = lookahead.scrollView { lookahead.position.restore(scroll) }
+                if SkyPlatform.largeScreen, old.width > 0, old.width != new.width {
+                    lookahead.restorePosition(activeCursor)
+                }
                 lookahead.update(offsetY: new.minY, previousY: old.minY,
                                  viewportHeight: new.height > 0 ? new.height : viewportHeight,
                                  width: width, scale: displayScale, passages: passages,
@@ -825,7 +830,22 @@ private struct ScrollViewBridge: UIViewRepresentable {
 @MainActor
 final class ScrollLookahead {
     weak var scrollView: UIScrollView?
-    lazy var position = PaperPosition()
+    private var position: PaperPosition?
+
+    // The editor follows the caret while typing. With the keyboard dismissed
+    // it should keep the same visible line as the reader, even mid-paragraph.
+    func rememberPosition(_ cursor: InkCursor) {
+        guard !cursor.keyboardRequested, let scrollView else { position = nil; return }
+        let anchor = position ?? PaperPosition()
+        anchor.remember(scrollView)
+        position = anchor
+    }
+
+    func restorePosition(_ cursor: InkCursor) {
+        guard !cursor.keyboardRequested, let scrollView else { return }
+        position?.restore(scrollView)
+    }
+
     private struct Request {
         let pixels: Int
         let token: UUID

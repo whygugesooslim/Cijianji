@@ -6,7 +6,7 @@ import Metal
 /// Recompose the painted material in world space. A bank has five openings
 /// with a little untouched sky at either end for the transition to its neighbour.
 struct DaylightMap: Sendable {
-    static let period: CGFloat = 2.555
+    static let period = SkyCanvas.period
     static let length: CGFloat = 0.94
     static let first = 2
     private let key: UInt64
@@ -136,94 +136,53 @@ final class DaylightBuffer: @unchecked Sendable {
     }
 }
 
-// Decoded once, then read-only on the background painter.
+// Cloud and river read immutable strips. First Light has no source bitmap.
 final class Daylight: @unchecked Sendable {
     let map: DaylightMap
     private let material: CGContext?
-    var firstLight: Bool { material == nil }
     var cost: Int { material.map { $0.height * $0.bytesPerRow } ?? 0 }
 
-    init?(_ theme: SkyTheme, seed: UInt64, firstLight: Bool = false) {
+    init?(_ theme: SkyTheme, seed: UInt64) {
         map = DaylightMap(theme, seed: seed)
-        if theme == .whiteNebula && firstLight {
+        if theme == .whiteNebula {
             material = nil
         } else {
-            guard let strip = Self.strip(theme) else { return nil }
+            let name = theme == .cloudDream ? "Cloud.jpg" : "Riverbed.jpg"
+            guard let image = Self.image(name), let strip = Self.decode(image) else { return nil }
             material = strip
         }
     }
 
-    static func strip(_ theme: SkyTheme) -> CGContext? {
-        let name = theme == .cloudDream ? "Cloud.jpg" : theme == .whiteNebula ? "Starlight.jpg" : "Riverbed.jpg"
-        guard let image = Self.image(name), let material = Self.decode(image) else { return nil }
-        if theme == .whiteNebula { Self.removeLensSpots(from: material) }
-        return material
-    }
-
-    // Five translucent lens spots are baked into the original Starlight strip.
-    // Undo the white overlay once, before mirroring, tiling or scaling. Inverting
-    // the screen blend leaves pure white star cores intact and retains the grain.
-    private static func removeLensSpots(from strip: CGContext) {
-        guard strip.width == 516, strip.height == 2856, let data = strip.data else { return }
-        let spots: [(x: CGFloat, y: CGFloat, radius: CGFloat, gain: CGFloat)] = [
-            (270.9, 13.9, 9.45, 0.18), (321.8, 766.6, 19.3, 0.36),
-            (166.6, 2406.1, 21.4, 0.237), (441.7, 2703.5, 15.1, 0.232), (317.2, 2801.8, 17.6, 0.331)
-        ]
-        let pixels = data.assumingMemoryBound(to: UInt8.self)
-        let feather: CGFloat = 1.8 // Half the antialiased rim, in source pixels.
-        for spot in spots {
-            let outer = spot.radius + feather
-            for y in Int(spot.y - outer)...Int(spot.y + outer) {
-                for x in Int(spot.x - outer)...Int(spot.x + outer) {
-                    let distance = hypot(CGFloat(x) - spot.x, CGFloat(y) - spot.y)
-                    guard distance < outer else { continue }
-                    let factor = spot.gain * smooth((outer - distance) / (2 * feather))
-                    let p = pixels.advanced(by: y * strip.bytesPerRow + 4 * x)
-                    for i in 0..<3 {
-                        p[i] = UInt8(clamping: Int(p[i]) - Int((factor * CGFloat(255 - p[i])).rounded()))
-                    }
-                }
-            }
-        }
-    }
-
-    private func cut(_ index: Int) -> DaylightMap.Bank {
-        guard firstLight, index == 0 else { return map.bank(index) }
-        // Frame the opening on the original white-gold centre at 1719/2856.
-        let sy = 0.934 * SkyTexture.aspect * 6 / 13
-        return .init(x: 0.503, y: DaylightMap.period * 1719 / 2856 - sy / 2,
-                     sx: 0.934, sy: sy, first: 0, step: 1)
-    }
-
     func paint(_ raw: UnsafeMutablePointer<UInt8>, rows: Range<Int>, width: Int, density: CGFloat,
                progress: Progress?) -> Bool {
+        guard progress?.isCancelled != true, !Task.isCancelled else { return false }
+        // The opening covers an entire portrait. Keep both joins outside it,
+        // even when the neighbouring banks vary from one installation to another.
+        let length = material == nil ? FirstLightMap.bankLength : DaylightMap.length
+        let inset = material == nil ? (length - 1) / 2 : 0
+        let reach: CGFloat = 0.067
         func line(_ row: Int) -> SkyLightRow {
-            let reach: CGFloat = 0.067
             let y = (CGFloat(row) + 0.5) / density + map.origin
-            let bank = Int(floor((y + reach) / DaylightMap.length))
-            let v = y - CGFloat(bank) * DaylightMap.length
-            let a = cut(bank).row(v)
-            let b = v < reach ? cut(bank - 1).row(v + DaylightMap.length) : a
+            let bank = Int(floor((y + inset + reach) / length))
+            let v = y + inset - CGFloat(bank) * length
+            func sample(_ index: Int, _ local: CGFloat) -> SkyDayRow {
+                if material == nil, index == 0 { return FirstLightMap.opening(at: y) }
+                return map.bank(index).row(local)
+            }
+            let a = sample(bank, v)
+            let b = v < reach ? sample(bank - 1, v + length) : a
             return SkyLightRow(current: a, previous: b, transition: Float((v + reach) / (2 * reach)))
         }
-        guard progress?.isCancelled != true, !Task.isCancelled else { return false }
-        if let material {
-            guard let src = material.data?.assumingMemoryBound(to: UInt8.self) else { return false }
-            for row in rows {
-                if row % 32 == 0, progress?.isCancelled == true || Task.isCancelled { return false }
-                let r = line(row)
-                sky_daylight_row(raw.advanced(by: (row - rows.lowerBound) * width * 4), Int32(width),
-                                 src, Int32(material.width), Int32(material.height), r.current, r.previous, r.transition)
-            }
-        } else {
-            // Pass only coordinates across the bridge. Light and colour are
-            // generated directly in the window, including freshly exposed rows.
-            let period = Float(DaylightMap.period * 13 / 6)
-            let painted = sky_first_light(raw, Int32(width), Int32(rows.count), rows.map(line), period) {
-                progress?.isCancelled == true ? 1 : 0
-            }
-            guard painted != 0, !Task.isCancelled else { return false }
-            sky_stellar_dust(raw, Int32(width), Int32(rows.count), Int64(rows.lowerBound))
+        guard let material else {
+            return FirstLightMap.paint(raw, width: width, rows: rows.map(line),
+                                       firstRow: rows.lowerBound, progress: progress)
+        }
+        guard let src = material.data?.assumingMemoryBound(to: UInt8.self) else { return false }
+        for row in rows {
+            if row % 32 == 0, progress?.isCancelled == true || Task.isCancelled { return false }
+            let r = line(row)
+            sky_daylight_row(raw.advanced(by: (row - rows.lowerBound) * width * 4), Int32(width),
+                             src, Int32(material.width), Int32(material.height), r.current, r.previous, r.transition)
         }
         return true
     }

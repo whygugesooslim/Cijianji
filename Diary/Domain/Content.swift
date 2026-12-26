@@ -116,6 +116,18 @@ struct Passage: Identifiable, Codable, Equatable, Sendable {
     var plainText: String { blocks.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n") }
     var media: [MediaFile] { blocks.flatMap(\.assets) }
 
+    // A display copy only. Never replace an entry or editor with these labels.
+    var textForReading: Self {
+        var copy = self
+        copy.blocks = blocks.map { block in
+            guard block.kind != .text else { return block }
+            let count = block.assets.count > 1 ? " × \(block.assets.count)" : ""
+            let label = "〔\(block.mediaLabel)\(count)〕"
+            return DiaryBlock(id: block.id, text: block.caption.isEmpty ? label : label + "\n" + block.caption)
+        }
+        return copy
+    }
+
     // A direct photo–photo boundary is a deliberate split. An empty editor
     // between them is just a caret left by an insertion or a deleted caption.
     // Work on the snapshot so deleting the last letter never loses focus.

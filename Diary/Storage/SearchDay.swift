@@ -118,7 +118,7 @@ struct SearchDay {
         guard !fragments.isEmpty else { return Match(id: day, excerpt: fallback.0, late: fallback.1) }
         if fragments.count == 1, let first = fragments[0] {
             return Match(id: day, excerpt: singleLine(first.text), late: first.late,
-                         highlighted: first.marks, passageIndex: first.passageIndex)
+                         highlighted: first.marks, source: first.source)
         }
         let hits = fragments.compactMap { $0 }.sorted { ($0.part, $0.offset) < ($1.part, $1.offset) }
         var marks = IndexSet()
@@ -142,13 +142,12 @@ struct SearchDay {
             end = hit.offset + max(overlapBytes, hit.text.utf8.count)
         }
         return Match(id: day, excerpt: singleLine(String(text.prefix(66))),
-                     late: hits[0].late, highlighted: marks, passageIndex: hits[0].passageIndex)
+                     late: hits[0].late, highlighted: marks, source: hits[0].source)
     }
 
     private struct Fragment {
         let part: Int
-        // JournalDatabase encodes three fields per passage (text, city, place).
-        var passageIndex: Int { part / 3 }
+        var source: Match.Source { .init(part: part, offset: offset, marks: marks) }
         let late: Bool
         let exact: Bool
         let offset: Int
@@ -160,22 +159,21 @@ struct SearchDay {
             self.part = part
             self.late = late
             exact = range != nil
-            var before = field[..<start].suffix(compact ? 3 : 8)
-            // The window may catch just the closing punctuation of a
-            // previous paragraph. Move the boundary before measuring both
-            // the UTF-8 overlap and the character offsets of the highlights.
-            if before.startIndex != field.startIndex, let line = before.firstIndex(where: \.isNewline),
-               before[..<line].allSatisfy({ $0.isWhitespace || "。！？…，、；：”’」』）》】.,!?;:)]".contains($0) }) {
-                before = before[line...].drop(while: \.isWhitespace)
-            }
+            let before = Self.context(field[..<start], compact: compact)
             let leading = before.count
             let length = range.map { field[$0].prefix(58).count }
-            let tail = compact ? min(58, (length ?? word.han.count + 3) + 3) : 58
-            let after = field[start...].prefix(tail)
-            offset = compact ? field.utf8.distance(from: field.startIndex, to: before.startIndex) : 0
+            let tail = compact ? min(58, (length ?? word.han.count + 3) + 3) : min(58, 66 - leading)
+            var after = field[start...].prefix(tail)
+            // A whole sentence is preferable to a dangling start of the
+            // next paragraph. Never trim through a phrase or a second hit.
+            if !compact, let length, let line = after.dropFirst(max(length, 8)).firstIndex(where: \.isNewline),
+               after[after.index(after: line)...].first?.isNewline == true {
+                after = after[..<line]
+            }
+            offset = field.utf8.distance(from: field.startIndex, to: before.startIndex)
             text = String(field[before.startIndex..<after.endIndex])
             if let length {
-                marks.insert(integersIn: leading..<(leading + length))
+                marks.insert(integersIn: leading..<(leading + min(length, tail)))
             } else {
                 var next = 0
                 for (index, char) in after.enumerated() {
@@ -186,6 +184,30 @@ struct SearchDay {
                     }
                 }
             }
+        }
+
+        private static func context(_ prefix: Substring, compact: Bool) -> Substring {
+            let window = prefix.suffix(compact ? 3 : 8)
+            guard window.startIndex != prefix.startIndex else { return window }
+            func ending(_ c: Character) -> Bool { "。！？…!?".contains(c) }
+            func closing(_ c: Character) -> Bool { c.isWhitespace || "。！？…，、；：”’」』）》】.,!?;:)]".contains(c) }
+            // Drop a clipped sentence ending such as "了。", but keep
+            // meaningful context across blocks and any opening quotation.
+            if let stop = window.prefix(3).firstIndex(where: ending),
+               !compact || window[..<stop].allSatisfy(closing) {
+                return window[stop...].drop(while: closing)
+            }
+            if compact || window.contains(where: \.isNewline) {
+                return window.drop(while: closing)
+            }
+            // Recover at most two missing characters at a sentence boundary.
+            // The first hit must still fit on a narrow single-line result.
+            let extra = prefix[..<window.startIndex].suffix(3)
+            if let stop = extra.lastIndex(where: { $0.isNewline || ending($0) }) {
+                return prefix[stop...].drop(while: closing)
+            }
+            if extra.count <= 2 { return prefix }
+            return window.drop(while: closing)
         }
     }
 }

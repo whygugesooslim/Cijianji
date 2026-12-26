@@ -75,7 +75,7 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
 
     func update(_ next: InkEditor, view: UITextView) {
         let changed = owner.block != next.block
-        let refresh = self.view == nil || changed ||
+        let refresh = self.view == nil || changed || (SkyPlatform.largeScreen && owner.editing != next.editing) ||
             (owner.bodySize != next.bodySize && view.markedTextRange == nil)
         if self.view == nil { view.textStorage.delegate = self }
         self.view = view
@@ -96,7 +96,7 @@ final class InkCoordinator: NSObject, UITextViewDelegate, @preconcurrency NSText
         if refresh {
             rich = !caption && next.block.hasFormatting
             view.returnKeyType = caption ? .done : .default
-            view.attributedText = JournalTypography.render(next.block, bodySize: next.bodySize, scale: JournalTypography.pageScale)
+            view.attributedText = JournalTypography.page(next.block, bodySize: next.bodySize, editing: next.editing)
             let end = view.textStorage.length
             selection = NSRange(location: end, length: 0)
             if next.editing {

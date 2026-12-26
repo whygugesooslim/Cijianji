@@ -183,10 +183,16 @@ final class LibraryWindows: LockPresentation {
         }
     }
 
-    // All three forms use the same authorization state. Claim it before a
-    // destination appears, so measuring a drawer can never start or cancel it.
+    // Claim only sensitive forms, before presentation. Reading and ordinary
+    // preferences in another window remain available during a draft.
     func claimSettings(_ book: Notebook) -> Bool {
         guard books[book.windowID] === book, !lock.covered else { return false }
+        if let writer {
+            if writer !== book && !bringForward(writer.windowID, from: book) {
+                book.notice = "请先完成另一窗口的书写。"
+            }
+            return false
+        }
         if let settings, settings != book.windowID {
             bringForward(settings, from: book)
             return false
@@ -230,6 +236,9 @@ final class LibraryWindows: LockPresentation {
                   !lock.concealed, lock.review == nil else { throw CancellationError() }
             return
         }
+        if let settings, settings != book.windowID, bringForward(settings, from: book) {
+            throw CancellationError()
+        }
         if let writer, writer !== book {
             if books[writer.windowID] == nil {
                 // Closing while locked may have deferred the last save.
@@ -244,7 +253,8 @@ final class LibraryWindows: LockPresentation {
                 throw CancellationError()
             }
         }
-        guard writer == nil, books[book.windowID] === book, lock.store === book.store,
+        guard writer == nil, settings == nil, sync?.configuring != true,
+              books[book.windowID] === book, lock.store === book.store,
               !lock.covered else { throw JournalFailure.busy }
         writer = book
     }

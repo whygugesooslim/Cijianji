@@ -69,8 +69,9 @@ struct PaperMeasure {
         return CGSize(width: available.width / 2, height: available.height)
     }
 
-    @MainActor init(width: CGFloat, room: CGFloat, height: CGFloat = .infinity, pad: Bool = SkyPlatform.largeScreen) {
-        let margin = min(72, max(20, width * (0.107 + room * 0.014)))
+    @MainActor init(width: CGFloat, room: CGFloat, height: CGFloat = .infinity,
+                    pad: Bool = SkyPlatform.largeScreen, pageMargin: CGFloat? = nil) {
+        let margin = pageMargin ?? min(72, max(20, width * (0.107 + room * 0.014)))
         let content = max(1, width - 2 * margin)
         let space = max(14, width * (0.046 + room * 0.035))
         if pad {

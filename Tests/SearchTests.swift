@@ -75,6 +75,7 @@ final class SearchTests: XCTestCase {
             try db.put(entry, draft: draft)
             let hit = try XCTUnwrap(db.matches("旧码头").first)
             XCTAssertEqual(hit.passageIndex, 3)
+            XCTAssertEqual(hit.source?.part, 11)
             XCTAssertTrue(hit.late)
             XCTAssertEqual(hit.passage(in: entry), copy)
             var shorter = entry
@@ -83,8 +84,35 @@ final class SearchTests: XCTestCase {
             let multi = try XCTUnwrap(db.matches("渡船 小山").first)
             XCTAssertFalse(multi.late)
             XCTAssertEqual(multi.passage(in: entry), last)
+            XCTAssertEqual(multi.source?.part, 3)
             XCTAssertNil(try db.matches("-下雪", dates: day...day).first?.passageIndex)
         }
+    }
+
+    func testExcerptFindsNearbySentenceStartAndKeepsItsOriginalOffset() throws {
+        let opening = "刚按下快门，等的那班车也进站了。"
+        let sentence = "就记得公共汽车开到坡顶，底下有一排浅黄色的房子。"
+        let samples = [
+            ("拍得下整座塔。\n", opening), ("", opening),
+            ("书里别的事我都记得不太清了。", sentence),
+            ("🌙 Café\u{301}，终于到了。\r\n", "「等末班车。」"),
+            ("今天不骑了。」", "「换一辆公共汽车。」")
+        ]
+        for simple in [true, false] {
+            for (prefix, body) in samples {
+                var day = SearchDay(key: "2026-05-07", query: JournalQuery("车"), media: .all,
+                                    ordinary: 0, additional: 0)
+                try day.consider(prefix + body, part: 6, late: false, simple: simple)
+                let hit = try XCTUnwrap(day.result())
+                XCTAssertEqual(hit.excerpt, body)
+                XCTAssertEqual(hit.source?.offset, prefix.utf8.count)
+                XCTAssertEqual(marked(hit), "车")
+                XCTAssertLessThanOrEqual(try XCTUnwrap(hit.highlighted.first), 10)
+            }
+        }
+        var day = SearchDay(key: "2026-05-07", query: JournalQuery("车"), media: .all, ordinary: 0, additional: 0)
+        try day.consider(sentence + "\n\n我读这本书那年刚上班。", part: 0, late: false, simple: true)
+        XCTAssertEqual(try day.result()?.excerpt, sentence)
     }
 
     func testHighlightsKeepCharacterOffsetsAcrossLineEndings() throws {

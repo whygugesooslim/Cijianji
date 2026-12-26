@@ -129,7 +129,6 @@ final class SkySurface: UIView {
     init(_ content: DiarySky) {
         self.content = content
         timeline = content.timeline
-        timeline.frameFirstLight(SkyPlatform.largeScreen && content.theme == .whiteNebula)
         super.init(frame: .zero)
         backgroundColor = .clear
         isMultipleTouchEnabled = true
@@ -151,6 +150,8 @@ final class SkySurface: UIView {
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:))))
         addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover(_:))))
         position(at: content.focus)
+        timeline.frameFirstLight(content.theme == .whiteNebula, centered: SkyPlatform.largeScreen,
+                                 to: scroll.position, worldScroll: content.writingScroll ?? 0)
         if let mark = content.bookmark, mark.fromMonth || mark.day == content.focus,
            let restored = mark.position(in: timeline, days: content.days) {
             scroll.position = restored
@@ -160,8 +161,6 @@ final class SkySurface: UIView {
                 focus = content.days.firstIndex(of: mark.day)
                 zoom.settle(.month, motion: false)
             }
-        } else if SkyPlatform.largeScreen, content.theme == .whiteNebula, let world = content.writingScroll {
-            timeline.frameFirstLight(true, to: scroll.position, worldScroll: world)
         }
         if content.restoreMenu { controls.setMenu(true, motion: false) }
         let center = NotificationCenter.default
@@ -438,7 +437,7 @@ final class SkySurface: UIView {
             position(at: content.focus, sameLayout: !datesChanged && !themeChanged && !hoursChanged)
         }
         if themeChanged || datesChanged {
-            timeline.frameFirstLight(SkyPlatform.largeScreen && content.theme == .whiteNebula,
+            timeline.frameFirstLight(content.theme == .whiteNebula, centered: SkyPlatform.largeScreen,
                                      keeping: themeChanged ? nil : prior, from: before, to: scroll.position,
                                      worldScroll: selectorScroll)
         }
@@ -667,8 +666,7 @@ final class SkySurface: UIView {
     }
 
     private func portraits() -> ScenePortraits {
-        guard SkyPlatform.largeScreen else { return ScenePortraits() }
-        return ScenePortraits(sky: renderer?.art, at: displayedScroll, timeline: timeline)
+        ScenePortraits(sky: renderer?.art, at: displayedScroll, timeline: timeline)
     }
 
     private func prepareTheme(_ pressing: Bool) {

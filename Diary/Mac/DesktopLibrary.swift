@@ -26,7 +26,7 @@ final class DesktopLibrary: LockPresentation {
     @ObservationIgnored private var refreshTicket = 0
     @ObservationIgnored private var observer: Task<Void, Never>?
     @ObservationIgnored private var watched: FolderLink?
-    @ObservationIgnored private var background: Task<Void, Never>?
+    @ObservationIgnored private var departure: (id: UUID, protected: Bool, returning: Bool)?
     @ObservationIgnored private var maintenance: Task<Void, Never>?
 
     init(root: URL = URL.applicationSupportDirectory.appending(path: "Notebook", directoryHint: .isDirectory),
@@ -52,7 +52,7 @@ final class DesktopLibrary: LockPresentation {
         guard books.isEmpty else { return }
         // Closing the last window can leave the app active in the menu bar.
         // No writer remains, so there is nothing left to await before locking.
-        background?.cancel()
+        departure = nil
         sync?.active = false
         watchFolder()
         maintenance?.cancel()
@@ -142,7 +142,7 @@ final class DesktopLibrary: LockPresentation {
         }
         guard !lock.busy else { return false }
         if writing {
-            guard settings == nil else { return false }
+            guard settings == nil, sync?.configuring != true else { return false }
             writer = book
             maintenance?.cancel()
             sync?.interrupt()
@@ -211,20 +211,33 @@ final class DesktopLibrary: LockPresentation {
         sync?.active = false
         watchFolder()
         maintenance?.cancel()
+        // Sleep and focus changes can arrive in either order while a save is
+        // pending. Keep the earliest departure and never undo a loss of access.
+        if departure != nil {
+            departure?.returning = false
+            if !protected { departure?.protected = false }
+            return
+        }
         // An authentication dialog can temporarily take key focus.
         guard !lock.busy || !protected else { return }
-        background?.cancel()
-        background = Task { [weak self] in
-            guard let self else { return }
-            await DesktopAudio.finish(in: writer?.store)
-            await writer?.flush()
-            if !Task.isCancelled { lock.leave(protectedData: protected) }
+        guard let writer else { lock.leave(protectedData: protected); return }
+        let id = UUID(), left = ContinuousClock.now
+        departure = (id, protected, false)
+        writer.editor?.commitComposition()
+        Task { [weak self] in
+            guard let self, departure?.id == id else { return }
+            await DesktopAudio.finish(in: writer.store)
+            await writer.flush()
+            guard let pending = departure, pending.id == id else { return }
+            departure = nil
+            lock.leave(at: left, protectedData: pending.protected)
+            if pending.returning { activate() }
         }
     }
 
     func activate() {
         guard !books.isEmpty else { return }
-        background?.cancel()
+        guard departure == nil else { departure?.returning = true; return }
         lock.activate(protectedData: true)
         TransferFile.retryDiscards()
         startSync()
@@ -247,7 +260,7 @@ final class DesktopLibrary: LockPresentation {
         settings = nil
     }
 
-    func commitBeforeReview() async throws { try await writer?.finish() }
+    func commitBeforeReview() async throws { try await writer?.commitForClose() }
     func restoreSkyHistory() async { await refresh() }
 
     func prepareReview(_ target: PrivacyLock.Review, validate: () throws -> Void) async throws -> Bool {

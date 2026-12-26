@@ -73,6 +73,7 @@ struct SceneArt {
     struct FirstLight: Sendable {
         let seed: UInt64
         let center, scroll: CGFloat
+        let largeScreen: Bool
         let aim: SkyAim?
         var offset: CGFloat { scroll - center }
     }
@@ -85,7 +86,7 @@ struct SceneArt {
             if index == 0, let firstLight {
                 guard !Task.isCancelled,
                       let field = SkyTexture.window(.whiteNebula, seed: firstLight.seed, at: firstLight.center,
-                                                    replacing: nil, progress: nil, largeScreen: true) else { return nil }
+                                                    replacing: nil, progress: nil, largeScreen: firstLight.largeScreen) else { return nil }
                 return UIImage(cgImage: field.image)
             }
             guard !Task.isCancelled, let url = SceneArt.all[index].still,
@@ -138,11 +139,15 @@ final class ScenePortraits {
     @ObservationIgnored private var pending: (index: Int, task: Task<UIImage?, Never>)?
 
     init(sky: SkyArt? = nil, at position: CGFloat = 0, timeline: SkyTimeline? = nil) {
-        guard let sky, sky.theme == .whiteNebula, let timeline else { firstLight = nil; return }
+        guard let sky, sky.theme == .whiteNebula else { firstLight = nil; return }
         let field = sky.field
-        let aim = SkyAim(timeline: timeline, at: position) { sky.landing($0, in: timeline).x }
-        let crop = SceneArt.FirstLight(seed: sky.seed, center: field.center,
-                                       scroll: field.bounded(position - timeline.fieldOrigin), aim: aim)
+        let scroll = field.bounded(position - (timeline?.fieldOrigin ?? 0))
+        let aim: SkyAim?
+        if sky.largeScreen, let timeline {
+            aim = SkyAim(timeline: timeline, at: position) { sky.landing($0, in: timeline).x }
+        } else { aim = nil }
+        let crop = SceneArt.FirstLight(seed: sky.seed, center: field.center, scroll: scroll,
+                                       largeScreen: sky.largeScreen, aim: aim)
         firstLight = crop
         firstLightOffset = crop.offset
         images[0] = UIImage(cgImage: field.image)

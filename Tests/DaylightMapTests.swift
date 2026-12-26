@@ -3,37 +3,54 @@ import XCTest
 @testable import Diary
 
 final class DaylightMapTests: XCTestCase {
-    func testWhiteNebulaRemovesTranslucentRimsWithoutDimmingStarCores() throws {
-        let strip = try XCTUnwrap(Daylight.strip(.whiteNebula))
-        let stride = strip.bytesPerRow
-        guard strip.width == 516, stride == 516 * 4, strip.height == 2856 else {
-            return XCTFail("Recheck sky coordinates when replacing the Starlight strip")
+    @MainActor func testFirstLightLaunchAndMenuShareTheVisibleWindow() async throws {
+        let art = try XCTUnwrap(SkyArt(theme: .whiteNebula, seed: 42))
+        let field = art.field
+        let span = Int((CGFloat(field.image.width) / SkyArt.coverage).rounded())
+        XCTAssertEqual(span, 480)
+        XCTAssertEqual(field.cost, field.image.bytesPerRow * field.image.height)
+        let portrait = try XCTUnwrap(Daylight.image("ArcStarlight.jpg"))
+        let visible = CGRect(x: (field.image.width - span) / 2, y: -field.firstRow,
+                             width: span, height: Int(field.density))
+        let opening = try XCTUnwrap(field.image.cropping(to: visible))
+        // Compare the cloud placement and brightness, not JPEG grain. Include
+        // both ends, where a neighbouring bank used to enter the opening.
+        func colours(_ image: CGImage) throws -> [UInt8] {
+            let w = 32, h = 68
+            let context = try XCTUnwrap(CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                                bytesPerRow: 4 * w, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            let data = try XCTUnwrap(context.data?.assumingMemoryBound(to: UInt8.self))
+            return Array(UnsafeBufferPointer(start: data, count: w * h * 4))
         }
-        let bytes = try XCTUnwrap(strip.data).assumingMemoryBound(to: UInt8.self)
-        defer { withExtendedLifetime(strip) {} }
-        func light(_ x: Int, _ y: Int) -> Int { Int(bytes[y * stride + 4 * x + 1]) }
-        // The second rim crosses a bright diagonal cloud. Keep its natural
-        // gradient while rejecting the original 20-level jump.
-        let rims = [(270.9, 13.9, 9.45, 6.0), (321.8, 766.6, 19.3, 11.0),
-                    (166.6, 2406.1, 21.4, 6.0), (441.7, 2703.5, 15.1, 6.0), (317.2, 2801.8, 17.6, 6.0)]
-        for (x, y, radius, limit) in rims {
-            func ring(_ r: Double) -> Double {
-                var sum = 0
-                for angle in 0..<96 {
-                    let a = Double(angle) * Double.pi / 48
-                    sum += light(Int((x + r * cos(a)).rounded()), Int((y + r * sin(a)).rounded()))
-                }
-                return Double(sum) / 96
-            }
-            XCTAssertLessThan(abs(ring(radius - 2) - ring(radius + 2)), limit, "Rim at \(x), \(y)")
+        let baked = try colours(portrait), live = try colours(opening)
+        for band in [0..<5, 5..<63, 63..<68] {
+            let offsets = (band.lowerBound * 128)..<(band.upperBound * 128)
+            let error = offsets.filter { $0 % 4 != 3 }.map { abs(Int(baked[$0]) - Int(live[$0])) }
+            XCTAssertLessThan(Double(error.reduce(0, +)) / Double(error.count), 3)
         }
-        for (x, y) in [(315, 2796), (337, 2790)] {
-            var peak = 0
-            for u in (x - 3)...(x + 3) {
-                for v in (y - 3)...(y + 3) { peak = max(peak, light(u, v)) }
-            }
-            XCTAssertGreaterThan(peak, 246)
-        }
+        let scroll: CGFloat = 1.29
+        let advanced = try XCTUnwrap(SkyArt(theme: art.theme, seed: art.seed, at: scroll, sharing: art))
+        let menu = ScenePortraits(sky: advanced, at: scroll + 0.04)
+        XCTAssertTrue(menu.images[0]?.cgImage === advanced.field.image)
+        let place = try XCTUnwrap(menu.firstLight)
+        XCTAssertEqual(place.offset, scroll + 0.04 - advanced.field.center, accuracy: 1e-9)
+        // The adjacent scene can reuse the light. A distant scene evicts
+        // it, but returning to white must still show exactly the same rows.
+        await menu.prepare([1, 0, 2])
+        XCTAssertTrue(menu.images[0]?.cgImage === advanced.field.image)
+        await menu.prepare([3, 2, 4])
+        XCTAssertNil(menu.images[0])
+        await menu.prepareMenu(.whiteNebula)
+        XCTAssertEqual(try XCTUnwrap(menu.images[0]?.cgImage?.dataProvider?.data) as Data,
+                       try XCTUnwrap(advanced.field.image.dataProvider?.data) as Data)
+        var home = SkyTimeline(days: [], seed: art.seed)
+        home.frameFirstLight(true, to: 0.56, worldScroll: place.scroll)
+        XCTAssertEqual(0.56 - home.fieldOrigin, scroll + 0.04, accuracy: 1e-9)
+        menu.trim(keepingFrame: false)
+        XCTAssertTrue(menu.images.isEmpty)
     }
 
     @MainActor func testAppearanceSamplesOneSlotPerSwitchWithoutErasingChoices() throws {
@@ -231,7 +248,17 @@ final class DaylightMapTests: XCTestCase {
                 XCTAssertEqual(middle, try sample(shifted, y: 0.56))
                 XCTAssertEqual(middle, try sample(cold, y: 0.56))
                 XCTAssertEqual(try sample(shifted, y: -0.78), try sample(cold, y: -0.78))
-                XCTAssertNotEqual(middle, try sample(paint(0, 101 ^ (1 << 60)), y: 0.56))
+                let other = try paint(0, 101 ^ (1 << 60))
+                if theme == .whiteNebula {
+                    for y: CGFloat in [0, 0.56, 0.96] {
+                        XCTAssertEqual(try sample(original, y: y), try sample(other, y: y))
+                    }
+                    XCTAssertNotEqual(try sample(original, y: -0.31), try sample(other, y: -0.31))
+                    XCTAssertEqual(try XCTUnwrap(shifted.image.dataProvider?.data) as Data,
+                                   try XCTUnwrap(cold.image.dataProvider?.data) as Data)
+                } else {
+                    XCTAssertNotEqual(middle, try sample(other, y: 0.56))
+                }
                 XCTAssertNotEqual(middle, try sample(paint(-2.555), y: 3.115))
                 let target = CGPoint(x: 0.58, y: 0.56)
                 XCTAssertEqual(original.landing(target, theme: theme, freedom: -0.03...0.03),

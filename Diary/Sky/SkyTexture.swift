@@ -88,8 +88,7 @@ struct SkyTexture: Sendable {
         image = result
     }
 
-    static let aspect: CGFloat = 2.0625
-    var density: CGFloat { CGFloat(span) * Self.aspect }
+    var density: CGFloat { CGFloat(span) * SkyCanvas.aspect }
     var start: CGFloat { CGFloat(firstRow) / density }
     var length: CGFloat { CGFloat(image.height) / density }
     var center: CGFloat { 0.5 - start - length * 0.5 }
@@ -107,16 +106,16 @@ struct SkyTexture: Sendable {
         #else
         let daytime = 480
         #endif
-        let firstLight = largeScreen && theme == .whiteNebula
-        let span = firstLight ? 1680 : theme.isDaylight ? daytime : theme == .fragments ? 630 : 680
+        let wideLight = largeScreen && theme == .whiteNebula
+        let span = wideLight ? 1680 : theme.isDaylight ? daytime : theme == .fragments ? 630 : 680
         let old = old?.span == span ? old : nil
-        let width = span * 6 / 5
-        let density = CGFloat(span) * Self.aspect
+        let width = SkyCanvas.width(for: span)
+        let density = CGFloat(span) * SkyCanvas.aspect
         let height = Int((2 * density).rounded())
         let top = Int((density * (0.5 - position) - CGFloat(height) / 2).rounded())
         let daylight: Daylight?
         if theme.isDaylight {
-            guard let source = old?.daylight ?? Daylight(theme, seed: seed, firstLight: firstLight) else { return nil }
+            guard let source = old?.daylight ?? Daylight(theme, seed: seed) else { return nil }
             daylight = source
         } else { daylight = nil }
         if let old, old.firstRow == top { return old }
@@ -164,7 +163,7 @@ struct SkyTexture: Sendable {
             let site = pixels.withUnsafeBytes { raw in
                 sky_sunlit_site(raw.bindMemory(to: UInt8.self).baseAddress, Int32(image.width), Int32(image.height),
                                 Int32(span), Int32(row), Float(preferred.x),
-                                Float(freedom.lowerBound), Float(freedom.upperBound), daylight?.firstLight == true ? 1 : 0)
+                                Float(freedom.lowerBound), Float(freedom.upperBound), theme == .whiteNebula ? 1 : 0)
             }
             return CGPoint(x: CGFloat(site.x), y: preferred.y + CGFloat(site.offset))
         }
@@ -237,7 +236,7 @@ private extension SkyTheme {
 }
 
 final class SkyArt: Sendable {
-    static let coverage: CGFloat = 1.20
+    static let coverage = SkyCanvas.coverage
     // The three buttons share this soft background.
     static let halo = SkyTexture(width: 216, height: 216) {
         sky_paint_stamp($0, 216, SkyHalo, 0)
@@ -245,6 +244,7 @@ final class SkyArt: Sendable {
     let theme: SkyTheme
     let seed: UInt64
     let field: SkyTexture
+    let largeScreen: Bool
     let twilight: CloudLight?
     let water: WaterLight?
     let sunlit: [CGImage]
@@ -262,7 +262,7 @@ final class SkyArt: Sendable {
     init?(theme: SkyTheme, seed: UInt64 = SkyIdentity.local, at position: CGFloat = 0,
           progress: Progress? = nil, sharing source: SkyArt? = nil, largeScreen: Bool = false) {
         let sharedRiver = theme.isRiver && source?.theme.isRiver == true
-        let sameMaterial = theme != .whiteNebula || source?.field.daylight?.firstLight == largeScreen
+        let sameMaterial = theme != .whiteNebula || source?.largeScreen == largeScreen
         let prior = source?.seed == seed && sameMaterial && (source?.theme == theme || sharedRiver) ? source : nil
         guard !Task.isCancelled, progress?.isCancelled != true,
               let field = SkyTexture.window(theme, seed: seed, at: position,
@@ -271,6 +271,7 @@ final class SkyArt: Sendable {
         self.seed = seed
         self.theme = theme
         self.field = field
+        self.largeScreen = largeScreen
         twilight = theme == .cloudDream && field.gpu != nil ? (prior?.twilight ?? CloudLight()) : nil
         water = theme.isRiver && field.gpu != nil ? (prior?.water ?? (try? WaterLight())) : nil
 
@@ -290,8 +291,7 @@ final class SkyArt: Sendable {
         stars = shared?.stars ?? stamps(SkyStar, count: 2, side: 176)
         if let prior { chips = prior.chips }
         else if theme.isRiver { chips = Daylight.tiles("Pearls.png", rows: 3) }
-        else if theme == .whiteNebula && largeScreen { chips = stamps(SkyDayStar, count: 6, side: 256) }
-        else if theme == .whiteNebula { chips = Daylight.tiles("Stellar.png", rows: 2) }
+        else if theme == .whiteNebula { chips = stamps(SkyDayStar, count: 6, side: 256) }
         else { chips = stamps(SkyNacre, count: theme == .fragments ? 9 : 0, side: 300) }
         guard stars.count == 2,
               theme != .whiteNebula || chips.count == 6,

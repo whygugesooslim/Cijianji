@@ -7,6 +7,17 @@ private actor ClosedKeychain: CredentialStorage {
     func set(_ credential: LockCredential?) throws { throw LockIssue.unavailable }
 }
 
+private actor MemoryCredentials: CredentialStorage {
+    private var value: LockCredential?
+    init(minutes: Int?) throws {
+        var record = try LockCredential(password: "654321", kind: .sixDigits, recovery: RecoveryCode())
+        record.options = LockOptions(method: .password, minutes: minutes)
+        value = record
+    }
+    func load() -> LockCredential? { value }
+    func set(_ credential: LockCredential?) { value = credential }
+}
+
 @MainActor
 final class WindowTests: XCTestCase {
     #if DIARY_MAC_TRIAL
@@ -30,6 +41,172 @@ final class WindowTests: XCTestCase {
         try await device.set(nil)
     }
     #endif
+
+    private func isolatedRoot() throws -> URL {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        return root
+    }
+
+    func testLockedWritingReviewsOnlyThisVisitAndRetiresItOnCloseOrUnlock() async throws {
+        let lock = PrivacyLock(storage: try MemoryCredentials(minutes: 0))
+        let library = DesktopLibrary(root: try isolatedRoot().appending(path: "Notebook"), lock: lock)
+        let book = DesktopBook(), other = DesktopBook()
+        library.attach(book)
+        library.attach(other)
+        await lock.start()
+        try await lock.unlock(password: "654321")
+        await library.open()
+        let main = try XCTUnwrap(library.store)
+        let day = WritingWindow().preferred
+        let old = try await start(book, in: library, day: day)
+        book.edit(old) { $0.blocks[0].text = "以前的文字" }
+        try await book.finish()
+        book.pin(day, in: main)
+        lock.lockNow()
+        XCTAssertEqual(lock.status, .locked)
+        XCTAssertTrue(main.media.session.locked)
+
+        func write(_ line: String) async throws -> JournalStore {
+            book.compose(in: library, locked: true)
+            try await waitForPage { !book.busy }
+            let desk = try XCTUnwrap(book.desk, book.notice ?? "")
+            XCTAssertTrue(book.passages.allSatisfy(\.isEmpty))
+            let id = try XCTUnwrap(book.passages.last?.id)
+            book.edit(id) { $0.blocks[0].text = line }
+            try await book.finish()
+            XCTAssertFalse(book.editing || book.comparing)
+            XCTAssertTrue(book.desk === desk)
+            XCTAssertTrue(library.writer === book)
+            XCTAssertEqual(book.deskPage?.passages.map(\.plainText), [line])
+            return desk
+        }
+        let first = try await write("本次草稿")
+        book.searchHistory()
+        book.pin(day, in: main)
+        book.present(.library)
+        book.read(day, in: main)
+        other.compose(in: library, locked: true)
+        XCTAssertFalse(book.searching || other.busy)
+        XCTAssertNil(book.sheet)
+        XCTAssertNil(other.desk)
+        book.compose(in: library, day: day, locked: true)
+        try await waitForPage { !book.busy }
+        XCTAssertTrue(book.desk === first)
+        let own = try XCTUnwrap(book.passages.first)
+        XCTAssertEqual(own.plainText, "本次草稿")
+        book.edit(own.id) { $0.blocks[0].text = "本次写完" }
+        try await book.finish()
+        let closed = await book.saveForClose()
+        XCTAssertTrue(closed && first.media.session.locked && main.media.session.locked)
+        XCTAssertNil(book.deskPage)
+        XCTAssertNil(library.writer)
+        let second = try await write("下一次")
+        XCTAssertFalse(first === second)
+        try await lock.unlock(password: "654321")
+        XCTAssertNil(book.desk)
+        XCTAssertTrue(second.media.session.locked)
+        await library.open()
+        let restored = try await main.entry(day)
+        XCTAssertEqual(restored?.passages.map(\.plainText), ["以前的文字", "本次写完", "下一次"])
+        XCTAssertEqual(lock.status, .open)
+    }
+
+    func testImmediateLockCannotBeCancelledByFocusReturning() async throws {
+        let lock = PrivacyLock(storage: try MemoryCredentials(minutes: 0))
+        let library = DesktopLibrary(root: try isolatedRoot(), lock: lock)
+        library.attach(DesktopBook())
+        await lock.start()
+        try await lock.unlock(password: "654321")
+        XCTAssertFalse(lock.covered)
+        library.deactivate()
+        library.activate()
+        XCTAssertEqual(lock.status, .locked)
+        XCTAssertNil(lock.access.openID)
+        XCTAssertFalse(lock.concealed)
+    }
+
+    func testSleepDuringSaveRevokesAccessBeforeReturningAndPreservesDraft() async throws {
+        let lock = PrivacyLock(storage: try MemoryCredentials(minutes: nil))
+        let root = try isolatedRoot().appending(path: "Notebook")
+        let library = DesktopLibrary(root: root, lock: lock)
+        let writer = DesktopBook()
+        library.attach(writer)
+        await lock.start()
+        try await lock.unlock(password: "654321")
+        let prior = try XCTUnwrap(lock.access.openID)
+        library.deactivate()
+        library.activate()
+        XCTAssertEqual(lock.access.openID, prior)
+        await library.open()
+        let store = try XCTUnwrap(library.store)
+        let borrowed = try store.media.borrowing(prior)
+        let day = WritingWindow().today
+        let ticket = try await store.begin(day)
+        let part = Passage(beganAt: .now, blocks: [DiaryBlock(text: "等雨停。")])
+        _ = try await store.save([part], in: ticket, revision: 1, mode: .finish)
+        _ = try await start(writer, in: library, day: day)
+        writer.edit(part.id) { $0.blocks[0].text = "雨停了，回家。" }
+
+        // Deliberately do not yield to the pending save between notifications.
+        library.deactivate()
+        library.deactivate(protected: false)
+        library.activate()
+        library.deactivate()
+        library.activate()
+        XCTAssertTrue(lock.covered)
+        let limit = ContinuousClock.now + .seconds(2)
+        while lock.concealed && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(lock.concealed)
+        XCTAssertEqual(lock.status, .locked)
+        XCTAssertNil(lock.access.openID)
+        XCTAssertTrue(borrowed.session.locked)
+        try await lock.unlock(password: "654321")
+        XCTAssertNotEqual(lock.access.openID, prior)
+        XCTAssertTrue(borrowed.session.locked)
+        let draft = try await store.entry(day)
+        XCTAssertEqual(draft?.passages.first?.plainText, "雨停了，回家。")
+        try await writer.finish()
+        library.detach(writer)
+        await store.closeIfLocked()
+    }
+
+    func testReopenCleansOnlyAbandonedOwnedTransfers() throws {
+        let fm = FileManager.default, base = try isolatedRoot()
+        let temporary = base.appending(path: "First")
+        let other = base.appending(path: "Other")
+        func abandon(in root: URL) throws -> URL {
+            try autoreleasepool {
+                let item = try TransferFile(name: "原件", directory: true, under: root)
+                try Data("模拟".utf8).write(to: item.file.appending(path: "日记.txt"))
+                return item.file.deletingLastPathComponent()
+            }
+        }
+        let orphan = try abandon(in: temporary), outside = try abandon(in: other)
+        let root = orphan.deletingLastPathComponent()
+        let live = try TransferFile(name: "待保存.txt", under: temporary)
+        defer { live.discard() }
+        try Data("模拟".utf8).write(to: live.file)
+        let unknown = root.appending(path: UUID().uuidString)
+        let alias = root.appending(path: UUID().uuidString)
+        let forged = root.appending(path: UUID().uuidString)
+        try fm.createDirectory(at: unknown, withIntermediateDirectories: false)
+        try fm.createSymbolicLink(at: alias, withDestinationURL: outside)
+        try fm.createDirectory(at: forged, withIntermediateDirectories: false)
+        let marker = ".cijian-transfer-v1"
+        XCTAssertTrue(fm.fileExists(atPath: outside.appending(path: marker).path))
+        try fm.createSymbolicLink(at: forged.appending(path: marker), withDestinationURL: outside.appending(path: marker))
+        let linked = base.appending(path: "Linked")
+        try fm.createDirectory(at: linked, withIntermediateDirectories: false)
+        try fm.createSymbolicLink(at: linked.appending(path: root.lastPathComponent),
+                                  withDestinationURL: outside.deletingLastPathComponent())
+        TransferFile.removeAbandoned(under: linked)
+        TransferFile.removeAbandoned(under: temporary)
+        XCTAssertFalse(fm.fileExists(atPath: orphan.path))
+        for url in [outside, alias, unknown, forged, live.file] { XCTAssertTrue(fm.fileExists(atPath: url.path)) }
+        XCTAssertEqual(try Data(contentsOf: live.file), Data("模拟".utf8))
+    }
 
     func testReopenFolderFromBookmarkAndDeviceKey() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -122,11 +299,187 @@ final class WindowTests: XCTestCase {
         XCTAssertEqual((phone.attribute(.font, at: selection.location, effectiveRange: nil) as? NSFont)?.pointSize, 16.5)
     }
 
+    private func waitForPage(_ ready: () -> Bool, line: UInt = #line) async throws {
+        let limit = ContinuousClock.now + .seconds(2)
+        while !ready() && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(ready(), line: line)
+    }
+
     private func start(_ book: DesktopBook, in library: DesktopLibrary, day: Day) async throws -> UUID {
         book.compose(in: library, day: day)
-        let limit = ContinuousClock.now + .seconds(2)
-        while book.busy && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitForPage { !book.busy }
         return try XCTUnwrap(book.passages.last?.id, book.notice ?? "落笔失败")
+    }
+
+    private func samplePNG() throws -> Data {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 7, pixelsHigh: 5,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        bitmap.setColor(.orange, atX: 2, y: 3)
+        return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+    }
+
+    func testMissingFirstImageKeepsTheOriginalAndTheLiveDraft() async throws {
+        let library = DesktopLibrary(root: try isolatedRoot(), lock: PrivacyLock(storage: ClosedKeychain()))
+        let book = DesktopBook()
+        library.attach(book)
+        await library.open()
+        let store = try XCTUnwrap(library.store), day = WritingWindow().today
+        let file = MediaFile(name: "长椅.png", width: 7, height: 5)
+        let caption = DiaryBlock(kind: .photo, text: "雨后的长椅", assets: [file])
+        let part = Passage(beganAt: .now, city: "青岛", blocks: [DiaryBlock(text: "夜里有风。"), caption])
+        let ticket = try await store.begin(day)
+        let original = try await store.save([part], in: ticket, revision: 1, mode: .finish)
+        book.searchHistory()
+        book.read(day, in: store)
+        try await waitForPage { book.textOption != nil }
+        XCTAssertTrue(book.searching)
+        XCTAssertNil(book.page)
+        try XCTUnwrap(book.textOption)()
+        book.notice = nil
+        try await waitForPage { book.textOnly }
+        XCTAssertEqual(book.page, original)
+        let displayed = try XCTUnwrap(book.page?.passages.first?.textForReading)
+        XCTAssertEqual(displayed.blocks.last?.text, "〔照片〕\n雨后的长椅")
+        XCTAssertEqual(displayed.signature, part.signature)
+        XCTAssertTrue(displayed.media.isEmpty)
+        book.pin(day, in: store)
+        XCTAssertTrue(book.textReference)
+        book.compose(in: library, day: day)
+        try await waitForPage { !book.busy }
+        let abandoned = await store.session
+        XCTAssertNil(abandoned)
+        XCTAssertFalse(book.editing)
+        XCTAssertNil(library.writer)
+        book.unpin()
+        book.notice = nil
+
+        let bytes = try samplePNG()
+        try store.media.save(bytes, as: file)
+        _ = try await start(book, in: library, day: day)
+        XCTAssertEqual(book.passages.first?.media, [file])
+        let handoff = try XCTUnwrap(book.firstScreen)
+        let access = try XCTUnwrap(store.media.session.openID)
+        XCTAssertNil(handoff.take(file, access: UUID()))
+        XCTAssertNotNil(handoff.take(file, access: access))
+        XCTAssertNil(handoff.take(file, access: access))
+        book.edit(part.id) { $0.blocks[0].text = "风停了。" }
+        try store.media.removeOriginal(at: store.media.url(for: file))
+        do { try await book.finish(sealing: true); XCTFail() } catch JournalFailure.unavailableMedia {}
+        XCTAssertTrue(book.editing && !book.busy)
+        XCTAssertEqual(book.passages.first?.plainText, "风停了。\n雨后的长椅")
+        // No further keystroke should be needed to restart draft saving.
+        let end = ContinuousClock.now + .seconds(2)
+        var unsealed = try await store.entry(day)
+        while unsealed == original && ContinuousClock.now < end {
+            try await Task.sleep(for: .milliseconds(20))
+            unsealed = try await store.entry(day)
+        }
+        XCTAssertEqual(unsealed?.passages.first?.blocks.first?.text, "风停了。")
+        XCTAssertNil(unsealed?.sealedAt)
+        try store.media.save(bytes, as: file)
+        try await book.finish()
+        XCTAssertFalse(book.textOnly)
+        XCTAssertEqual(book.page?.media, [file])
+        XCTAssertEqual(book.page?.passages.first?.blocks.last, caption)
+        XCTAssertEqual(try store.media.load(file), bytes)
+    }
+
+    func testTypingContinuesBeforeTextAfterMedia() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = DesktopLibrary(root: root, lock: PrivacyLock(storage: ClosedKeychain()))
+        let book = DesktopBook()
+        library.attach(book)
+        await library.open()
+        let id = try await start(book, in: library, day: WritingWindow().today)
+        let media = try XCTUnwrap(book.store?.media)
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 440, height: 400),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        defer { window.contentView = nil }
+        func field(_ block: DiaryBlock) -> DesktopTextView {
+            let ink = DesktopTextView(frame: .init(x: 0, y: 0, width: 410, height: 80))
+            ink.book = book
+            ink.passage = id
+            ink.source = block
+            ink.isEditable = true
+            ink.textStorage?.setAttributedString(JournalTypography.render(block))
+            window.contentView = ink
+            ink.requestFocus()
+            return ink
+        }
+
+        book.edit(id) { $0.blocks[0].text = "甲🌊乙" }
+        let first = field(try XCTUnwrap(book.passages.first?.blocks.first))
+        first.setSelectedRange(NSRange(location: 1, length: 2))
+        book.rememberSelection()
+        XCTAssertEqual(book.anchor?.offset, 3)
+        let file = try await DiaryImages.store(samplePNG(), in: media, drawing: true)
+        try await book.insert(DiaryBlock(kind: .drawing, assets: [file]), began: .now)
+        let tail = field(try XCTUnwrap(book.passages.first?.blocks.last))
+        XCTAssertEqual(tail.selectedRange(), NSRange(location: 0, length: 0))
+        tail.insertText("丙", replacementRange: tail.selectedRange())
+        XCTAssertEqual(book.passages.first?.blocks.map(\.text), ["甲🌊", "", "丙乙"])
+        let drawing = try XCTUnwrap(book.passages.first?.blocks.first { $0.kind == .drawing })
+        book.arrange(id, drawing, .insertText(after: true))
+        tail.requestFocus()
+        XCTAssertEqual(tail.selectedRange().location, 0)
+        try await book.finish()
+    }
+
+    func testPhotoBatchKeepsOriginalPassageAndSavedFilesAfterRelock() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = DesktopLibrary(root: root, lock: PrivacyLock(storage: ClosedKeychain()))
+        let book = DesktopBook(), day = WritingWindow().today
+        library.attach(book)
+        await library.open()
+        let other = try await start(book, in: library, day: day)
+        book.edit(other) { $0.blocks[0].text = "清晨" }
+        try await book.finish()
+        let target = try await start(book, in: library, day: day)
+        let store = try XCTUnwrap(book.store)
+        let startBlock = try XCTUnwrap(book.passages.last?.blocks.first)
+        let otherBlock = try XCTUnwrap(book.passages.first?.blocks.first)
+        book.anchor = InsertionPoint(passageID: target, blockID: startBlock.id, offset: 0)
+        book.focusBlock = nil
+
+        let photo = root.appending(path: "sample.png"), bytes = try samplePNG()
+        try bytes.write(to: photo)
+        var copied: [MediaFile] = []
+        let began = Date()
+        let batch = try XCTUnwrap(book.importPhotos([photo, photo, photo]) { url, media, access in
+            // Keep typing elsewhere while the first file is still arriving.
+            if copied.isEmpty {
+                book.edit(other) { $0.blocks[0].text += "有雨" }
+                book.anchor = InsertionPoint(passageID: other, blockID: otherBlock.id, offset: 4)
+            }
+            let draft = try await store.entry(day)
+            XCTAssertEqual(draft?.media, copied)
+            let file = try await DesktopMedia.importPhoto(url, into: media, access: access)
+            copied.append(file)
+            if copied.count == 3 {
+                media.session.lock()
+                media.session.activate(nil)
+            }
+            return file
+        })
+        let submitted = Date()
+        await batch.value
+        let draft = try await store.entry(day)
+        let part = try XCTUnwrap(draft?.passages.first { $0.id == target })
+        XCTAssertEqual(copied.count, 3)
+        XCTAssertEqual(part.media, Array(copied.prefix(2)))
+        XCTAssertEqual(part.blocks.filter { $0.kind == .photo }.count, 1)
+        XCTAssertTrue((began...submitted).contains(try XCTUnwrap(part.beganAt)))
+        XCTAssertEqual(draft?.passages.first { $0.id == other }?.plainText, "清晨有雨")
+        XCTAssertEqual(book.anchor?.blockID, otherBlock.id)
+        XCTAssertNil(book.focusBlock)
+        XCTAssertFalse(store.media.hasActiveWrites)
+        for file in part.media { XCTAssertEqual(try store.media.load(file), bytes) }
+        let stale = try XCTUnwrap(copied.last)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.media.url(for: stale).path))
+        try await book.finish()
     }
 
     func testReadingLineSurvivesNarrowingAndReopeningTheSpread() async throws {
@@ -203,11 +556,6 @@ final class WindowTests: XCTestCase {
             let parts = edit.entry.passages + [Passage(blocks: [DiaryBlock(text: line)])]
             _ = try await store.save(parts, in: edit, revision: 1, mode: .finish)
         }
-        func waitForPage(_ ready: () -> Bool) async throws {
-            let limit = ContinuousClock.now + .seconds(2)
-            while !ready() && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
-            XCTAssertTrue(ready())
-        }
         try await append("昨天收起的伞。", to: pinned)
         try await append("又下雨了。", to: day)
         book.pin(pinned, in: store)
@@ -257,6 +605,68 @@ final class WindowTests: XCTestCase {
         let kept = try await other.entry(day)
         XCTAssertEqual(kept?.passages.map(\.plainText), ["稍后落下的新稿"])
         XCTAssertNil(library.writer)
+    }
+
+    private func preview(_ blocks: [DiaryBlock], term: String) throws -> DesktopSearchPreview {
+        let passage = Passage(blocks: blocks)
+        let entry = JournalEntry(day: Day(.now), passages: [passage])
+        var search = SearchDay(key: entry.day.description, query: JournalQuery(term), media: .all,
+                               ordinary: 0, additional: 0)
+        try search.consider(passage.plainText, part: 0, late: false, simple: false)
+        let match = try XCTUnwrap(search.result())
+        return try XCTUnwrap(DesktopSearchPreview(match, in: entry))
+    }
+
+    func testPreviewMarksOnlySourceCharactersAcrossCaptionsAndGaps() throws {
+        let first = DiaryBlock(text: "雨过天晴。\r\n👩‍👧一起走到桥")
+        let caption = DiaryBlock(kind: .photo, text: "边的Cafe\u{301}，洗了个脚。", assets: [MediaFile(name: "桥.jpg")])
+        let blocks = [first, DiaryBlock(), caption]
+        let phrase = try preview(blocks, term: "“桥\n边”")
+        XCTAssertEqual(phrase.firstBlock, first.id)
+        XCTAssertEqual(phrase.marks[first.id], [(first.text as NSString).range(of: "桥")])
+        XCTAssertEqual(phrase.marks[caption.id], [NSRange(location: 0, length: 1)])
+        let nearby = try preview(blocks, term: "洗脚")
+        XCTAssertEqual(nearby.firstBlock, caption.id)
+        XCTAssertNil(nearby.marks[first.id])
+        let ns = caption.text as NSString
+        XCTAssertEqual(nearby.marks[caption.id], [ns.range(of: "洗"), ns.range(of: "脚")])
+        let decorated = try preview(blocks, term: "CAFE")
+        XCTAssertEqual(decorated.marks[caption.id], [ns.range(of: "Cafe\u{301}")])
+        XCTAssertEqual(decorated.render(caption).string, caption.text)
+    }
+
+    func testLongPreviewBringsTheMarkedLineIntoViewWithoutRewritingBlankLines() async throws {
+        let original = String(repeating: "街角有一家面包店。\n\n", count: 60) + "只有末班车还亮着灯。\n\n" +
+            String(repeating: "一路走回去。\n", count: 40)
+        let block = DiaryBlock(text: original)
+        let hit = try preview([block], term: "末班车")
+        let view = NSHostingView(rootView: ScrollView {
+            DesktopInk(book: DesktopBook(), passage: hit.passage.id, block: block, editing: false, preview: hit)
+                .frame(width: 480)
+        }.frame(width: 480, height: 460))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 480, height: 460),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        defer { window.contentView = nil }
+        view.layoutSubtreeIfNeeded()
+        await Task.yield()
+        view.layoutSubtreeIfNeeded()
+        let ink = try XCTUnwrap(text(in: view))
+        let layout = try XCTUnwrap(ink.layoutManager)
+        let index = (original as NSString).range(of: "末班车").location
+        let glyph = layout.glyphIndexForCharacter(at: index)
+        let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        XCTAssertTrue(ink.visibleRect.contains(CGPoint(x: 1, y: line.midY)), "\(ink.visibleRect) / \(line)")
+        XCTAssertEqual(ink.string, original)
+        XCTAssertLessThan(line.minY / 60, 54)
+        XCTAssertEqual(ink.textStorage?.attribute(.foregroundColor, at: index, effectiveRange: nil) as? NSColor, InkTone.gold.color)
+        XCTAssertFalse(ink.isEditable)
+        let article = JournalTypography.page(block, editing: false)
+        XCTAssertNotEqual(article.attribute(.foregroundColor, at: index, effectiveRange: nil) as? NSColor, InkTone.gold.color)
+        let blank = (original as NSString).range(of: "\n\n").location + 1
+        let style = try XCTUnwrap(article.attribute(.paragraphStyle, at: blank, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertGreaterThan(style.maximumLineHeight, 0)
+        XCTAssertLessThan(style.maximumLineHeight, 18)
     }
 
     func testSearchPreviewRejectsStaleDraftAfterFirstHitMoves() async throws {

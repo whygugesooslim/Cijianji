@@ -34,7 +34,10 @@ struct DesktopPanels: ViewModifier {
             .alert(book.notice ?? "", isPresented: Binding(get: {
                 active && book.notice != nil && book.sheet == nil
             }, set: { if !$0 { book.notice = nil } })) {
-                if book.conflicted {
+                if let read = book.textOption {
+                    Button("只读文字", action: read)
+                    Button("取消", role: .cancel) {}
+                } else if book.conflicted {
                     Button("留在本页", role: .cancel) {}
                     Button("放弃本窗口的改动…", role: .destructive) { book.confirmDiscard = true }
                 } else if let other = book.conflictingDay, book.editing {

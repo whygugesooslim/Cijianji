@@ -200,12 +200,8 @@ extension SkyRenderer {
                     starlight = max(f.dragging ? touch / Self.focusedEdge : 0.48 * touch, press, linger)
                     if starlight < 0.002 { starlight = 0 }
                 }
-                if f.projection.expanded {
-                    radiance = f.zoom == 2 ? 0.09 + 0.53 * starlight : 0
-                    return (0.12 + 0.22 * max(starlight, touch), starlight, 0, 0)
-                }
-                radiance = f.zoom == 2 ? 0.84 + 0.16 * starlight : 0
-                return (0.87 + 0.13 * max(starlight, touch), starlight, 0, 0)
+                radiance = f.zoom == 2 ? 0.09 + 0.53 * starlight : 0
+                return (0.12 + 0.22 * max(starlight, touch), starlight, 0, 0)
             }
             guard theme.isDaylight else {
                 return (max(touch, illuminate(f, visible: visible, dt: dt)), 0, 0, 0)
@@ -235,7 +231,7 @@ extension SkyRenderer {
             switch theme {
             case .nebula, .cloudDream:
                 let width = size * form.width
-                let height = width * f.projection.canvas.height / f.projection.canvas.width / SkyTexture.aspect
+                let height = width * f.projection.canvas.height / f.projection.canvas.width / SkyCanvas.aspect
                 let turn = -f.projection.angle
                 core.place(.zero, width, 0.27 + 0.055 * flux + 0.39 * light, turn, height: height)
                 glow.place(.zero, width, 0.86 + 0.115 * flux + 0.23 * light, turn, height: height)
@@ -257,17 +253,18 @@ extension SkyRenderer {
                                     y: sin(tilt) * size * shape * 0.137 * flux)
                 glow.place(gleam, size * 0.15, 0.49 + 0.21 * flux + 0.43 * light)
             case .whiteNebula:
-                // Keep the contact area independent from the finer, quieter desktop light.
+                // Soften only the painted light. SkyFrame owns the hit target.
                 let response = max(starlight, touch / Self.focusedEdge)
-                if f.projection.expanded { body.opacity *= Float(mix(0.58, 1, response)) }
-                let width = size * 0.3686 * form.width * (f.projection.expanded ? mix(0.84, 1, response) : 1)
+                let wide = f.projection.expanded
+                body.opacity *= Float(mix(wide ? 0.58 : 0.79, 1, response))
+                let width = size * 0.3686 * form.width * mix(wide ? 0.84 : 0.94, 1, response)
                 core.place(.zero, width, 0.94 + 0.06 * flux + 0.08 * light, form.tilt)
                 // The core is nearly white already. Extend its own fine rays and
                 // bring white light into the surrounding gold without lifting the sky.
-                let rays = f.projection.expanded ? mix(1.04, 1.48, starlight) : 0.84 + 1.08 * starlight
+                let rays = mix(1.04, 1.48, starlight)
                 glow.place(.zero, width * rays,
                            0.18 + 0.11 * flux + 0.68 * light + 0.21 * starlight, form.tilt)
-                let halo = f.projection.expanded ? 0.39 + 0.39 * starlight : 0.64 + 0.62 * starlight
+                let halo = (wide ? 0.39 : 0.19) * (1 + starlight)
                 glint?.place(.zero, width * halo, starlight)
             case .glass, .mist:
                 let tilt = form.tilt + 0.1365 * sin(f.time * 0.212 + phase)
@@ -292,7 +289,11 @@ extension SkyRenderer {
                     if theme.isRiver { paint.haze = image }
                     haze.contents = image
                 }
-                let spread: CGFloat = star ? 1.24 + 0.46 * starlight : 1.5 + 0.24 * accent
+                let spread: CGFloat = switch theme {
+                case .whiteNebula: f.projection.expanded ? 1.24 + 0.46 * starlight : 0.79 + 0.22 * starlight
+                case .galaxy: 1.24
+                default: 1.5 + 0.24 * accent
+                }
                 let power: CGFloat = star ? 0.38 + 0.24 * starlight : 0.84 + 0.16 * accent
                 haze.place(.zero, core.bounds.width * spread, power * radiance, height: core.bounds.height * spread)
                 haze.transform = core.transform

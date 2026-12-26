@@ -142,6 +142,9 @@ final class FolderSync {
         } else {
             cipher = try SyncCipher(folderID: id, recovery: input)
         }
+        // A writer may have entered after folder selection. Fail before
+        // creating the folder identity or saving its secret.
+        guard store.writing == nil, await store.session == nil else { throw JournalFailure.busy }
         try check(ticket)
         let selected = try await FolderVault.connect(request.choice, cipher: cipher)
         try check(ticket)
@@ -303,7 +306,12 @@ final class FolderSync {
         let plan = try await store.agreement()
         try Task.checkCancellation()
         link = plan?.link
-        guard let plan, let selected = plan.link, manual || !limited else { return }
+        guard let plan, let selected = plan.link else { return }
+        if !manual && limited {
+            // Rebuild the local review affordance without waking a provider.
+            if !hasConflicts, try await store.hasIncomingWriting() { _ = try? await conflictDays() }
+            return
+        }
         guard let key = try await keys.load(plan.folderID) else {
             message = "请重新选择原文件夹并输入同步恢复密钥。本机日记已保留。"
             return

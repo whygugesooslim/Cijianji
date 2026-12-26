@@ -13,8 +13,6 @@ private extension View {
     @ViewBuilder func previewLight(_ i: Int) -> some View {
         if i == 5 {
             saturation(1.22).colorMultiply(Color(red: 0.895, green: 0.924, blue: 0.954))
-        } else if i == 0 {
-            colorMultiply(Color(red: 0.971, green: 0.967, blue: 0.959))
         } else {
             self
         }
@@ -270,7 +268,7 @@ struct ThemeSelector: View {
         return ZStack(alignment: .topLeading) {
             // The full-size sky already covers the window. Fading the paper
             // and the image separately would expose the pale paper midway.
-            if !first || !SkyPlatform.largeScreen || mix.weight(0) < 1 {
+            if mix.weight(0) < 1 {
                 dayPaper.mix(with: nightPaper, by: mix.night)
             }
             SkyBackground(
@@ -522,20 +520,22 @@ private struct SkyBackground: View {
             // Keep the container stable for a reversible dissolve, without
             // decoding a full-screen still for the hidden side during a swipe.
             if needed, let image = portraits.images[i] {
-                if i == 0, SkyPlatform.largeScreen {
-                    let projection = SkyProjection(size, expanded: true)
+                if i == 0 {
+                    // Only the pre-rendered phone portrait is already cropped.
+                    let projection = SkyProjection(size, expanded: SkyPlatform.largeScreen)
+                    let strip = projection.expanded || portraits.firstLight != nil
                     let shift = portraits.firstLightShift(in: projection)
                     Image(uiImage: image).resizable()
-                        .frame(width: projection.canvas.width * SkyArt.coverage,
-                               height: projection.canvas.height * 2)
+                        .frame(width: projection.canvas.width * (strip ? SkyArt.coverage : 1),
+                               height: projection.canvas.height * (strip ? 2 : 1))
                         .rotationEffect(.radians(-projection.angle))
                         .offset(x: shift.x, y: shift.y)
-                        .frame(width: size.width + 20, height: size.height)
+                        .frame(width: size.width + (projection.expanded ? 20 : 0), height: size.height)
                         .clipped()
                         .transition(.identity)
                 } else {
                     Image(uiImage: image).resizable().interpolation(.high).scaledToFill()
-                        .frame(width: size.width + 20, height: size.height, alignment: i == 0 ? .bottom : .center)
+                        .frame(width: size.width + 20, height: size.height)
                         .clipped()
                         .previewLight(i)
                         .transition(.identity)
@@ -558,7 +558,7 @@ private struct SkyBackground: View {
             if i == 1 { layer(6).opacity(crystal ? 1 : 0) }
         }
         .frame(width: size.width + 20, height: size.height)
-        .offset(x: dx)
+        .offset(x: i == 0 && !SkyPlatform.largeScreen ? 0 : dx)
     }
 }
 

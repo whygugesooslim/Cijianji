@@ -133,6 +133,26 @@ final class WritingTests: XCTestCase {
         }
     }
 
+    @MainActor func testNeighborChangeDoesNotStrandAnOpenPageDuringRefresh() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let book = Notebook(store: try JournalStore(folder: root), locate: false)
+        let t = Day(.now).date(in: .gmt)
+        let other = try await Sample.write(book.store, [Sample.note("桥下", at: t - 86400)], at: t - 86400)
+        let first = try await Sample.write(book.store, [Sample.note("天阴", at: t)], at: t)
+        try await book.load()
+        try await book.read(first.day)
+        let latest = try await Sample.write(book.store, [Sample.note("见到夕阳", at: t + 2)], at: t + 2)
+        // The other window commits a second date at the first suspension.
+        let change = Task { @MainActor in book.receiveChange(other) }
+        try await book.refresh()
+        await change.value
+        for _ in 0..<100 where book.page != latest { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(book.page, latest)
+        XCTAssertEqual(book.visible.first?.plainText, "见到夕阳")
+        XCTAssertEqual(book.days, [first.day, other.day])
+    }
+
     @MainActor func testWindowsShareOneWriterAndObserverButKeepIndependentReaders() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -154,6 +174,8 @@ final class WritingTests: XCTestCase {
         XCTAssertTrue(writer.ownsSettings && windows.lock.settingUp)
         writer.releaseSettings()
         XCTAssertTrue(reader.claimSettings())
+        do { try await writer.start(); XCTFail() } catch JournalFailure.busy {}
+        if writer.writing { try await writer.finish() }
         reader.releaseSettings()
         XCTAssertFalse(windows.lock.settingUp)
         writer.setWindowActivity(active: true, limited: true)
@@ -164,6 +186,8 @@ final class WritingTests: XCTestCase {
         XCTAssertFalse(reader.watchesSharedFolder)
         let day = WritingWindow().today
         try await writer.start(day)
+        XCTAssertFalse(reader.claimSettings())
+        reader.releaseSettings()
         do { try await reader.start(day); XCTFail() } catch JournalFailure.busy {}
         XCTAssertTrue(writer.writing)
         XCTAssertFalse(reader.writing)

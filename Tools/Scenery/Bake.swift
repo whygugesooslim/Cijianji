@@ -28,6 +28,21 @@ private func canvas(_ w: Int, _ h: Int) throws -> CGContext {
     return context
 }
 
+private func firstLight() throws -> CGImage {
+    // The painter includes the pullback margins. Save just the visible span.
+    let full = SkyCanvas.width(for: width)
+    let scene = try canvas(full, height)
+    let lines = (0..<height).map { row in
+        let point = FirstLightMap.opening(at: (CGFloat(row) + 0.5) / CGFloat(height))
+        return SkyLightRow(current: point, previous: point, transition: 1)
+    }
+    let rect = CGRect(x: (full - width) / 2, y: 0, width: width, height: height)
+    guard let pixels = scene.data?.assumingMemoryBound(to: UInt8.self),
+          FirstLightMap.paint(pixels, width: full, rows: lines, firstRow: 0),
+          let opening = scene.makeImage()?.cropping(to: rect) else { throw Failure.invalidImage }
+    return opening
+}
+
 private func jpeg(_ image: CGImage, _ name: String) throws {
     let url = output.appendingPathComponent("Arc" + name + ".jpg")
     guard let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.jpeg" as CFString, 1, nil)
@@ -143,7 +158,8 @@ private func rivers() async throws {
 
 @main struct Bake {
     static func main() async throws {
-        for name in ["Cloud", "Starlight", "Galaxy", "Nebula"] {
+        try autoreleasepool { try portrait("Starlight", firstLight(), moving: false) }
+        for name in ["Cloud", "Galaxy", "Nebula"] {
             try autoreleasepool { try portrait(name, input(name), moving: false) }
         }
         try await rivers()

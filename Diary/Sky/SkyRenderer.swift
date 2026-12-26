@@ -27,7 +27,6 @@ final class SkyRenderer {
     private(set) var dustBuffers: DustBuffers?
     private var lastDust: CGFloat = 0
     private var grains: [SkyGrain] = []
-    private var dustMask: [UInt64] = []
     private var destinations: [SkyDustAnchor] = []
     private var fieldSeed: UInt32 = 7351
     private let debris: [Mote]
@@ -51,7 +50,7 @@ final class SkyRenderer {
         layer.masksToBounds = true
         let shade: (CGFloat,CGFloat,CGFloat) = switch art.theme {
         case .mist, .glass: (0.606,0.773,0.836)
-        case .whiteNebula: art.field.daylight?.firstLight == true ? (0.946,0.925,0.875) : (0.888,0.904,0.929)
+        case .whiteNebula: art.largeScreen ? (0.946,0.925,0.875) : (0.888,0.904,0.929)
         case .cloudDream: (0.648,0.783,0.867)
         default: (0.01,0.018,0.036)
         }
@@ -366,7 +365,6 @@ final class SkyRenderer {
         dustBuffers = nil
         dust.contents = nil
         grains = []
-        dustMask = []
         destinations = []
     }
 
@@ -376,8 +374,8 @@ final class SkyRenderer {
         let wide = f.projection.expanded
         guard f.motion, !f.dragging, f.zoom == 2, f.dustPhase > 0, f.dustPhase < 1, !days.isEmpty else {
             guard !grains.isEmpty else { return }
-            let interrupted = f.dragging || (wide && f.dustPhase == 0)
-            let canFade = f.motion && f.zoom == 2 && !days.isEmpty && interrupted
+            let interrupted = f.dragging || f.dustPhase == 0 || f.zoom != 2
+            let canFade = f.motion && !days.isEmpty && interrupted
             let fade = canFade ? 1 - smooth((f.time - lastDust) / 0.16) : 0
             dust.opacity = Float(fade)
             if fade == 0 { clearDust() }
@@ -405,24 +403,20 @@ final class SkyRenderer {
             let count = wide ? min(f.constrained ? 12_800 : 28_160, max(5_120, Int(f.width * f.height / 34)))
                              : (f.constrained ? 3584 : 5632)
             grains = Array(repeating: SkyGrain(), count: count)
-            let scatter = wide ? sky_scatter_wisps : sky_scatter_dust
-            scatter(&grains, Int32(count), Int32(width), Int32(height),
-                    destinations, Int32(destinations.count), fieldSeed)
+            sky_scatter_wisps(&grains, Int32(count), Int32(width), Int32(height),
+                             destinations, Int32(destinations.count), fieldSeed)
         } else if f.time == lastDust && dust.bounds.width == f.width {
             return
         }
-        // Scatter uses unattenuated anchors. For painting, take each day's
-        // current opacity and hand light to the white core's rays just once.
-        let gain: Float = !wide && art.theme == .whiteNebula ? Float(1 - 0.91 * smooth((f.dustPhase - 0.25) / 0.47)) : 1
+        // Let each wisp follow the current light. The common painter fades
+        // the stream before it reaches the star, including on skipped frames.
         for i in destinations.indices {
             let day = Int(destinations[i].day)
             guard let beacon = beacons[day] else {
                 destinations[i].weight = 0
                 continue
             }
-            let anchor = beacon.anchor(day, scale: scale)
-            destinations[i] = anchor
-            destinations[i].weight = anchor.weight * gain
+            destinations[i] = beacon.anchor(day, scale: scale)
         }
         lastDust = f.time
         let phase = Float(f.dustPhase)
@@ -436,18 +430,8 @@ final class SkyRenderer {
         if dustBuffers == nil { dustBuffers = DustBuffers() }
         let map = SkyTexture(width: width, height: height, dust: dustBuffers) { pixels in
             let w = Int32(width), h = Int32(height)
-            if wide {
-                sky_paint_wisps(pixels, w, h, destinations, Int32(destinations.count),
-                                grains, Int32(grains.count), phase, Float(scale), art.theme == .whiteNebula ? 1 : 0)
-            } else if art.theme == .whiteNebula {
-                let words = sky_dust_mask_words(w, h)
-                if dustMask.count != words { dustMask = .init(repeating: 0, count: Int(words)) }
-                sky_paint_white_dust(pixels, w, h, destinations, Int32(destinations.count),
-                                     grains, Int32(grains.count), phase, &dustMask, words)
-            } else {
-                sky_paint_dust(pixels, w, h, destinations, Int32(destinations.count),
-                               grains, Int32(grains.count), phase)
-            }
+            sky_paint_wisps(pixels, w, h, destinations, Int32(destinations.count),
+                            grains, Int32(grains.count), phase, Float(scale), art.theme == .whiteNebula ? 1 : 0)
         }
         dust.contents = map?.image
         dust.opacity = 1

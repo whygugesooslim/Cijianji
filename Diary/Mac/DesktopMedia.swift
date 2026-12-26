@@ -6,28 +6,15 @@ import SwiftUI
 enum DiaryImages {}
 
 enum DesktopMedia {
-    /// Keep the original byte stream inside the provider's grant. Return completed
-    /// selections in order even when a later item fails or the import is stopped.
-    @concurrent static func importPhotos(_ urls: [URL], into media: MediaVault) async throws -> [MediaFile] {
-        guard let access = media.session.openID else { throw CancellationError() }
-        var files: [MediaFile] = []
-        var failure: Error?
-        for url in urls {
-            do {
-                try Task.checkCancellation()
-                guard media.session.openID == access else { throw CancellationError() }
-                guard url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                let selected = try DiaryImages.Selection(url)
-                files.append(try await selected.copy(into: media, access: access))
-            } catch {
-                failure = error
-                if error is CancellationError || Task.isCancelled || media.session.openID != access { break }
-            }
-        }
-        if files.isEmpty, let failure { throw failure }
-        return files
+    /// Keep the provider grant open until this original is in the local vault.
+    @concurrent static func importPhoto(_ url: URL, into media: MediaVault, access: UUID) async throws -> MediaFile {
+        try Task.checkCancellation()
+        guard media.session.openID == access else { throw CancellationError() }
+        guard url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let selected = try DiaryImages.Selection(url)
+        return try await selected.copy(into: media, access: access)
     }
 }
 
@@ -55,7 +42,7 @@ enum DesktopMedia {
     }
 }
 
-private actor DesktopImages {
+actor DesktopImages {
     static let shared = DesktopImages()
 
     func load(_ file: MediaFile, in media: MediaVault, pixels: Int) throws -> CGImage {
@@ -83,6 +70,7 @@ struct DesktopAttachment: View {
     let measure: PaperMeasure
     let media: MediaVault
     let editing: Bool
+    var firstScreen: DesktopFirstScreen?
     var active = true
     @State private var presentation: DesktopPhoto?
     @State private var opening: Task<Void, Never>?
@@ -98,7 +86,7 @@ struct DesktopAttachment: View {
                 case .drawing, .photo:
                     DesktopPhotoLayout(rows: measure.rows(for: block)) {
                         ForEach(block.assets.enumerated(), id: \.element.id) { index, file in
-                            DesktopThumbnail(file: file, media: media, drawing: block.kind == .drawing,
+                            DesktopThumbnail(file: file, media: media, firstScreen: firstScreen, drawing: block.kind == .drawing,
                                              pending: pending == file.id, index: index, total: block.assets.count) {
                                 show(file)
                             }
@@ -191,6 +179,7 @@ private struct DesktopPhotoLayout: Layout {
 private struct DesktopThumbnail: View {
     let file: MediaFile
     let media: MediaVault
+    let firstScreen: DesktopFirstScreen?
     let drawing: Bool
     let pending: Bool
     let index, total: Int
@@ -204,7 +193,7 @@ private struct DesktopThumbnail: View {
     var body: some View {
         GeometryReader { bounds in
             let length = max(bounds.size.width, bounds.size.height)
-            let pixels = max(1, min(2560, Int(ceil(length * scale / 64)) * 64))
+            let pixels = DesktopFirstScreen.pixels(length, scale: scale)
             Button(action: open) {
                 ZStack {
                     if let image {
@@ -233,6 +222,7 @@ private struct DesktopThumbnail: View {
             .accessibilityLabel(drawing ? "查看手绘" : total > 1 ? "查看第\(index + 1)张照片，共\(total)张" : "查看照片")
             .task(id: visible ? pixels : nil) {
                 guard visible, length > 1, let access = media.session.openID else { image = nil; return }
+                if image == nil { image = firstScreen?.take(file, access: access) }
                 if drawing, image == nil { image = DesktopDrawingPreview.take(file, access: access) }
                 if let image, max(image.width, image.height) >= min(pixels, max(file.width, file.height)) { return }
                 do {

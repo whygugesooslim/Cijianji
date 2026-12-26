@@ -1,9 +1,28 @@
 import SwiftUI
 import PencilKit
 
-private final class DrawingCanvas: PKCanvasView {
+final class DrawingCanvas: PKCanvasView {
     private let history = UndoManager()
     override var undoManager: UndoManager? { history }
+
+    // Resize the viewport, never the strokes. Only drawing on a wider or
+    // taller sheet adds paper; rotating by itself must not add blank space.
+    private var paper = CGRect.null
+    private var viewport = CGSize.zero
+
+    func rememberPaper() {
+        guard !bounds.isEmpty else { return }
+        paper = paper.union(CGRect(origin: .zero, size: bounds.size))
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard !paper.isNull, viewport != bounds.size else { return }
+        viewport = bounds.size
+        contentSize = paper.union(CGRect(origin: .zero, size: viewport)).size
+    }
+
+    var exportBounds: CGRect { paper.isNull ? bounds : paper.union(drawing.bounds) }
 }
 
 struct SketchSheet: View {
@@ -97,7 +116,7 @@ struct SketchSheet: View {
         guard saving == nil, !canvas.bounds.isEmpty else { return }
         let drawing = canvas.drawing
         guard !drawing.strokes.isEmpty else { return }
-        let time = beganAt ?? Date(), bounds = canvas.bounds, traits = canvas.traitCollection
+        let time = beganAt ?? Date(), bounds = canvas.exportBounds, traits = canvas.traitCollection
         vault.beginWriteActivity()
         saving = Task {
             defer { vault.endWriteActivity() }
@@ -123,7 +142,7 @@ struct SketchSheet: View {
 }
 
 private struct HandwritingCanvas: UIViewRepresentable {
-    let canvas: PKCanvasView
+    let canvas: DrawingCanvas
     @Binding var beganAt: Date?
     @Binding var canSave: Bool
     @Binding var canUndo: Bool
@@ -171,7 +190,9 @@ private struct HandwritingCanvas: UIViewRepresentable {
         init(_ owner: HandwritingCanvas) { self.owner = owner }
 
         func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
-            if owner.beganAt == nil && !owner.erasing { owner.beganAt = Date() }
+            guard !owner.erasing else { return }
+            if SkyPlatform.largeScreen { owner.canvas.rememberPaper() }
+            if owner.beganAt == nil { owner.beganAt = Date() }
         }
 
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {

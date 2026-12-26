@@ -319,6 +319,37 @@ struct JournalTypography: Hashable {
         return limit
     }
 
+    // Use the same page metrics for TextKit and first-screen media planning.
+    // A blank line already separates two paragraphs. Keep its character for
+    // copying, without stacking a full line and two paragraph gaps in a reader.
+    static func page(_ block: DiaryBlock, bodySize: CGFloat = InkParagraph.body.size,
+                     editing: Bool, preview: Bool = false) -> NSAttributedString {
+        let scale = preview ? 18 / InkParagraph.body.size : pageScale
+        let ink = render(block, bodySize: bodySize, scale: scale)
+        guard !editing, scale > 1, !block.supportsCaption, ink.length > 0 else { return ink }
+        let all = NSRange(location: 0, length: ink.length)
+        var text: NSMutableAttributedString?
+        if preview {
+            text = NSMutableAttributedString(attributedString: ink)
+            ink.enumerateAttribute(.paragraphStyle, in: all) { value, range, _ in
+                guard let style = (value as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle else { return }
+                style.minimumLineHeight *= 0.93
+                style.paragraphSpacing = 6
+                text?.addAttribute(.paragraphStyle, value: style, range: range)
+            }
+        }
+        let space = NSMutableParagraphStyle()
+        space.minimumLineHeight = preview ? 8 : 10
+        space.maximumLineHeight = space.minimumLineHeight
+        (block.text as NSString).enumerateSubstrings(in: all, options: [.byParagraphs, .substringNotRequired]) {
+            _, range, paragraph, _ in
+            guard range.length == 0, paragraph.length > 0 else { return }
+            if text == nil { text = NSMutableAttributedString(attributedString: ink) }
+            text?.addAttribute(.paragraphStyle, value: space, range: paragraph)
+        }
+        return text ?? ink
+    }
+
     static func render(_ block: DiaryBlock, bodySize: CGFloat = InkParagraph.body.size,
                        scale: CGFloat = 1) -> NSAttributedString {
         if block.supportsCaption {

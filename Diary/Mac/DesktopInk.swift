@@ -11,9 +11,10 @@ final class DesktopTextView: NSTextView {
     var pageActive = true
     private var restingSelection: NSRange?
     private var returningToLine = false
+    var pendingHit: Int?
     var insertion: InsertionPoint? {
         guard isEditable, source.kind == .text else { return nil }
-        return InsertionPoint(passageID: passage, blockID: source.id, offset: selectedRange().location)
+        return InsertionPoint(passageID: passage, blockID: source.id, offset: NSMaxRange(selectedRange()))
     }
 
     var ink: JournalTypography {
@@ -54,6 +55,25 @@ final class DesktopTextView: NSTextView {
         let glyph = layout.glyphIndexForCharacter(at: index)
         let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
         return convert(rect, to: clip).midY - clip.bounds.minY
+    }
+
+    override func layout() {
+        super.layout()
+        guard let index = pendingHit, bounds.height > 0, window != nil else { return }
+        pendingHit = nil
+        // Run once, after the outer scroll view has placed the other blocks.
+        // A resize or manual scroll should not pull the reader back to the hit.
+        Task { @MainActor [weak self] in
+            guard let self, pageActive, !isEditable, let scroll = enclosingScrollView,
+                  let layout = layoutManager, index < textStorage?.length ?? 0 else { return }
+            let clip = scroll.contentView
+            let y = line(index, in: layout, relativeTo: clip)
+            let height = clip.bounds.height
+            guard height > 0, y > height * 0.62 || y < 0 else { return }
+            let target = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: y - height * 0.34))
+            clip.scroll(to: target.origin)
+            scroll.reflectScrolledClipView(clip)
+        }
     }
 
     override var acceptsFirstResponder: Bool { pageActive && super.acceptsFirstResponder }
@@ -135,9 +155,11 @@ final class DesktopTextView: NSTextView {
     func requestFocus() {
         guard isEditable, let window, let book, book.focusBlock == source.id,
               pageActive, !book.busy, book.sheet == nil else { return }
-        if window.firstResponder !== self {
+        if window.firstResponder !== self || book.focusAtStart {
             guard window.makeFirstResponder(self) else { return }
-            setSelectedRange(NSRange(location: (string as NSString).length, length: 0))
+            let offset = book.focusAtStart ? 0 : (string as NSString).length
+            setSelectedRange(NSRange(location: offset, length: 0))
+            book.anchor = insertion
         }
         book.focusBlock = nil
         scrollRangeToVisible(selectedRange())
@@ -155,6 +177,7 @@ struct DesktopInk: NSViewRepresentable {
     let block: DiaryBlock
     let editing: Bool
     var active = true
+    var preview: DesktopSearchPreview?
     var bodySize: CGFloat = InkParagraph.body.size
     @AppStorage(JournalFace.preference) private var face = JournalFace.defaultFace.rawValue
 
@@ -205,8 +228,10 @@ struct DesktopInk: NSViewRepresentable {
             view.source = block
             view.face = selected
             view.bodySize = bodySize
-            let rich = JournalTypography.render(block, bodySize: bodySize, scale: JournalTypography.pageScale)
+            let rich = preview?.render(block) ??
+                JournalTypography.page(block, bodySize: bodySize, editing: editing)
             view.textStorage?.setAttributedString(rich)
+            if !same, preview?.firstBlock == block.id { view.pendingHit = preview?.marks[block.id]?.first?.location }
             if editing {
                 let location = min(rich.length, same ? prior.location : rich.length)
                 view.setSelectedRange(NSRange(location: location, length: same ? min(prior.length, rich.length-location) : 0))
