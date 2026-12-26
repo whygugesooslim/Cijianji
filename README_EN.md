@@ -46,17 +46,9 @@ iPhone, iPad, and Mac share the same *Daybreak Nebula* sky, the same journal dat
 | **Mac** | Wide-window skimming & keyboard speed | Hover a star and hold **Space** to peek (release to return to the sky); `⌘F` dual-pane search with live right-hand preview; **Shift-click** any star to compare two days side by side |
 
 <p align="center">
-  <a href="Screenshots/ipad-spread.webp"><img src="Screenshots/ipad-spread.webp" width="49%" alt="iPad landscape spread: pinned reference entry on the left, live writing for today on the right"></a>
-  <a href="Screenshots/mac-search.webp"><img src="Screenshots/mac-search.webp" width="49%" alt="Mac wide-window dual-pane search with highlighted snippet list on the left and live preview on the right"></a>
+  <a href="Screenshots/showcase-platforms.webp"><img src="Screenshots/showcase-platforms.webp" width="100%" alt="Three-platform showcase: iPad landscape spread (top-left), Mac dual-pane search (top-right), Mac side-by-side comparison (bottom-left), iPad single-page writing (bottom-right)"></a>
   <br>
-  <sub>iPad landscape spread (pinned reference + writing) · Mac dual-pane search & live preview</sub>
-</p>
-
-<p align="center">
-  <a href="Screenshots/mac-spread.webp"><img src="Screenshots/mac-spread.webp" width="49%" alt="Mac side-by-side comparison of two entries over translucent Daybreak Nebula"></a>
-  <a href="Screenshots/ipad-writing.webp"><img src="Screenshots/ipad-writing.webp" width="49%" alt="iPad landscape single-page distraction-free writing"></a>
-  <br>
-  <sub>Mac Shift-click side-by-side reading · iPad single-page landscape writing</sub>
+  <sub>Top-left: iPad spread · Top-right: Mac dual-pane search · Bottom-left: Mac side-by-side reading · Bottom-right: iPad writing</sub>
 </p>
 
 <details>
@@ -90,30 +82,21 @@ The home screen has no persistent buttons or toolbars—left undisturbed, it bre
 - **Tap Empty Space**: Reveal **Themes**, **Search**, **Random Memory**, and **On This Day**. Long-press **Themes** to jump straight to Settings, or long-press the app icon on the Home Screen for quick actions.
 
 <p align="center">
-  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="Daybreak Nebula home screen with airy pearl-white, gold, and silver-blue clouds and delicate starlight"></a>
-  <a href="Screenshots/light-dust.webp"><img src="Screenshots/light-dust.webp" width="32%" alt="Luminous white-gold dust streams converging on Daybreak Nebula"></a>
-  <a href="Screenshots/night-dust.webp"><img src="Screenshots/night-dust.webp" width="32%" alt="Silver-gold dust arcs sweeping across Silent Milky Way"></a>
+  <a href="Screenshots/showcase-sky-dust.webp"><img src="Screenshots/showcase-sky-dust.webp" width="96%" alt="Daybreak Nebula home screen, daylight light dust, and Silent Milky Way light dust"></a>
   <br>
   <sub>Daybreak Nebula · Daylight light dust · Silent Milky Way light dust</sub>
 </p>
 
 <details>
-<summary>Interactive demos & Month / Year overviews</summary>
+<summary>Month / Year overviews & interactive demo links</summary>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp" width="32%" alt="Swiping along the arc to preview all six themes"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp" width="32%" alt="Spreading two fingers to launch the writing sheet"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp" width="32%" alt="Pinching continuously from home to month and year views"></a>
-  <br>
-  <sub>Arc theme picker · Spread to write · Continuous pinch zoom (early demo captures)</sub>
-</p>
-
-<p align="center">
-  <a href="Screenshots/month.webp"><img src="Screenshots/month.webp" width="36%" alt="Month overview with glowing date orbs"></a>
-  <a href="Screenshots/year.webp"><img src="Screenshots/year.webp" width="36%" alt="Year overview with Kai month clusters"></a>
+  <a href="Screenshots/showcase-calendar.webp"><img src="Screenshots/showcase-calendar.webp" width="72%" alt="Month overview with glowing date orbs and Year overview with Kai numerals"></a>
   <br>
   <sub>Month view (tap date to read) · Year view (Kai months)</sub>
 </p>
+
+Early animated gesture demos: [Arc theme picker](https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp) · [Spread to write](https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp) · [Continuous pinch zoom](https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp)
 
 </details>
 
@@ -132,9 +115,7 @@ Multiple notes written on the same day flow chronologically, each closing with a
   - **Transparent Sketches**: Dedicated drawing canvas with colors, stroke widths, eraser, undo, and captions; reading hides the frame and lets strokes breathe over the sky.
 
 <p align="center">
-  <a href="Screenshots/writing.webp"><img src="Screenshots/writing.webp" width="32%" alt="Clean writing page over Daybreak Nebula with liquid-glass controls"></a>
-  <a href="Screenshots/reading.webp"><img src="Screenshots/reading.webp" width="32%" alt="Distraction-free reading layout"></a>
-  <a href="Screenshots/photos-audio.webp"><img src="Screenshots/photos-audio.webp" width="32%" alt="Tiled lakeside photos with caption, city stamp, and audio waveform"></a>
+  <a href="Screenshots/showcase-writing.webp"><img src="Screenshots/showcase-writing.webp" width="96%" alt="Writing page, reading layout, and tiled photos with captions and audio waveform"></a>
   <br>
   <sub>Writing · Reading · Photo tiling, captions & voice</sub>
 </p>
@@ -143,9 +124,7 @@ Multiple notes written on the same day flow chronologically, each closing with a
 <summary>Short-note, voice-note & long-form typography examples</summary>
 
 <p align="center">
-  <a href="Screenshots/short-note.webp"><img src="Screenshots/short-note.webp" width="32%" alt="Short single-sentence note with enlarged type and airy whitespace"></a>
-  <a href="Screenshots/voice-note.webp"><img src="Screenshots/voice-note.webp" width="32%" alt="Inline voice waveform between paragraphs"></a>
-  <a href="Screenshots/long-note.webp"><img src="Screenshots/long-note.webp" width="32%" alt="Long-form entry with title hierarchy"></a>
+  <a href="Screenshots/showcase-typography.webp"><img src="Screenshots/showcase-typography.webp" width="96%" alt="Adaptive short note, text with voice waveform, and long-form entry typography"></a>
   <br>
   <sub>Adaptive short note · Text & voice · Long-form entry</sub>
 </p>
@@ -162,8 +141,7 @@ Two paths back to your memories—serendipity and precision:
 - **Combined Search**: Searches body text, photo/sketch captions, cities, places, and post-seal additions in milliseconds, combinable with **year / custom date ranges** and **All / Photos / Audio / Sketches** filters. Leaving the query blank and choosing **Photos** or **Sketches** lists captions directly without decoding full images.
 
 <p align="center">
-  <a href="Screenshots/search-on-this-day.webp"><img src="Screenshots/search-on-this-day.webp" width="32%" alt="iPhone search sheet with media filter glass slider and On This Day years"></a>
-  <a href="Screenshots/mac-search.webp"><img src="Screenshots/mac-search.webp" width="64%" alt="Mac dual-pane search and live highlighted preview"></a>
+  <a href="Screenshots/showcase-search.webp"><img src="Screenshots/showcase-search.webp" width="100%" alt="iPhone search sheet with On This Day on the left and Mac dual-pane search with live preview on the right"></a>
   <br>
   <sub>iPhone search sheet & On This Day · Mac dual-pane search & live preview</sub>
 </p>
@@ -188,30 +166,18 @@ Three daylight landscapes (**Daybreak Nebula**, **River of Dreams**, **Clouds at
 - **Automatic Switching & Fonts**: Supports **Follow System Theme** (remembering separate manual light/dark choices) and **Shuffle on Switch**; bundled licensed fonts let you preview and switch between **Handwritten Kai** (default), Classic, Song, and Thin PingFang.
 
 <p align="center">
-  <a href="Screenshots/theme-arc.webp"><img src="Screenshots/theme-arc.webp" width="32%" alt="First-launch bottom arc theme selector with Daybreak Nebula centered"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp" width="32%" alt="River of Dreams cross-fading between ripples and glass facets"></a>
-  <a href="Screenshots/theme-fragments.webp"><img src="Screenshots/theme-fragments.webp" width="32%" alt="Theme picker with Fleeting Fragments selected"></a>
+  <a href="Screenshots/showcase-theme-picker.webp"><img src="Screenshots/showcase-theme-picker.webp" width="72%" alt="Daybreak Nebula arc picker and Fleeting Fragments dark theme picker"></a>
   <br>
-  <sub>Daybreak Nebula arc picker · River of Dreams (Ripples / Glass) · Fleeting Fragments</sub>
+  <sub>Daybreak Nebula arc picker · Fleeting Fragments (<a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp">River of Dreams ripples/glass demo</a>)</sub>
 </p>
 
 <details>
 <summary>All six home screen landscapes</summary>
 
 <p align="center">
-  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="Daybreak Nebula"></a>
-  <a href="Screenshots/clouds.webp"><img src="Screenshots/clouds.webp" width="32%" alt="Clouds at Dawn & Dusk"></a>
-  <a href="Screenshots/river.webp"><img src="Screenshots/river.webp" width="32%" alt="River of Dreams"></a>
+  <a href="Screenshots/showcase-themes.webp"><img src="Screenshots/showcase-themes.webp" width="96%" alt="Top row light skies: Daybreak Nebula, Clouds at Dawn & Dusk, River of Dreams. Bottom row dark skies: Starlight, Silent Milky Way, Fleeting Fragments"></a>
   <br>
-  <sub>Daybreak Nebula · Clouds at Dawn & Dusk · River of Dreams</sub>
-</p>
-
-<p align="center">
-  <a href="Screenshots/starlight.webp"><img src="Screenshots/starlight.webp" width="32%" alt="Starlight"></a>
-  <a href="Screenshots/milky-way.webp"><img src="Screenshots/milky-way.webp" width="32%" alt="Silent Milky Way"></a>
-  <a href="Screenshots/fragments.webp"><img src="Screenshots/fragments.webp" width="32%" alt="Fleeting Fragments"></a>
-  <br>
-  <sub>Starlight · Silent Milky Way · Fleeting Fragments</sub>
+  <sub>Top: Daybreak Nebula · Clouds at Dawn & Dusk · River of Dreams | Bottom: Starlight · Silent Milky Way · Fleeting Fragments</sub>
 </p>
 
 </details>
@@ -232,9 +198,7 @@ Cijianji has **no accounts and no proprietary cloud servers**. Your journal live
 > **Important**: The **App Lock / Backup Recovery Key** (8 groups × 4 chars) and the **Folder Sync Recovery Key** (8 groups × 8 chars) are completely independent and **shown only once upon creation**. Store both safely apart from your backups.
 
 <p align="center">
-  <a href="Screenshots/theme-settings.webp"><img src="Screenshots/theme-settings.webp" width="32%" alt="Gear icon in the theme picker opens Settings"></a>
-  <a href="Screenshots/settings.webp"><img src="Screenshots/settings.webp" width="32%" alt="1.15.0 Settings showing App Lock, body font, Folder Sync, encrypted backup, export, and local storage"></a>
-  <a href="Screenshots/app-lock.webp"><img src="Screenshots/app-lock.webp" width="32%" alt="App Lock configuration with passcode, Face ID, dual-factor, and auto-lock timer"></a>
+  <a href="Screenshots/showcase-privacy.webp"><img src="Screenshots/showcase-privacy.webp" width="96%" alt="Settings entry in theme picker, 1.15.0 Settings overview, and App Lock configuration"></a>
   <br>
   <sub>Settings entry · 1.15.0 Settings overview · App Lock options</sub>
 </p>
