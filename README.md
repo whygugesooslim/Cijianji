@@ -47,17 +47,9 @@ iPhone、iPad 与 Mac 共用同一套白金星云「天光初霁」、同一份�
 | **Mac** | 宽窗掠读，键盘直达 | 指针悬停星光按住 **Space** 暂读、松手回原处；`⌘F` 双栏实时检索预读；按住 **Shift** 点星并排对照 |
 
 <p align="center">
-  <a href="Screenshots/ipad-spread.webp"><img src="Screenshots/ipad-spread.webp" width="49%" alt="iPad 横屏对页模式：左页图钉固定旧日记录，右页书写今日新篇"></a>
-  <a href="Screenshots/mac-search.webp"><img src="Screenshots/mac-search.webp" width="49%" alt="Mac 宽窗双栏检索：左侧列出命中日期与摘录，右侧实时展开原文并高亮关键词"></a>
+  <a href="Screenshots/showcase-platforms.webp"><img src="Screenshots/showcase-platforms.webp" width="100%" alt="三端体验实景：左上 iPad 横屏对页对照书写，右上 Mac 宽窗双栏检索与实时预读，左下 Mac 按住 Shift 双页并读，右下 iPad 横屏单页沉浸书写"></a>
   <br>
-  <sub>iPad 横屏对页对照书写　·　Mac 宽窗双栏检索与实时预读</sub>
-</p>
-
-<p align="center">
-  <a href="Screenshots/mac-spread.webp"><img src="Screenshots/mac-spread.webp" width="49%" alt="Mac 宽窗并排双页对照阅读两篇不同日期的记录"></a>
-  <a href="Screenshots/ipad-writing.webp"><img src="Screenshots/ipad-writing.webp" width="49%" alt="iPad 横屏单页沉浸书写，星云在纸面背后柔和透出"></a>
-  <br>
-  <sub>Mac 按住 Shift 双页并读　·　iPad 横屏单页沉浸书写</sub>
+  <sub>左上：iPad 横屏对页对照书写　·　右上：Mac 宽窗双栏检索与预读　·　左下：Mac 双页并读　·　右下：iPad 单页沉浸书写</sub>
 </p>
 
 <details>
@@ -91,30 +83,21 @@ iPhone、iPad 与 Mac 共用同一套白金星云「天光初霁」、同一份�
 - **轻点空白**：唤出「主题」「检索」「随机回看」与「那年今日」；长按「主题」直达设置；长按主屏幕应用图标可直达「写下此刻」「搜索」或「随机回看」。
 
 <p align="center">
-  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="天光初霁首页：清透白金与银蓝星云中点缀着纤细星芒"></a>
-  <a href="Screenshots/light-dust.webp"><img src="Screenshots/light-dust.webp" width="32%" alt="在天光初霁空白处按住，月白淡金光尘成股汇向星点"></a>
-  <a href="Screenshots/night-dust.webp"><img src="Screenshots/night-dust.webp" width="32%" alt="在银汉无声空白处按住，银金色光尘弧线掠过深空银河"></a>
+  <a href="Screenshots/showcase-sky-dust.webp"><img src="Screenshots/showcase-sky-dust.webp" width="96%" alt="天光初霁首页、白昼光尘汇聚与银汉无声光尘汇聚"></a>
   <br>
   <sub>天光初霁　·　白昼光尘汇聚　·　银汉无声光尘汇聚</sub>
 </p>
 
 <details>
-<summary>查看交互动图演示与月览、年览实景</summary>
+<summary>查看月览、年览实景与交互动图链接</summary>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp" width="32%" alt="沿浅弧横滑预览六款主题"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp" width="32%" alt="双指展开触发羽毛笔进入书写页"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp" width="32%" alt="捏合在首页、月览和年览间连续缩放"></a>
-  <br>
-  <sub>浅弧选景　·　双指展开书写　·　连续捏合缩放（早期交互录屏）</sub>
-</p>
-
-<p align="center">
-  <a href="Screenshots/month.webp"><img src="Screenshots/month.webp" width="36%" alt="2026 年十二月月览中的手写日号光球"></a>
-  <a href="Screenshots/year.webp"><img src="Screenshots/year.webp" width="36%" alt="2026 年年览中的楷体月份星团"></a>
+  <a href="Screenshots/showcase-calendar.webp"><img src="Screenshots/showcase-calendar.webp" width="72%" alt="2026 年十二月月览与全年楷体年览"></a>
   <br>
   <sub>月览（点日直读）　·　年览（楷体月份）</sub>
 </p>
+
+早期手势交互动图：[浅弧选景](https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/theme-arc.webp) · [双指展开书写](https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/spread-to-write.webp) · [连续捏合缩放](https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/pinch-calendar.webp)
 
 </details>
 
@@ -133,9 +116,7 @@ iPhone、iPad 与 Mac 共用同一套白金星云「天光初霁」、同一份�
   - **透明留白手绘**：独立画布支持换色、笔刷、橡皮、撤销与图注，阅读时隐去画框，保留原始笔迹与透明留白。
 
 <p align="center">
-  <a href="Screenshots/writing.webp"><img src="Screenshots/writing.webp" width="32%" alt="天光初霁纸面上的清爽书写界面与液态玻璃控件"></a>
-  <a href="Screenshots/reading.webp"><img src="Screenshots/reading.webp" width="32%" alt="简洁呼吸感的随笔阅读排版"></a>
-  <a href="Screenshots/photos-audio.webp"><img src="Screenshots/photos-audio.webp" width="32%" alt="自动拼排的湖景照片、居中图注、城市落款与录音波形"></a>
+  <a href="Screenshots/showcase-writing.webp"><img src="Screenshots/showcase-writing.webp" width="96%" alt="书写界面、随笔阅读与照片拼排录音"></a>
   <br>
   <sub>书写　·　阅读　·　照片拼排、图注与录音</sub>
 </p>
@@ -144,9 +125,7 @@ iPhone、iPad 与 Mac 共用同一套白金星云「天光初霁」、同一份�
 <summary>查看短句、文字配录音与长文排版示例</summary>
 
 <p align="center">
-  <a href="Screenshots/short-note.webp"><img src="Screenshots/short-note.webp" width="32%" alt="一句话短句自动放大字号并舒展留白"></a>
-  <a href="Screenshots/voice-note.webp"><img src="Screenshots/voice-note.webp" width="32%" alt="段落之间的录音波形播放控件"></a>
-  <a href="Screenshots/long-note.webp"><img src="Screenshots/long-note.webp" width="32%" alt="带标题的长文阅读排版"></a>
+  <a href="Screenshots/showcase-typography.webp"><img src="Screenshots/showcase-typography.webp" width="96%" alt="短句自适应字号、图文与录音混排、长文层次排版示例"></a>
   <br>
   <sub>短句自适应字号　·　图文与录音混排　·　长文层次</sub>
 </p>
@@ -163,8 +142,7 @@ iPhone、iPad 与 Mac 共用同一套白金星云「天光初霁」、同一份�
 - **组合检索**：毫秒级跨字段检索正文、照片/手绘图注、城市、地点与另存段落；支持叠加**整年 / 起止日期范围**与 **全部 / 照片 / 录音 / 手绘** 媒体筛选。空词切换至「照片」或「手绘」时直接列出图注摘要，不解码原图。
 
 <p align="center">
-  <a href="Screenshots/search-on-this-day.webp"><img src="Screenshots/search-on-this-day.webp" width="32%" alt="iPhone 底部检索抽屉：关键词搜索、媒体筛选玻璃滑块与那年今日年份入口"></a>
-  <a href="Screenshots/mac-search.webp"><img src="Screenshots/mac-search.webp" width="64%" alt="Mac 宽窗双栏检索与右侧实时预读高亮"></a>
+  <a href="Screenshots/showcase-search.webp"><img src="Screenshots/showcase-search.webp" width="100%" alt="左侧 iPhone 检索抽屉与那年今日，右侧 Mac 宽窗双栏检索与实时预读高亮"></a>
   <br>
   <sub>iPhone 检索抽屉与「那年今日」　·　Mac 宽窗双栏检索与实时预读</sub>
 </p>
@@ -189,30 +167,18 @@ iPhone、iPad 与 Mac 共用同一套白金星云「天光初霁」、同一份�
 - **自动换景与字体**：支持「跟随系统切换主题」（明暗各记手选）与「每次随机」；内置授权字体，支持**手写楷体**（默认）、原版、宋体与细苹方实时预览切换。
 
 <p align="center">
-  <a href="Screenshots/theme-arc.webp"><img src="Screenshots/theme-arc.webp" width="32%" alt="初次选景时的浅弧主题轮盘，天光初霁居中"></a>
-  <a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp"><img src="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp" width="32%" alt="一川入梦在水纹与琉璃切面之间渐变"></a>
-  <a href="Screenshots/theme-fragments.webp"><img src="Screenshots/theme-fragments.webp" width="32%" alt="选景页选中吉光片羽时的深色界面"></a>
+  <a href="Screenshots/showcase-theme-picker.webp"><img src="Screenshots/showcase-theme-picker.webp" width="72%" alt="天光初霁浅弧选景与吉光片羽深色选景"></a>
   <br>
-  <sub>天光初霁浅弧选景　·　一川入梦（水纹 / 琉璃）　·　吉光片羽</sub>
+  <sub>天光初霁浅弧选景　·　吉光片羽深色选景（<a href="https://raw.githubusercontent.com/whygugesooslim/Cijianji/dfd9fc293850716df20a936c769373297bc61c2f/Demos/river-finish.webp">查看「一川入梦」水纹/琉璃切换动图</a>）</sub>
 </p>
 
 <details>
 <summary>展开查看全部六款主题首页实景</summary>
 
 <p align="center">
-  <a href="Screenshots/daybreak.webp"><img src="Screenshots/daybreak.webp" width="32%" alt="天光初霁"></a>
-  <a href="Screenshots/clouds.webp"><img src="Screenshots/clouds.webp" width="32%" alt="云间朝暮"></a>
-  <a href="Screenshots/river.webp"><img src="Screenshots/river.webp" width="32%" alt="一川入梦"></a>
+  <a href="Screenshots/showcase-themes.webp"><img src="Screenshots/showcase-themes.webp" width="96%" alt="上排亮景：天光初霁、云间朝暮、一川入梦；下排暗景：星海拾遗、银汉无声、吉光片羽"></a>
   <br>
-  <sub>天光初霁　·　云间朝暮　·　一川入梦</sub>
-</p>
-
-<p align="center">
-  <a href="Screenshots/starlight.webp"><img src="Screenshots/starlight.webp" width="32%" alt="星海拾遗"></a>
-  <a href="Screenshots/milky-way.webp"><img src="Screenshots/milky-way.webp" width="32%" alt="银汉无声"></a>
-  <a href="Screenshots/fragments.webp"><img src="Screenshots/fragments.webp" width="32%" alt="吉光片羽"></a>
-  <br>
-  <sub>星海拾遗　·　银汉无声　·　吉光片羽</sub>
+  <sub>上排：天光初霁 · 云间朝暮 · 一川入梦　｜　下排：星海拾遗 · 银汉无声 · 吉光片羽</sub>
 </p>
 
 </details>
@@ -233,9 +199,7 @@ iPhone、iPad 与 Mac 共用同一套白金星云「天光初霁」、同一份�
 > **重要**：**应用锁/备份恢复密钥**（8 组 × 4 字符）与**文件夹同步恢复密钥**（8 组 × 8 字符）彼此完全独立，且**均只在首次生成时显示一次**，请与备份文件分开妥善留存。
 
 <p align="center">
-  <a href="Screenshots/theme-settings.webp"><img src="Screenshots/theme-settings.webp" width="32%" alt="主题页右上角齿轮进入设置"></a>
-  <a href="Screenshots/settings.webp"><img src="Screenshots/settings.webp" width="32%" alt="1.15.0 设置页：应用锁、正文字体、文件夹同步、加密备份、导出与本机储存空间"></a>
-  <a href="Screenshots/app-lock.webp"><img src="Screenshots/app-lock.webp" width="32%" alt="应用锁配置页：支持日记密码、面容 ID 与双重验证及自动锁定时间"></a>
+  <a href="Screenshots/showcase-privacy.webp"><img src="Screenshots/showcase-privacy.webp" width="96%" alt="主题页右上角设置入口、1.15.0 设置总览与密码锁配置页"></a>
   <br>
   <sub>设置入口　·　1.15.0 设置总览　·　应用锁与解锁方式</sub>
 </p>
