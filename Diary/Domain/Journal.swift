@@ -101,6 +101,9 @@ struct JournalEntry: Codable, Equatable, Sendable {
     // An independently sealed version may land on the second page. The
     // original page can also hold a seal (or a deletion) for the same ID.
     private(set) var fixedLateAt: [UUID: Date]?
+    // Positive evidence that a late version was still a draft when folded
+    // into the sealed day. Older writers omitted some independent seals.
+    private(set) var unsealedLate: Set<UUID>?
     // A later effective revision of the same writing, without changing the
     // original stamp. Used for restored, moved or coalesced identical copies.
     private(set) var restored: [UUID: Date]?
@@ -116,6 +119,41 @@ struct JournalEntry: Codable, Equatable, Sendable {
         guard sealedAt == nil else { return }
         if !automatic { fixedIDs = Set(passages.map(\.id)).union(removals.keys) }
         sealedAt = date
+    }
+
+    // A closed editor and an immutable version are different facts. For an
+    // old second page we might have no timestamp for an independent seal.
+    private func protectsLate(_ id: UUID) -> Bool {
+        manualSeal != nil && unsealedLate?.contains(id) != true
+    }
+
+    // An original can occupy the same ID as a later draft (or its
+    // tombstone). It stays visible independently of any draft decision.
+    var draftProtection: (locked: Set<UUID>, originals: [Passage]) {
+        guard let fixedIDs else { return ([], []) }
+        let held = Set(late.lazy.filter { protectsLate($0.id) }.map(\.id))
+        var locked = fixedIDs.union(held)
+        if let unsealedLate { locked.subtract(unsealedLate) }
+        let originals = passages.filter {
+            fixedIDs.contains($0.id) && !held.contains($0.id) &&
+                (unsealedLate?.contains($0.id) == true || removals[$0.id] != nil)
+        }
+        locked.subtract(originals.map(\.id))
+        return (locked, originals)
+    }
+
+    // New locked visits, recovered recordings and confirmed extra drafts
+    // cannot enter a closed original page, even after a clock correction.
+    mutating func appendUnsealed(_ additions: [Passage]) {
+        guard !additions.isEmpty else { return }
+        if sealedAt == nil {
+            passages += additions
+            passages.sort(by: Passage.chronological)
+        } else {
+            late += additions
+            late.sort(by: Passage.chronological)
+            if manualSeal != nil { unsealedLate = (unsealedLate ?? []).union(additions.map(\.id)) }
+        }
     }
 
     // A restored passage defeats stale deletion notices without changing its
@@ -354,15 +392,24 @@ struct JournalEntry: Codable, Equatable, Sendable {
         result.restored = restored.isEmpty ? nil : restored
         result.passages = picked.values.sorted(by: Passage.chronological)
         result.late = separate.values.sorted(by: Passage.chronological)
+        if seal != nil, !separate.isEmpty {
+            var drafts = Set(separate.keys).subtracting(fixedLate.keys)
+            for source in sources {
+                for p in source.late where source.protectsLate(p.id) {
+                    // Replaying the same writing on an unsealed peer does not
+                    // make an old, possibly sealed version safe to discard.
+                    if p.sameStampedWriting(as: separate[p.id]) { drafts.remove(p.id) }
+                }
+            }
+            if !drafts.isEmpty { result.unsealedLate = drafts }
+        }
         return result
     }
 
     // Each page has one slot per passage ID. Check the original snapshots,
     // not just the last pair, before acknowledging or pruning any media.
     func preservesSeals(from sources: [Self]) -> Bool {
-        guard fixedLateAt != nil || sources.contains(where: { $0.manualSeal != nil && !$0.late.isEmpty }) else {
-            return true
-        }
+        guard sources.contains(where: { $0.manualSeal != nil }) else { return true }
         let originals = Dictionary(uniqueKeysWithValues: passages.map { ($0.id, $0) })
         let additional = Dictionary(uniqueKeysWithValues: late.map { ($0.id, $0) })
         func retained(_ p: Passage) -> Bool {
@@ -371,9 +418,9 @@ struct JournalEntry: Codable, Equatable, Sendable {
         for source in sources {
             if let ids = source.fixedIDs {
                 for p in source.passages where ids.contains(p.id) && !retained(p) { return false }
-                // Older readers did not record which additional passages were
-                // sealed elsewhere. A missing timestamp is not proof of a draft.
-                for p in source.late where !retained(p) { return false }
+                // FolderHistory must still prove that an edit or deletion
+                // descends from the draft before the replacement can commit.
+                for p in source.late where source.protectsLate(p.id) && !retained(p) { return false }
             }
             guard let fixedLateAt else { continue }
             for p in source.passages + source.late where fixedLateAt[p.id] != nil {
@@ -467,6 +514,10 @@ extension JournalEntry {
             guard let seal = manualSeal, let fixedIDs, fixedAt.allSatisfy({
                 fixedIDs.contains($0.key) && $0.value > seal && $0.value.timeIntervalSinceReferenceDate.isFinite
             }) else { throw JournalFailure.invalid }
+        }
+        if let drafts = unsealedLate {
+            guard manualSeal != nil, drafts.isSubset(of: late.map(\.id)),
+                  drafts.allSatisfy({ fixedLateAt?[$0] == nil }) else { throw JournalFailure.invalid }
         }
         if let fixedLateAt {
             let ids = Set(late.map(\.id))

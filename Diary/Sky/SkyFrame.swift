@@ -1,13 +1,12 @@
 import Foundation
 import CoreGraphics
 
-/// One projection for the painted strip, its Metal passes, the day lights and the paper.
-/// In a wide window the strip runs across the screen. A square window turns it
-/// continuously, rather than cutting from one crop to another when it is resized.
+/// Core Animation, Metal, the dates and the paper all share this aperture.
+/// A wider window reveals more sky to the sides. Time stays vertical even
+/// while a split view crosses the square aspect ratio.
 struct SkyProjection {
     let expanded: Bool
     let canvas: CGSize
-    let angle, c, s: CGFloat
     let inverse: SIMD4<Float>
     let window: CGSize
 
@@ -16,23 +15,20 @@ struct SkyProjection {
         self.expanded = expanded && size.width > 0 && size.height > 0
         guard self.expanded else {
             canvas = size
-            angle = 0; c = 1; s = 0
             inverse = SIMD4(1, 0, 0, 1)
             return
         }
         let w = size.width, h = size.height
-        angle = smooth(0.5 + log(w / h) / 0.62) * .pi / 2
-        c = cos(angle); s = sin(angle)
-        let span = max(c * w + s * h, (s * w + c * h) / SkyCanvas.aspect)
-        canvas = CGSize(width: span, height: span * SkyCanvas.aspect)
-        inverse = SIMD4(Float(c * w / span), Float(-s * h / span),
-                        Float(s * w / canvas.height), Float(c * h / canvas.height))
+        canvas = CGSize(width: max(w, 0.88 * h), height: max(h, 0.70 * w))
+        inverse = SIMD4(Float(w / canvas.width), 0, 0, Float(h / canvas.height))
     }
 
-    // Normalized world offset from the view centre, rotated in screen coordinates.
     func vector(x: CGFloat, y: CGFloat) -> CGPoint {
-        let across = x * canvas.width, along = y * canvas.height
-        return CGPoint(x: c * across + s * along, y: c * along - s * across)
+        CGPoint(x: x * canvas.width, y: y * canvas.height)
+    }
+
+    func travel(_ distance: CGFloat) -> CGFloat {
+        distance / max(1, canvas.height)
     }
 
     var lightSize: CGFloat { expanded ? min(620, max(288, min(window.width, window.height) * 0.67)) : window.width }
@@ -110,10 +106,8 @@ struct SkyAim: Sendable {
     }
 
     func offset(in projection: SkyProjection, for theme: SkyTheme) -> CGFloat {
-        let width = projection.window.width, height = projection.window.height
-        let span = projection.canvas.width
-        let cross = (projection.c * width + projection.s * height) / span
-        let room = (theme == .whiteNebula ? 0.32 : 0.30) * min(width / max(0.1, projection.c), height / max(0.1, projection.s)) / span
+        let cross = projection.window.width / projection.canvas.width
+        let room = (theme == .whiteNebula ? 0.32 : 0.30) * cross
         let safe = 0.094 + 0.5 * max(0, 1 - cross)
         func shift(_ x: CGFloat) -> CGFloat {
             min(safe, max(-safe, x - min(room, max(-room, x))))
@@ -172,6 +166,21 @@ struct SkyFrame {
 
     var width: CGFloat { size.width }
     var height: CGFloat { size.height }
+
+    // Bound the entire live surface, in either orientation. Keep the phone's
+    // original sampling widths and its low-power path.
+    func surfaceSize(phoneWidth: CGFloat) -> CGSize {
+        let w: CGFloat
+        if projection.expanded {
+            let pixels: CGFloat = constrained ? 1_200_000 : 2_560_000
+            let scale = min(2, sqrt(pixels / (width * height)), 2560 / max(width, height))
+            w = max(1, floor(width * scale))
+        } else {
+            w = min(constrained ? 576 : phoneWidth, ceil(width * 2))
+        }
+        return CGSize(width: w, height: ceil(height * w / width))
+    }
+
     var worldScroll: CGFloat { scroll - timeline.fieldOrigin }
     var home: CGFloat { smooth(zoom - 1) }
     var month: CGFloat { smooth(zoom) }
@@ -186,13 +195,12 @@ struct SkyFrame {
     /// Move the whole scene just enough to bring it back. Ease between neighbours,
     /// so neither the scroll nor its masks jump as the closest day changes.
     mutating func aim(for theme: SkyTheme) {
-        guard projection.expanded, home > 0, let aim = SkyAim(timeline: timeline, at: scroll, x: {
+        guard projection.expanded, home > 0 else { camera = .zero; return }
+        let aim = SkyAim(timeline: timeline, at: scroll) {
             (landings[$0] ?? timeline.suggested($0, theme: theme)).x
-        }) else {
-            camera = .zero
-            return
         }
-        camera = CGPoint(x: aim.offset(in: projection, for: theme) * home, y: (timeline.baseline - 0.5) * home)
+        camera = CGPoint(x: (aim?.offset(in: projection, for: theme) ?? 0) * home,
+                         y: (timeline.baseline - SkyTimeline.wideHorizon) * home)
     }
 
     func worldPoint(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
@@ -321,7 +329,9 @@ struct SkyFrame {
             drift = 0.036 * sin(time * 0.19 + phase)
             y += 0.008 * sin(time * 0.26 + phase)
         }
-        let position = worldPoint(x + drift, y)
+        // A shard drifts by a fraction of the visible width. The sky behind
+        // a split window can be several times wider than the touch surface.
+        let position = worldPoint(x + drift * CGFloat(projection.inverse.x), y)
         let fade: CGFloat
         let radius: CGFloat
         if projection.expanded {

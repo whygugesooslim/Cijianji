@@ -62,7 +62,6 @@ struct SearchDatePicker: View {
                             .scrollTargetLayout()
                             .frame(minWidth: bounds.size.width, alignment: .trailing)
                         }
-                        .scrollIndicators(.hidden)
                         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                         .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
                         .onAppear {

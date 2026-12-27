@@ -20,7 +20,7 @@ private actor MemoryCredentials: CredentialStorage {
 
 @MainActor
 final class WindowTests: XCTestCase {
-    #if DIARY_MAC_TRIAL
+    #if DIARY_MAC_LOCAL_KEYCHAIN
     func testTrialLockCredentialSurvivesReopen() async throws {
         guard Bundle.main.bundleIdentifier == "com.example.Cijianji.checks.mac" else {
             return XCTFail("需要隔离测试标识")
@@ -41,6 +41,43 @@ final class WindowTests: XCTestCase {
         try await device.set(nil)
     }
     #endif
+
+    func testDraggingWindowEdgesLeavesTheOppositeEdgeAndPageInPlace() throws {
+        let window = NSWindow(contentRect: CGRect(x: 130, y: 120, width: 720, height: 530),
+                             styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        let book = DesktopBook()
+        let root = NSHostingView(rootView: Color.clear.overlay { DesktopHost(book: book).ignoresSafeArea() })
+        window.contentView = root
+        window.minSize = CGSize(width: 410, height: 460)
+        window.setFrame(CGRect(x: 130, y: 120, width: 720, height: 530), display: true)
+        root.layoutSubtreeIfNeeded()
+        let host = try XCTUnwrap(window.delegate as? DesktopHost.Host)
+        let start = window.frame
+        let w = start.width, h = start.height
+        func event(_ type: NSEvent.EventType, _ p: CGPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: 0,
+                                             windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                             clickCount: 1, pressure: 1))
+        }
+        let parent = try XCTUnwrap(host.superview)
+        XCTAssertNil(host.hitTest(parent.convert(CGPoint(x: w/2, y: h/2), from: nil)))
+        for x in [6, w/2, w-6] {
+            for y in [6, h/2, h-6] where x != w/2 || y != h/2 {
+                let p = CGPoint(x: x, y: y)
+                root.layoutSubtreeIfNeeded()
+                XCTAssertTrue(host.hitTest(parent.convert(p, from: nil)) === host, "\(p), \(host.bounds)")
+                host.mouseDown(with: try event(.leftMouseDown, p))
+                let target = CGPoint(x: x + (x < w/2 ? 40 : -40), y: y + (y < h/2 ? 25 : -25))
+                host.mouseDragged(with: try event(.leftMouseDragged, target))
+                host.mouseUp(with: try event(.leftMouseUp, target))
+                XCTAssertEqual(window.frame.minX, start.minX + (x < w/2 ? 40 : 0))
+                XCTAssertEqual(window.frame.maxX, start.maxX - (x > w/2 ? 40 : 0))
+                XCTAssertEqual(window.frame.minY, start.minY + (y < h/2 ? 25 : 0))
+                XCTAssertEqual(window.frame.maxY, start.maxY - (y > h/2 ? 25 : 0))
+                window.setFrame(start, display: false)
+            }
+        }
+    }
 
     private func isolatedRoot() throws -> URL {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
@@ -212,16 +249,42 @@ final class WindowTests: XCTestCase {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
-        let choice = try await FolderVault.inspect(root)
+        let choice = try await FolderVault.inspect(root, for: .create)
         let cipher = SyncCipher(folderID: choice.folderID)
         let link = try await FolderVault.connect(choice, cipher: cipher)
-        let bookmark = try JSONEncoder().encode(link)
-        let reopened = try await FolderVault.open(JSONDecoder().decode(FolderLink.self, from: bookmark))
+        // A bookmark saved by an earlier version has no location label.
+        let bookmark = try JSONEncoder().encode(FolderLink(bookmark: link.bookmark, name: link.name))
+        let legacy = try JSONDecoder().decode(FolderLink.self, from: bookmark)
+        let reopened = try await FolderVault.open(legacy)
+        XCTAssertNotNil(reopened.link.location)
         let device = SyncKeychain()
         try await device.save(cipher)
         do {
             let saved = try await SyncKeychain().load(choice.folderID)
             try await reopened.verify(XCTUnwrap(saved))
+            let local = URL.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: local) }
+            let store = try JournalStore(folder: local)
+            try await store.chooseSync(folderID: choice.folderID, link: legacy)
+            let prior = try await store.agreement()
+            let ticket = try await store.begin(WritingWindow().today)
+            let sample = Passage(beganAt: .now, blocks: [DiaryBlock(text: "清晨")])
+            _ = try await store.save([sample], in: ticket, revision: 1, mode: .finish)
+            let sync = FolderSync(store: store, keys: device)
+            sync.active = true
+            await sync.update(manual: true) {}
+            XCTAssertNil(sync.message)
+            XCTAssertEqual(sync.lastChange?.changes, SyncChanges(written: 1))
+            XCTAssertEqual(sync.destination?.number, String(choice.folderID.prefix(8)))
+            let renewed = try await store.agreement()
+            XCTAssertNotNil(renewed?.link?.location)
+            XCTAssertEqual(renewed?.installation, prior?.installation)
+            await sync.select(root, for: .renew)
+            let request = try XCTUnwrap(sync.pairing)
+            XCTAssertTrue(request.returning)
+            XCTAssertFalse(request.changing)
+            sync.cancelPairing()
+            XCTAssertEqual(sync.link, renewed?.link)
         } catch {
             try? await device.remove(choice.folderID)
             throw error
@@ -333,8 +396,10 @@ final class WindowTests: XCTestCase {
         book.searchHistory()
         book.read(day, in: store)
         try await waitForPage { book.textOption != nil }
-        XCTAssertTrue(book.searching)
-        XCTAssertNil(book.page)
+        XCTAssertFalse(book.searching)
+        XCTAssertEqual(book.page, original)
+        XCTAssertFalse(book.textOnly)
+        XCTAssertEqual(book.firstScreen?.unavailable, [file.id])
         try XCTUnwrap(book.textOption)()
         book.notice = nil
         try await waitForPage { book.textOnly }
@@ -345,12 +410,16 @@ final class WindowTests: XCTestCase {
         XCTAssertTrue(displayed.media.isEmpty)
         book.pin(day, in: store)
         XCTAssertTrue(book.textReference)
-        book.compose(in: library, day: day)
-        try await waitForPage { !book.busy }
-        let abandoned = await store.session
-        XCTAssertNil(abandoned)
-        XCTAssertFalse(book.editing)
+        // Even a command from the text-only view must re-open the real ticket.
+        _ = try await start(book, in: library, day: day)
+        XCTAssertFalse(book.textOnly)
+        try await book.changeDay()
+        try await book.changeDay()
+        XCTAssertEqual(book.firstScreen?.unavailable, [file.id])
+        XCTAssertEqual(book.passages.first?.blocks.last, caption)
+        try await book.finish()
         XCTAssertNil(library.writer)
+        XCTAssertEqual(book.page, original)
         book.unpin()
         book.notice = nil
 
@@ -365,7 +434,7 @@ final class WindowTests: XCTestCase {
         XCTAssertNil(handoff.take(file, access: access))
         book.edit(part.id) { $0.blocks[0].text = "风停了。" }
         try store.media.removeOriginal(at: store.media.url(for: file))
-        do { try await book.finish(sealing: true); XCTFail() } catch JournalFailure.unavailableMedia {}
+        do { try await book.finish(sealing: true); XCTFail() } catch is DiaryImages.IncompleteSeal {}
         XCTAssertTrue(book.editing && !book.busy)
         XCTAssertEqual(book.passages.first?.plainText, "风停了。\n雨后的长椅")
         // No further keystroke should be needed to restart draft saving.
@@ -377,8 +446,12 @@ final class WindowTests: XCTestCase {
         }
         XCTAssertEqual(unsealed?.passages.first?.blocks.first?.text, "风停了。")
         XCTAssertNil(unsealed?.sealedAt)
-        try store.media.save(bytes, as: file)
         try await book.finish()
+        XCTAssertFalse(book.editing)
+        XCTAssertEqual(book.page, unsealed)
+        try store.media.save(bytes, as: file)
+        book.read(day, in: store)
+        try await waitForPage { book.firstScreen?.unavailable.isEmpty == true }
         XCTAssertFalse(book.textOnly)
         XCTAssertEqual(book.page?.media, [file])
         XCTAssertEqual(book.page?.passages.first?.blocks.last, caption)
@@ -640,10 +713,11 @@ final class WindowTests: XCTestCase {
             String(repeating: "一路走回去。\n", count: 40)
         let block = DiaryBlock(text: original)
         let hit = try preview([block], term: "末班车")
-        let view = NSHostingView(rootView: ScrollView {
-            DesktopInk(book: DesktopBook(), passage: hit.passage.id, block: block, editing: false, preview: hit)
-                .frame(width: 480)
-        }.frame(width: 480, height: 460))
+        let store = try JournalStore(folder: isolatedRoot())
+        let entry = JournalEntry(day: Day(.now), passages: [hit.passage])
+        let page = DesktopPage(book: DesktopBook(), store: store, entry: entry,
+                               size: CGSize(width: 480, height: 460), role: .preview, active: true, hit: hit)
+        let view = NSHostingView(rootView: page.frame(width: 480, height: 460))
         let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 480, height: 460),
                               styleMask: .borderless, backing: .buffered, defer: false)
         window.contentView = view
@@ -652,6 +726,8 @@ final class WindowTests: XCTestCase {
         await Task.yield()
         view.layoutSubtreeIfNeeded()
         let ink = try XCTUnwrap(text(in: view))
+        let scroll = try XCTUnwrap(ink.enclosingScrollView)
+        XCTAssertFalse(scroll.hasVerticalScroller)
         let layout = try XCTUnwrap(ink.layoutManager)
         let index = (original as NSString).range(of: "末班车").location
         let glyph = layout.glyphIndexForCharacter(at: index)
@@ -667,6 +743,64 @@ final class WindowTests: XCTestCase {
         let style = try XCTUnwrap(article.attribute(.paragraphStyle, at: blank, effectiveRange: nil) as? NSParagraphStyle)
         XCTAssertGreaterThan(style.maximumLineHeight, 0)
         XCTAssertLessThan(style.maximumLineHeight, 18)
+    }
+
+    func testReferenceKeepsMatchedVersionAndSkipsItsDayWhenTurning() async throws {
+        let root = try isolatedRoot()
+        let recent = try XCTUnwrap(Day("2024-06-13"))
+        let held = try XCTUnwrap(Day("2024-06-12"))
+        let early = try XCTUnwrap(Day("2024-06-11"))
+        do {
+            let db = try JournalDatabase(folder: root)
+            for day in [recent, held, early] {
+                let at = day.date(in: .gmt)
+                let part = Passage(beganAt: at, blocks: [DiaryBlock(text: "海边的长椅。")])
+                var entry = JournalEntry(day: day, passages: [part])
+                entry.seal(at: at.addingTimeInterval(60))
+                if day == held {
+                    entry.late = [Passage(beganAt: at, blocks: [DiaryBlock(text: "木槿开了。")])]
+                }
+                try db.put(entry)
+            }
+        }
+        let library = DesktopLibrary(root: root, lock: PrivacyLock(storage: ClosedKeychain()))
+        let book = DesktopBook()
+        library.attach(book)
+        defer { library.detach(book) }
+        await library.open()
+        let store = try XCTUnwrap(library.store)
+        book.searchHistory()
+        let results = try await store.matches("木槿")
+        let hit = try XCTUnwrap(results.first)
+        XCTAssertTrue(hit.late)
+        book.pin(hit.id, in: store, late: hit.late)
+        try await waitForPage { book.reference?.day == held }
+        XCTAssertTrue(book.referenceLate)
+        book.read(recent, in: store)
+        try await waitForPage { book.page?.day == recent }
+        book.showingReference = true
+        book.step(1)
+        try await waitForPage { book.page?.day == early }
+        XCTAssertTrue(book.comparing)
+        XCTAssertFalse(book.showingReference)
+        XCTAssertTrue(book.referenceLate)
+        book.unpin()
+        XCTAssertFalse(book.referenceLate)
+
+        book.read(held, in: store, late: true)
+        try await waitForPage { book.page?.day == held }
+        book.pin(held, in: store)
+        XCTAssertNil(book.page)
+        XCTAssertTrue(book.referenceLate)
+        var changed = try XCTUnwrap(book.reference)
+        changed.late = []
+        book.receive(changed)
+        XCTAssertFalse(book.referenceLate)
+        XCTAssertEqual(book.reference, changed)
+        book.read(held, in: store)
+        try await waitForPage { book.page?.day == held }
+        XCTAssertNil(book.reference)
+        XCTAssertEqual(book.readingDays, [recent, held, early])
     }
 
     func testSearchPreviewRejectsStaleDraftAfterFirstHitMoves() async throws {
@@ -729,8 +863,11 @@ final class WindowTests: XCTestCase {
         XCTAssertTrue(book.menu)
         XCTAssertNil(book.focus)
         book.searchHistory()
+        book.pin(prior, in: store)
+        try await waitForPage { book.reference?.day == prior }
         book.read(first, in: store, anniversary: today)
         try await expect(first)
+        XCTAssertEqual(book.readingDays, [first])
         book.home()
         XCTAssertTrue(book.searching)
         XCTAssertFalse(book.menu)

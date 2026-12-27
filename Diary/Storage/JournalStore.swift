@@ -128,10 +128,30 @@ actor JournalStore {
         try db.metadata(Self.recoveryID, as: Data.self) == fingerprint
     }
 
-    func days() throws -> [Day] { try db.days() }
-    func skyIndex() throws -> ([Day], [Day: Int]?) { (try db.days(), db.cloudHours) }
-    func cloudHours() throws -> [Day: Int] { try db.loadCloudHours() }
-    func entry(_ day: Day) throws -> JournalEntry? { try db.entry(day) }
+    // A large final publication can still spill the rollback journal. Only
+    // readers that hit this store's restore wait. Never retry across a lock.
+    var restoreReaders: [UUID: AsyncStream<Void>.Continuation]?
+    func readDuringRestore<T>(_ body: () async throws -> T) async throws -> T {
+        let source = db, access = media.session.openID
+        while true {
+            do { return try await body() }
+            catch JournalFailure.busy where restoreReaders != nil {
+                let id = UUID(), waiter = AsyncStream<Void>.makeStream()
+                restoreReaders?[id] = waiter.continuation
+                for await _ in waiter.stream {}
+                restoreReaders?[id] = nil
+                try Task.checkCancellation()
+                guard db === source, let access, access == media.session.openID else { throw CancellationError() }
+            }
+        }
+    }
+
+    func days() async throws -> [Day] { try await readDuringRestore { try db.days() } }
+    func skyIndex() async throws -> ([Day], [Day: Int]?) {
+        try await readDuringRestore { (try db.days(), db.cloudHours) }
+    }
+    func cloudHours() async throws -> [Day: Int] { try await readDuringRestore { try db.loadCloudHours() } }
+    func entry(_ day: Day) async throws -> JournalEntry? { try await readDuringRestore { try db.entry(day) } }
 
     // The database actor may already be inside a long transaction. Signal
     // demand before queueing on it. Speculative page loads use entry directly.
@@ -147,7 +167,7 @@ actor JournalStore {
     }
 
     nonisolated func entryForReading(_ day: Day) async throws -> JournalEntry? {
-        try await foreground { try $0.entry(day) }
+        try await foreground { try await $0.entry(day) }
     }
 
     var readerWaiting: Bool { readers.withLock { $0 > 0 } }
@@ -167,7 +187,11 @@ actor JournalStore {
 
     /// Keep a durable seal once an older day has been observed. A time-zone change
     /// can move the writing window back, but cannot reopen an already closed page.
-    func settle(at now: Date = .now, zone: TimeZone = .current) throws {
+    func settle(at now: Date = .now, zone: TimeZone = .current) async throws {
+        try await readDuringRestore { try settleNow(at: now, zone: zone) }
+    }
+
+    private func settleNow(at now: Date, zone: TimeZone) throws {
         try finishAbandonedOpening()
         let window = WritingWindow(now: now, zone: zone)
         try noteExpiry(window, at: now)
@@ -189,7 +213,7 @@ actor JournalStore {
 
     func begin(_ requested: Day? = nil, at now: Date = .now, zone: TimeZone = .current) throws -> EditSession {
         guard session == nil, !db.writesReserved else { throw JournalFailure.busy }
-        try settle(at: now, zone: zone)
+        try settleNow(at: now, zone: zone)
         let window = WritingWindow(now: now, zone: zone)
         let first = requested ?? window.preferred
         if let writingDay, first != writingDay { throw JournalFailure.busy }
@@ -239,7 +263,7 @@ actor JournalStore {
         try Task.checkCancellation()
         guard writing == nil else { throw JournalFailure.busy }
         guard session?.id == ticket.id, target.day != ticket.day else { throw JournalFailure.expired }
-        try settle(at: now, zone: zone)
+        try settleNow(at: now, zone: zone)
         guard target.editable(in: WritingWindow(now: now, zone: zone)) else { throw JournalFailure.sealed }
         let previous = try save(parts, in: ticket, revision: revision, mode: .finish, at: now, zone: zone,
                                 checking: target)
@@ -374,8 +398,8 @@ actor JournalStore {
     }
 
     func matches(_ term: String, media: MediaFilter = .all, dates: ClosedRange<Day>? = nil,
-                 limit: Int? = nil) throws -> [Match] {
-        try db.matches(term, media: media, dates: dates, limit: limit)
+                 limit: Int? = nil) async throws -> [Match] {
+        try await readDuringRestore { try db.matches(term, media: media, dates: dates, limit: limit) }
     }
 
     // A prefix of exact hits is final even before all days have been scanned.
@@ -385,7 +409,11 @@ actor JournalStore {
         AsyncThrowingStream { stream in
             let search = Task {
                 do {
-                    try await foreground { try await $0.publish(term, media: media, dates: dates, first: max(1, first), into: stream) }
+                    try await foreground { store in
+                        try await store.readDuringRestore {
+                            try await store.publish(term, media: media, dates: dates, first: max(1, first), into: stream)
+                        }
+                    }
                     stream.finish()
                 } catch { stream.finish(throwing: error) }
             }

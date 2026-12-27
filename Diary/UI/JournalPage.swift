@@ -27,7 +27,6 @@ struct RevisitYears: View {
                     }
                     .scrollTargetLayout()
                 }
-                .scrollIndicators(.hidden)
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
                 .defaultScrollAnchor(selected != nil ? .center : (SkyPlatform.largeScreen ? .leading : .trailing),

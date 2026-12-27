@@ -106,7 +106,8 @@ extension SkyRenderer {
                 if theme == .cloudDream {
                     // Without a drawable, let the trace carry the light. A moving
                     // white stop would put a separate bright spot under the cloud.
-                    let color = entry.cloudTone.colors.0 / 255
+                    let (hue, edge) = entry.cloudTone.colors
+                    let color = (art.largeScreen ? 0.35 * hue + 0.65 * edge : hue) / 255
                     glow.backgroundColor = SkyColor(red: CGFloat(color.x), green: CGFloat(color.y),
                                                    blue: CGFloat(color.z), alpha: 0.74).cgColor
                 } else {
@@ -230,11 +231,12 @@ extension SkyRenderer {
 
             switch theme {
             case .nebula, .cloudDream:
-                let width = size * form.width
-                let height = width * f.projection.canvas.height / f.projection.canvas.width / SkyCanvas.aspect
-                let turn = -f.projection.angle
-                core.place(.zero, width, 0.27 + 0.055 * flux + 0.39 * light, turn, height: height)
-                glow.place(.zero, width, 0.86 + 0.115 * flux + 0.23 * light, turn, height: height)
+                let followsFold = theme == .cloudDream && f.projection.expanded
+                let width = (followsFold ? f.projection.canvas.width * f.scale : size) * form.width
+                let aspect = f.projection.expanded ? SkyCanvas.wideAspect : SkyCanvas.aspect
+                let height = width * f.projection.canvas.height / f.projection.canvas.width / aspect
+                core.place(.zero, width, 0.27 + 0.055 * flux + 0.39 * light, height: height)
+                glow.place(.zero, width, 0.86 + 0.115 * flux + 0.23 * light, height: height)
                 glow.mask?.frame = glow.bounds
                 if theme == .nebula {
                     let u = cos(angle), v = sin(angle)
@@ -246,12 +248,13 @@ extension SkyRenderer {
                 core.place(.zero, size * form.width, 0.96 + 0.04 * flux + 0.04 * light)
                 glow.place(.zero, size * 0.22, 0.66 + 0.13 * flux + 0.32 * light, form.tilt)
             case .fragments:
-                let shape = form.width
+                let wide = f.projection.expanded
+                let shape = form.width * (wide ? 0.75 : 1)
                 let tilt = form.tilt + 0.11 * sin(f.time * 0.22 + phase)
-                core.place(.zero, size * shape, 0.98, tilt)
+                core.place(.zero, size * shape, wide ? mix(0.93, 0.98, min(1, edgeLight)) : 0.98, tilt)
                 let gleam = CGPoint(x: cos(tilt) * size * shape * 0.137 * flux,
                                     y: sin(tilt) * size * shape * 0.137 * flux)
-                glow.place(gleam, size * 0.15, 0.49 + 0.21 * flux + 0.43 * light)
+                glow.place(gleam, size * (wide ? 0.19 : 0.15), 0.49 + 0.21 * flux + 0.43 * light)
             case .whiteNebula:
                 // Soften only the painted light. SkyFrame owns the hit target.
                 let response = max(starlight, touch / Self.focusedEdge)
@@ -268,8 +271,8 @@ extension SkyRenderer {
                 glint?.place(.zero, width * halo, starlight)
             case .glass, .mist:
                 let tilt = form.tilt + 0.1365 * sin(f.time * 0.212 + phase)
-                let side = size * 0.3143 * form.width
-                core.place(.zero, side, 1, tilt)
+                let side = size * (f.projection.expanded ? 0.205 : 0.3143) * form.width
+                core.place(.zero, side, f.projection.expanded ? mix(0.88, 1, peak) : 1, tilt)
                 glow.place(.zero, side, mix(0.24 + 0.055 * flux, 1, peak), tilt)
                 if let glint {
                     glint.place(.zero, side, 0.35 + 0.37 * peak + 0.28 * accent, tilt)

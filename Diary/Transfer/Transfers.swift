@@ -116,7 +116,13 @@ extension JournalStore {
         let source = db
         beginTransfer()
         source.writesReserved = true
-        defer { source.writesReserved = false; endTransfer() }
+        restoreReaders = [:]
+        defer {
+            source.writesReserved = false
+            endTransfer()
+            restoreReaders?.values.forEach { $0.finish() }
+            restoreReaders = nil
+        }
         let report = try await transferIO.readArchive(file, restoring: true) { [folder, media] url in
             let library = try TransferLibrary(folder: folder, media: media, access: access, writing: true)
             defer { library.db.close() }
@@ -166,9 +172,17 @@ private extension TransferLibrary {
         var references: Set<String>?
         var independent = [String: AttachmentProof]()
         var measured = [String: AttachmentProof]()
+        var verified = [String: LocalMediaStamp]()
         func check() throws {
             if Task.isCancelled || progress?.isCancelled == true { throw CancellationError() }
             try db.checkAccess()
+        }
+        func restore(_ entry: JournalEntry) throws {
+            try check()
+            var restored = entry
+            restored.reinstating(over: try db.entry(entry.day), at: .now)
+            try db.put(restored)
+            report.added += 1
         }
         func perform() throws {
             let vault = media, database = db
@@ -186,10 +200,16 @@ private extension TransferLibrary {
             } : nil
             let files = try DiaryBackup.read(from: source, password: password, staging: staging,
                                              progress: progress, select: select, onStaged: {
-                measured[$0.fileName] = $0
+                let name = $0.fileName
+                measured[name] = $0
+                if !repairOnly, try !vault.isMissing(name) {
+                    let url = vault.directory.appendingPathComponent(name)
+                    verified[name] = try LocalMediaStamp(url)
+                    _ = try vault.proof(name, expected: $0, checking: check)
+                }
             }, onVerified: {
                 report.recoveryFingerprint = $0.recoveryFingerprint
-            }) { entry in
+            }, restore: repairOnly ? nil : restore) { entry in
                 guard !entry.isEmpty else { return false }
                 let current = try db.entry(entry.day)
                 if let current, !current.isEmpty {
@@ -201,11 +221,6 @@ private extension TransferLibrary {
                     }
                     return repairOnly
                 }
-                if repairOnly { return true }
-                var restored = entry
-                restored.reinstating(over: current, at: .now)
-                try db.put(restored)
-                report.added += 1
                 return true
             }
 
@@ -223,7 +238,7 @@ private extension TransferLibrary {
                 if let known = independent[name], known != proof { continue }
                 try db.rememberOriginal(proof)
                 if !missing {
-                    _ = try media.proof(name, expected: proof, checking: check)
+                    guard try verified[name] == LocalMediaStamp(to) else { throw JournalFailure.invalid }
                 } else {
                     try fm.createDirectory(at: media.directory, withIntermediateDirectories: true,
                                            attributes: [.protectionKey: FileProtectionType.complete])

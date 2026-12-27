@@ -135,6 +135,10 @@ final class SkyTests: XCTestCase {
             controls.update(frame, spots: spots)
             let labels = controls.subviews.compactMap { $0 as? UILabel }.filter { !$0.isHidden && $0.alpha > 0 }
             XCTAssertEqual(labels.compactMap(\.text), level == .home ? [] : level == .month ? ["2026", "十二月"] : ["2026"])
+            if level != .home {
+                XCTAssertEqual(labels.first?.accessibilityCustomActions?.map(\.name),
+                               [level == .month ? "查看年览" : "回到月览"])
+            }
             let (id, spoken) = switch level {
             case .home: ("sky.day.2026-12-31", "阅读" + book.entries[0].spoken)
             case .month: ("sky.locate.2026-12-31", "阅读" + book.entries[0].spoken)
@@ -566,7 +570,7 @@ final class SkyTests: XCTestCase {
         for (width, height) in [(320, 1194), (740, 680), (800, 800), (834, 1194), (1366, 1024), (2100, 520)] {
             let size = CGSize(width: width, height: height)
             for theme in SkyTheme.allCases {
-                var book = SkyTimeline(days: days, cloudHours: theme == .cloudDream ? [:] : nil, seed: 2)
+                var book = SkyTimeline(days: days, cloudHours: theme == .cloudDream ? [:] : nil, seed: 2, largeScreen: true)
                 book.frameFirstLight(theme == .whiteNebula)
                 for i in days.indices {
                     var frame = SkyFrame(size: size, time: 3, timeline: book, scroll: book.entries[i].distance,
@@ -574,10 +578,22 @@ final class SkyTests: XCTestCase {
                     frame.aim(for: theme)
                     let spot = try XCTUnwrap(frame.targets(for: theme).first { $0.index == i })
                     XCTAssertGreaterThanOrEqual(spot.radius, 44)
+                    XCTAssertGreaterThanOrEqual(min(spot.center.x, size.width - spot.center.x), spot.radius,
+                                                "\(theme) · 窄窗定位后保留整块触区")
                     let projection = frame.projection
-                    XCTAssertEqual(projection.canvas.height / projection.canvas.width, SkyCanvas.aspect, accuracy: 1e-6)
+                    XCTAssertGreaterThanOrEqual(projection.canvas.width, size.width)
+                    XCTAssertGreaterThanOrEqual(projection.canvas.height, size.height)
+                    let travel = projection.travel(-84)
+                    XCTAssertLessThan(travel, 0)
+                    let delta = projection.vector(x: 0, y: travel)
+                    XCTAssertEqual(delta.x, 0)
+                    XCTAssertEqual(delta.y, -84, accuracy: 1e-6)
+                    if i > 0 {
+                        let newer = frame.projected(i - 1, theme: theme).spot
+                        XCTAssertLessThan(spot.center.y, newer.center.y, "\(theme) · 过去在上")
+                    }
                     // Metal and Core Animation must address the same point of the strip
-                    // even while a pinch turns the crop about a distant corner.
+                    // even while a pinch scales the crop about a distant corner.
                     let basis = projection.inverse
                     for zoom: CGFloat in [0, 1.4, 1.94, 2, 3.2] {
                         frame.zoom = zoom
@@ -741,6 +757,11 @@ final class SkyTests: XCTestCase {
         XCTAssertEqual(fresh.fieldOrigin, longer.fieldOrigin, accuracy: 1e-8)
         var empty = SkyTimeline(days: [], seed: art.seed)
         empty.frameFirstLight(true)
+        var blank = SkyFrame(size: frame.size, time: 0, timeline: empty, scroll: 0,
+                             level: .home, zoom: 2, focus: nil, swipe: 0, expanded: true)
+        blank.aim(for: art.theme)
+        XCTAssertEqual(blank.camera, frame.camera)
+        XCTAssertEqual(blank.worldScroll, frame.worldScroll)
         fresh.frameFirstLight(true, keeping: empty, from: 0.18, to: 0)
         XCTAssertEqual(-fresh.fieldOrigin, 0.18, accuracy: 1e-8)
 
@@ -1370,6 +1391,49 @@ final class SkyTests: XCTestCase {
         }
     }
 
+    @MainActor func testSpokenOverviewTravelsBothWaysAndStopsAtTheLastPeriod() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let days = try timeline([0, 92, 441]).entries.map(\.civil)
+        let camera = SkyCache.camera
+        defer { SkyCache.camera = camera; SkyCache.trim(background: true) }
+        let content = DiarySky(days: days, focus: days[0], theme: .whiteNebula, cloudHours: nil,
+                               limited: false, previewing: false, fingerGlow: false, visit: 0,
+                               painted: { _ in }, onCompose: {}, bookmark: nil, onVisible: { _ in },
+                               onRead: { _, _ in }, cancelRead: {}, onPanel: { _ in }, onRandom: {},
+                               onRevisit: nil, restoreMenu: false)
+        let sky = SkySurface(content)
+        sky.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        window.addSubview(sky)
+        defer { sky.stop(); sky.removeFromSuperview() }
+        sky.apply(content, enabled: true, foreground: true, motion: false)
+        let controls = try XCTUnwrap(sky.subviews.compactMap { $0 as? SkyControls }.first)
+        func overview() -> UIAccessibilityElement? {
+            controls.accessibilityElements?.compactMap { $0 as? UIAccessibilityElement }
+                .first { $0.accessibilityIdentifier == "sky.overview" }
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while overview() == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(try XCTUnwrap(overview()).accessibilityActivate())
+        func header() throws -> UILabel {
+            try XCTUnwrap(controls.accessibilityElements?.compactMap { $0 as? UILabel }.first)
+        }
+        XCTAssertEqual(try header().accessibilityLabel, "2026年十二月")
+        XCTAssertFalse(sky.accessibilityScroll(.next))
+        XCTAssertTrue(sky.accessibilityScroll(.previous))
+        XCTAssertEqual(try header().accessibilityLabel, "2026年九月")
+        let year = try XCTUnwrap(header().accessibilityCustomActions?.first)
+        XCTAssertEqual(year.actionHandler?(year), true)
+        XCTAssertTrue(sky.accessibilityScroll(.previous))
+        XCTAssertEqual(try header().accessibilityLabel, "2025年")
+        XCTAssertFalse(sky.accessibilityScroll(.previous))
+        let month = try XCTUnwrap(header().accessibilityCustomActions?.first)
+        XCTAssertEqual(month.actionHandler?(month), true)
+        XCTAssertFalse(sky.accessibilityScroll(.previous))
+        XCTAssertTrue(sky.accessibilityScroll(.next))
+        XCTAssertEqual(try header().accessibilityLabel, "2026年九月")
+    }
+
     @MainActor func testSkyHandlesBackgroundPowerNotificationsAndPausesLayouts() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -1378,11 +1442,15 @@ final class SkyTests: XCTestCase {
         SkyCache.keep(art)
         defer { SkyCache.camera = camera; SkyCache.trim(background: true) }
         var announcements = [SkyTheme]()
-        let content = DiarySky(days: [], focus: nil, theme: .whiteNebula, cloudHours: nil,
-                              limited: false, previewing: true, fingerGlow: false, visit: 0,
-                              painted: { announcements.append($0) }, onCompose: {}, bookmark: nil, onVisible: { _ in },
-                              onRead: { _, _ in }, cancelRead: {}, onPanel: { _ in }, onRandom: {},
-                              onRevisit: nil, restoreMenu: false)
+        let selector = ScenePortraits()
+        func preview(_ theme: SkyTheme) -> DiarySky {
+            DiarySky(days: [], focus: nil, theme: theme, cloudHours: [:],
+                     limited: false, previewing: true, selector: selector, fingerGlow: false, visit: 0,
+                     painted: { announcements.append($0) }, onCompose: {}, bookmark: nil, onVisible: { _ in },
+                     onRead: { _, _ in }, cancelRead: {}, onPanel: { _ in }, onRandom: {},
+                     onRevisit: nil, restoreMenu: false)
+        }
+        let content = preview(.whiteNebula)
         let sky = SkySurface(content)
         sky.frame = CGRect(x: 0, y: 0, width: 320, height: 640)
         window.addSubview(sky)
@@ -1397,6 +1465,7 @@ final class SkyTests: XCTestCase {
         }.value
         await Task.yield()
         XCTAssertTrue(announcements.isEmpty)
+        XCTAssertNil(selector.painted)
         SkyCache.camera.scroll = -100
         sky.advance(0.1)
         sky.setNeedsLayout()
@@ -1410,6 +1479,7 @@ final class SkyTests: XCTestCase {
         XCTAssertEqual(SkyCache.camera.scroll, 0)
         await Task.yield()
         XCTAssertEqual(announcements, [.whiteNebula])
+        XCTAssertEqual(selector.painted, .whiteNebula)
         SkyCache.camera.scroll = -100
         sky.apply(content, enabled: true, foreground: false, motion: true)
         sky.setNeedsLayout()
@@ -1422,6 +1492,18 @@ final class SkyTests: XCTestCase {
         XCTAssertFalse(sky.isUserInteractionEnabled)
         sky.apply(content, enabled: true, foreground: true, motion: false)
         XCTAssertTrue(sky.isUserInteractionEnabled)
+
+        // Two bright skies have different names. Reject the dark scene that
+        // the user passed over before its texture was ready.
+        sky.apply(preview(.galaxy), enabled: false, foreground: true, motion: false)
+        sky.apply(preview(.cloudDream), enabled: false, foreground: true, motion: false)
+        XCTAssertEqual(selector.painted, .whiteNebula)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while selector.painted == .whiteNebula, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(selector.painted, .cloudDream)
+        XCTAssertFalse(announcements.contains(.galaxy))
     }
 
     @MainActor func testLeavingBackdropDoesNotCancelSharedSky() async throws {
@@ -1475,7 +1557,7 @@ final class SkyTests: XCTestCase {
         withExtendedLifetime((initial, selected)) {}
     }
 
-    @MainActor func testFirstLightRestoresScrolledCropAfterDistantThemeAndRotation() async throws {
+    @MainActor func testFirstLightRestoresScrolledCropAfterDistantThemeAndRotation() throws {
         let days = try (10...31).reversed().map { try XCTUnwrap(Day("2026-12-\($0)")) }
         var book = SkyTimeline(days: days, seed: 42)
         book.frameFirstLight(true)
@@ -1489,15 +1571,7 @@ final class SkyTests: XCTestCase {
         let world = position - book.fieldOrigin
         let art = try XCTUnwrap(SkyArt(theme: .whiteNebula, seed: 42, at: world + 0.12, largeScreen: true))
         let portraits = ScenePortraits(sky: art, at: position, timeline: book)
-        XCTAssertTrue(portraits.images[0]?.cgImage === art.field.image)
-        await portraits.prepare([1, 0, 2])
-        XCTAssertTrue(portraits.images[0]?.cgImage === art.field.image)
-        await portraits.prepare([3])
-        XCTAssertNil(portraits.images[0])
-        await portraits.prepare([0])
-        let restored = try XCTUnwrap(portraits.images[0]?.cgImage)
-        XCTAssertEqual(try XCTUnwrap(restored.dataProvider?.data) as Data,
-                       try XCTUnwrap(art.field.image.dataProvider?.data) as Data)
+        XCTAssertTrue(portraits.images.isEmpty, "Live iPad preview must not pin another full-size portrait")
         var resumed = SkyTimeline(days: days, seed: 42)
         resumed.frameFirstLight(true, to: position, worldScroll: try XCTUnwrap(portraits.firstLight?.scroll))
         XCTAssertEqual(resumed.fieldOrigin, book.fieldOrigin, accuracy: 1e-9)
@@ -1506,10 +1580,12 @@ final class SkyTests: XCTestCase {
             var f = SkyFrame(size: size, time: 0, timeline: resumed, scroll: position, level: .home,
                              zoom: 2, focus: 15, swipe: 0, expanded: true)
             renderer.locate(&f)
-            let center = f.worldPoint(0.5, art.field.start + f.worldScroll + art.field.length / 2)
-            let shift = portraits.firstLightShift(in: f.projection)
-            XCTAssertEqual(shift.x, center.x - size.width / 2, accuracy: 0.001)
-            XCTAssertEqual(shift.y, center.y - size.height / 2, accuracy: 0.001)
+            var original = SkyFrame(size: size, time: 0, timeline: book, scroll: position, level: .home,
+                                    zoom: 2, focus: 15, swipe: 0, expanded: true)
+            renderer.locate(&original)
+            XCTAssertEqual(f.worldScroll, original.worldScroll, accuracy: 0.001)
+            XCTAssertEqual(f.camera.x, original.camera.x, accuracy: 0.001)
+            XCTAssertEqual(f.camera.y, original.camera.y, accuracy: 0.001)
         }
     }
 
@@ -1542,14 +1618,10 @@ final class SkyTests: XCTestCase {
             XCTAssertEqual(portraits.images.count, 3)
             let image = try XCTUnwrap(portraits.images[index]?.cgImage)
             let cut = try XCTUnwrap(art.cut.cgImage)
-            if index == 0, SkyPlatform.largeScreen {
-                let field = try XCTUnwrap(SkyCache.ready(.whiteNebula, at: 0)?.field)
-                XCTAssertTrue(image === field.image)
-                XCTAssertEqual(portraits.firstLightOffset, field.start + field.length / 2 - 0.5)
-            } else {
-                XCTAssertEqual(image.width, 1440)
-                XCTAssertEqual(image.height, 3132)
-            }
+            // The shared app still ships the phone portraits. A live iPad
+            // selection no longer changes the dimensions of those assets.
+            XCTAssertEqual(image.width, 1440)
+            XCTAssertEqual(image.height, 3132)
             XCTAssertEqual(cut.width, 480)
             XCTAssertEqual(cut.height, 332)
             if [1, 3, 6].contains(index) {
@@ -1690,12 +1762,13 @@ final class SkyTests: XCTestCase {
         let seed = SkyIdentity.load(from: defaults)
         XCTAssertEqual(seed, SkyIdentity.load(from: try XCTUnwrap(UserDefaults(suiteName: suite))))
         XCTAssertNotEqual(seed, 0)
-        for plate in [SkyNebula, SkyGalaxy, SkyFragments] {
+        for (plate, wide) in [(SkyNebula, Int32(0)), (SkyGalaxy, 0), (SkyFragments, 0),
+                              (SkyNebula, 1), (SkyGalaxy, 1), (SkyFragments, 1)] {
             func sample(_ key: UInt64, _ row: Int64, height: Int = 180) -> Data {
                 var data = Data(count: 192 * height * 4)
                 let painted = data.withUnsafeMutableBytes {
                     sky_paint_strip($0.bindMemory(to: UInt8.self).baseAddress, 192, Int32(height), 160,
-                                    plate, key, row, nil)
+                                    plate, key, row, wide, nil)
                 }
                 XCTAssertEqual(painted, 1)
                 return data

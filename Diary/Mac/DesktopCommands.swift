@@ -16,7 +16,7 @@ struct DesktopCommands: Commands {
                 if let book, let library = book.library { book.compose(in: library) }
             }
             .keyboardShortcut("n")
-            .disabled(!available || book?.editing != false || book?.desk != nil)
+            .disabled(!available || book?.editing != false || book?.desk != nil || book?.choosingTheme == true)
             Button("新建窗口") { openWindow(id: "diary") }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
             if let book, book.editing {
@@ -25,12 +25,19 @@ struct DesktopCommands: Commands {
             }
         }
         CommandGroup(replacing: .appSettings) {
-            Button("主题与设置…") { book?.present(.settings) }
+            Button("选择主题") { book?.showThemes() }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
+                .disabled(!available || book?.desk != nil || book?.page != nil || book?.searching != false ||
+                          book?.choosingTheme != false || book?.peek != nil)
+            Button("设置…") { book?.present(.settings) }
                 .keyboardShortcut(",").disabled(!available || book?.editing != false || book?.desk != nil)
         }
         CommandMenu("此间") {
             if let book, available {
-                if book.editing {
+                if book.choosingTheme {
+                    Button("回到星空") { book.choosingTheme = false }
+                        .keyboardShortcut(.escape, modifiers: [])
+                } else if book.editing {
                     Button("加入照片…") { book.choosePhotos() }.keyboardShortcut("i", modifiers: [.command, .shift])
                     Button("录音…") { book.present(.audio) }
                     Button("手绘…") { book.present(.drawing) }

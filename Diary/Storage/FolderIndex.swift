@@ -13,6 +13,74 @@ struct SyncIncoming: Equatable, Sendable {
     let snapshot: SyncSnapshot
 }
 
+// A revision can survive under several immutable filenames while a peer
+// repacks it. This order is shared by the index and the directory cleaner.
+struct FolderPage: Sendable, Equatable {
+    let id: String
+    let width: Int
+
+    func preferred(to other: Self) -> Bool {
+        width == other.width ? id < other.id : width > other.width
+    }
+}
+
+// A restored SQLite file can still carry a peer's source and revision.
+// Pair each reservation with a device-local, non-backed-up receipt. The
+// file number also distinguishes two whole-library copies on one volume.
+struct FolderWriter: Codable {
+    static let name = ".folder-writer"
+    private static let key = "folder.writer"
+    private let nonce: UUID
+    private let number: UInt64
+    private let revision: Int64
+
+    /// False means the caller must allocate a new writer in this transaction.
+    static func claim(_ folder: URL, db: JournalDatabase) throws -> Bool {
+        let file = folder.appending(path: name)
+        let serial = try db.metadata("folder.serial", as: Int64.self) ?? 0
+        let prior = try db.metadata(key, as: Self.self)
+        let exists = FileManager.default.fileExists(atPath: file.path)
+        if exists {
+            let stamp = try LocalMediaStamp(file)
+            guard stamp.bytes == 36, let nonce = UUID(uuidString: try String(contentsOf: file, encoding: .utf8))
+            else { throw JournalFailure.invalid }
+            if let prior, prior.revision == serial, stamp.number == prior.number, nonce == prior.nonce {
+                return true
+            }
+        }
+        // In-place upgrade of an older store with its original credential.
+        let legacy = prior == nil && !exists
+        try reserve(serial, in: folder, db: db)
+        return legacy
+    }
+
+    // Leave an unmatched local nonce *before* saving a recovered key. Even
+    // after a restart it cannot look like a legacy in-place upgrade. An
+    // intentionally disconnected writer can still prove its local binding.
+    static func prepareRecovery(in folder: URL, disconnected: Bool) throws {
+        let file = folder.appending(path: name)
+        if disconnected, FileManager.default.fileExists(atPath: file.path) { return }
+        _ = try issue(file)
+    }
+
+    private static func issue(_ url: URL) throws -> UUID {
+        let nonce = UUID()
+        var file = url
+        try Data(nonce.uuidString.utf8).write(to: file, options: [.atomic, .completeFileProtection])
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try file.setResourceValues(flags)
+        return nonce
+    }
+
+    static func reserve(_ revision: Int64, in folder: URL, db: JournalDatabase) throws {
+        let file = folder.appending(path: name)
+        let nonce = try issue(file)
+        let number = try LocalMediaStamp(file).number
+        try db.setMetadata(key, Self(nonce: nonce, number: number, revision: revision))
+    }
+}
+
 // This stamp stays in the local index, outside SyncSnapshot. It avoids
 // hashing unchanged originals again just because a caption was edited.
 struct LocalMediaStamp: Codable, Equatable {
@@ -90,6 +158,16 @@ extension JournalDatabase {
             CREATE TRIGGER IF NOT EXISTS forget_folder_source AFTER INSERT ON folder_heads BEGIN
               DELETE FROM folder_sources WHERE id=NEW.id;
             END;
+            CREATE TABLE IF NOT EXISTS folder_copies(
+              id TEXT NOT NULL,page TEXT NOT NULL,width INTEGER NOT NULL,PRIMARY KEY(id,page)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS copies_by_page ON folder_copies(page);
+            CREATE TRIGGER IF NOT EXISTS new_folder_revision AFTER INSERT ON folder_heads BEGIN
+              DELETE FROM folder_copies WHERE id=NEW.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS drop_folder_copies AFTER DELETE ON folder_pages BEGIN
+              DELETE FROM folder_copies WHERE page=OLD.id;
+            END;
             CREATE TABLE IF NOT EXISTS folder_inbox(
               id TEXT PRIMARY KEY,day TEXT NOT NULL,payload BLOB NOT NULL
             );
@@ -108,7 +186,7 @@ extension JournalDatabase {
     }
 
     func ensureSyncSchema() throws {
-        if try query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='folder_sources'") == 0 {
+        if try query("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('folder_sources','folder_copies')") < 2 {
             try transaction { try prepareSync(reset: false) }
         }
     }
@@ -143,17 +221,37 @@ extension JournalDatabase {
         return result
     }
 
+    func hasLaterPublication(of plan: SyncAgreement) throws -> Bool {
+        let serial = try metadata("folder.serial", as: Int64.self) ?? 0
+        var found = false
+        try query("""
+            SELECT i.day,i.id FROM folder_inbox i CROSS JOIN folder_heads h
+            ON h.id=i.id WHERE h.revision>\(serial)
+            """) { row in
+            try Task.checkCancellation()
+            guard let date = sqlite3_column_text(row, 0), let day = Day(String(cString: date)),
+                  let id = sqlite3_column_text(row, 1) else { throw JournalFailure.invalid }
+            if !found { found = plan.objectID(for: day) == String(cString: id) }
+        }
+        return found
+    }
+
     // Reserve before publication, including after a crash between a file move and its local acknowledgement.
-    func nextFolderRevision() throws -> Int64 {
-        let previous = try metadata("folder.serial", as: Int64.self) ?? 0
-        guard previous < Int64.max else { throw JournalFailure.invalid }
-        try setMetadata("folder.serial", previous + 1)
-        return previous + 1
+    func nextFolderRevision(in folder: URL) throws -> Int64 {
+        try transaction {
+            let previous = try metadata("folder.serial", as: Int64.self) ?? 0
+            guard previous < Int64.max else { throw JournalFailure.invalid }
+            try setMetadata("folder.serial", previous + 1)
+            // A crash or rollback before the commit can only cause a new
+            // source to be allocated. No page is published until both succeed.
+            try FolderWriter.reserve(previous + 1, in: folder, db: self)
+            return previous + 1
+        }
     }
 
     /// Order only snapshots from the same source and date. Other devices always merge independently.
     @discardableResult
-    func advance(_ id: String, snapshot: SyncSnapshot, payload: Data, page: String) throws -> Bool {
+    func advance(_ id: String, snapshot: SyncSnapshot, payload: Data, page: FolderPage) throws -> Bool {
         let revision = snapshot.revision
         var previous: Int64 = 0
         var priorDigest: Data?
@@ -173,9 +271,48 @@ extension JournalDatabase {
         } else {
             try query("INSERT OR REPLACE INTO folder_heads VALUES(?,\(revision),?)", key: id, data: digest)
         }
+        try rememberCopy(page, owner: id)
+        let selected = priorDigest == nil ? page : try preferredCopy(id) ?? page
         try query("INSERT OR REPLACE INTO folder_sources VALUES(?,?,'\(snapshot.entry.day)',\(flag))",
-                  key: id, text: page)
+                  key: id, text: selected.id)
         return revision > previous
+    }
+
+    func rememberCopy(_ page: FolderPage, owner: String) throws {
+        try query("INSERT OR IGNORE INTO folder_copies VALUES(?,?,\(page.width))", key: owner, text: page.id)
+    }
+
+    private func preferredCopy(_ owner: String, excluding missing: Set<String> = []) throws -> FolderPage? {
+        var best: FolderPage?
+        try query("SELECT page,width FROM folder_copies WHERE id=?", key: owner) { row in
+            guard let value = sqlite3_column_text(row, 0) else { throw JournalFailure.invalid }
+            let page = FolderPage(id: String(cString: value), width: Int(sqlite3_column_int(row, 1)))
+            guard !missing.contains(page.id) else { return }
+            if let best, best.preferred(to: page) { return }
+            best = page
+        }
+        return best
+    }
+
+    /// Restore the preferred pointer from authenticated copies. A legacy
+    /// index may lack any record of the original location or its aliases.
+    func relinkMissingPages(_ missing: Set<String>) throws -> Bool {
+        var affected = [String]()
+        try query("SELECT id,page FROM folder_sources") { row in
+            guard let owner = sqlite3_column_text(row, 0), let page = sqlite3_column_text(row, 1)
+            else { throw JournalFailure.invalid }
+            if missing.contains(String(cString: page)) { affected.append(String(cString: owner)) }
+        }
+        var legacy = false
+        for owner in affected {
+            try Task.checkCancellation()
+            if let copy = try preferredCopy(owner, excluding: missing) {
+                try query("UPDATE folder_sources SET page=?2 WHERE id=?1", key: owner, text: copy.id)
+            } else if try preferredCopy(owner) == nil {
+                legacy = true
+            }
+        }
+        return legacy
     }
 
     func rememberPage(_ id: String) throws {
@@ -183,10 +320,11 @@ extension JournalDatabase {
     }
 
     func stage(_ batch: [String: Data], page: String, cipher: SyncCipher) throws {
+        let copy = FolderPage(id: page, width: batch.count)
         for (id, payload) in batch {
             try Task.checkCancellation()
             let snapshot = try cipher.readSnapshot(payload, id: id)
-            guard try advance(id, snapshot: snapshot, payload: payload, page: page) else { continue }
+            guard try advance(id, snapshot: snapshot, payload: payload, page: copy) else { continue }
             let day = snapshot.entry.day
             try track(snapshot.entry, owner: "pending-" + id)
             try query("INSERT OR REPLACE INTO folder_inbox VALUES(?,'\(day)',?)", key: id, data: payload)
@@ -357,7 +495,7 @@ extension JournalDatabase {
 
     /// Eligibility only. A missing local index or any unfinished transfer blocks
     /// consideration. Other installations' latest snapshots remain independent.
-    func orphanCandidates(at now: Date) throws -> Set<UUID> {
+    func orphanCandidates(at now: Date, present: Set<String>? = nil) throws -> Set<UUID> {
         guard try !hasStagedDays(),
               try query("SELECT 1 FROM folder_refs WHERE owner='staging' LIMIT 1") == 0,
               try query("SELECT 1 FROM days WHERE dirty=1 LIMIT 1") == 0,
@@ -366,6 +504,7 @@ extension JournalDatabase {
         let retained = Set(references.compactMap { $0.split(separator: ".").first.map(String.init) })
         var restored = [String]()
         var pending = [String]()
+        var absent = [String]()
         var eligible = Set<UUID>()
         let grace = 30 * 86_400.0
         try query("""
@@ -380,8 +519,14 @@ extension JournalDatabase {
                 return
             }
             if sqlite3_column_type(row, 1) == SQLITE_NULL { pending.append(id.uuidString) }
-            else if now.timeIntervalSince1970 - sqlite3_column_double(row, 1) >= grace { eligible.insert(id) }
+            else if now.timeIntervalSince1970 - sqlite3_column_double(row, 1) >= grace {
+                if let present, !present.contains("media-" + id.uuidString) { absent.append(id.uuidString) }
+                else { eligible.insert(id) }
+            }
         }
+        // Drop only the directory acknowledgement. The database trigger
+        // retains the proof for a future repair from a different source.
+        for id in absent { try query("DELETE FROM folder_files WHERE id=?", key: id) }
         for id in restored { try query("UPDATE folder_files SET unused=NULL WHERE id=?", key: id) }
         for id in pending {
             try query("UPDATE folder_files SET unused=CAST(?2 AS REAL) WHERE id=?1",

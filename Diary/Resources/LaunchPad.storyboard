@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="23504" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" colorMatched="YES" initialViewController="SV8-hj-oLB">
+    <device id="ipad12_9" orientation="landscape" appearance="light"/>
+    <dependencies>
+        <plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="23504"/>
+        <capability name="Named colors" minToolsVersion="9.0"/>
+        <capability name="documents saved in the Xcode 8 format" minToolsVersion="8.0"/>
+    </dependencies>
+    <scenes>
+        <scene sceneID="UfO-7c-MBy">
+            <objects>
+                <viewController id="SV8-hj-oLB" sceneMemberID="viewController">
+                    <view key="view" clipsSubviews="YES" contentMode="scaleToFill" id="TWj-RD-k4c">
+                        <rect key="frame" x="0.0" y="0.0" width="1366" height="1024"/>
+                        <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                        <subviews>
+                            <imageView clipsSubviews="YES" userInteractionEnabled="NO" translatesAutoresizingMaskIntoConstraints="NO" contentMode="scaleToFill" image="ArcStarlight.jpg" id="ct8-Zi-ERC">
+                                <rect key="frame" x="0.0" y="-808" width="1366" height="2640"/>
+                            </imageView>
+                            <view userInteractionEnabled="NO" translatesAutoresizingMaskIntoConstraints="NO" contentMode="scaleToFill" id="f0u-nR-p4v">
+                                <rect key="frame" x="0.0" y="0.0" width="1366" height="1024"/>
+                                <color key="backgroundColor" name="LaunchShade"/>
+                            </view>
+                        </subviews>
+                        <constraints>
+                            <constraint firstItem="ct8-Zi-ERC" firstAttribute="centerX" secondItem="TWj-RD-k4c" secondAttribute="centerX" id="N1g-sQ-7Is"/>
+                            <constraint firstItem="ct8-Zi-ERC" firstAttribute="centerY" secondItem="TWj-RD-k4c" secondAttribute="centerY" id="avC-WT-Mzq"/>
+                            <constraint firstItem="ct8-Zi-ERC" firstAttribute="width" relation="greaterThanOrEqual" secondItem="TWj-RD-k4c" secondAttribute="width" id="rWO-d0-0NS"/>
+                            <constraint firstItem="ct8-Zi-ERC" firstAttribute="width" relation="greaterThanOrEqual" secondItem="TWj-RD-k4c" secondAttribute="height" multiplier="0.88" id="aKp-OW-Mc4"/>
+                            <constraint firstItem="ct8-Zi-ERC" firstAttribute="width" secondItem="TWj-RD-k4c" secondAttribute="width" priority="751" id="Hxy-8U-IiU"/>
+                            <constraint firstItem="ct8-Zi-ERC" firstAttribute="height" relation="greaterThanOrEqual" secondItem="TWj-RD-k4c" secondAttribute="height" multiplier="165:64" id="KaS-gT-H3V"/>
+                            <constraint firstItem="ct8-Zi-ERC" firstAttribute="height" relation="greaterThanOrEqual" secondItem="TWj-RD-k4c" secondAttribute="width" multiplier="231:128" id="BZ9-i2-cHt"/>
+                            <constraint firstItem="ct8-Zi-ERC" firstAttribute="height" secondItem="TWj-RD-k4c" secondAttribute="height" multiplier="165:64" priority="751" id="VKp-qZ-HdN"/>
+                            <constraint firstItem="f0u-nR-p4v" firstAttribute="top" secondItem="TWj-RD-k4c" secondAttribute="top" id="Oy6-vb-EZ1"/>
+                            <constraint firstItem="f0u-nR-p4v" firstAttribute="leading" secondItem="TWj-RD-k4c" secondAttribute="leading" id="ctz-Gv-b6j"/>
+                            <constraint firstAttribute="trailing" secondItem="f0u-nR-p4v" secondAttribute="trailing" id="0Qp-pJ-p2x"/>
+                            <constraint firstAttribute="bottom" secondItem="f0u-nR-p4v" secondAttribute="bottom" id="4BZ-ve-Eq2"/>
+                        </constraints>
+                    </view>
+                </viewController>
+                <placeholder placeholderIdentifier="IBFirstResponder" id="HY3-cA-EN4" sceneMemberID="firstResponder"/>
+            </objects>
+        </scene>
+    </scenes>
+    <resources>
+        <image name="ArcStarlight.jpg" width="1440" height="3132"/>
+        <namedColor name="LaunchShade">
+            <color red="1" green="1" blue="1" alpha="0" colorSpace="custom" customColorSpace="sRGB"/>
+        </namedColor>
+    </resources>
+</document>

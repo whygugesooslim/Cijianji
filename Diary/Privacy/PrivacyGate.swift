@@ -6,7 +6,8 @@ import UIKit
 struct LaunchSurface: View {
     private struct Background: UIViewControllerRepresentable {
         func makeUIViewController(context: Context) -> UIViewController {
-            let controller = UIStoryboard(name: "Launch", bundle: nil).instantiateInitialViewController() ?? UIViewController()
+            let cover = UIStoryboard(name: SkyPlatform.largeScreen ? "LaunchPad" : "Launch", bundle: nil)
+            let controller = cover.instantiateInitialViewController() ?? UIViewController()
             // The incoming sky can change the window's style before this cover
             // has faded out. Keep the launch artwork in its original appearance.
             controller.view.overrideUserInterfaceStyle = context.environment.colorScheme == .dark ? .dark : .light
@@ -218,8 +219,10 @@ private struct CurtainHost: UIViewRepresentable {
                 if shieldOnly {
                     overlay.overrideUserInterfaceStyle = source?.overrideUserInterfaceStyle ?? .unspecified
                     overlay.rootViewController = UIHostingController(rootView: LaunchSurface())
+                } else {
+                    let screen = LockScreen(windows: windows, id: id).scrollIndicators(.never)
+                    overlay.rootViewController = UIHostingController(rootView: screen)
                 }
-                else { overlay.rootViewController = UIHostingController(rootView: LockScreen(windows: windows, id: id)) }
                 overlay.isHidden = false
                 curtain = overlay
             }

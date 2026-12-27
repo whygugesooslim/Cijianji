@@ -132,7 +132,7 @@ enum LibraryProtection {
             let file = stage.appending(path: "Journal.sqlite")
             let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.complete]
             do {
-                let known = LibraryUsage.databaseFiles + ["Media", ".DS_Store"]
+                let known = LibraryUsage.databaseFiles + ["Media", ".DS_Store", FolderWriter.name]
                 let contents = try fm.contentsOfDirectory(atPath: folder.path)
                 guard Set(contents).isSubset(of: known) else { throw Failure.unavailable }
                 if fm.fileExists(atPath: area.path) { try fm.removeItem(at: area) }
@@ -150,6 +150,12 @@ enum LibraryProtection {
                 try Data().write(to: file, options: [.withoutOverwriting, .completeFileProtection])
                 try source.export(to: file, key: key)
                 try JournalDatabase(folder: stage, key: key).close()
+                // Keep the device-only nonce's inode across the directory swap.
+                if contents.contains(FolderWriter.name) {
+                    let receipt = folder.appending(path: FolderWriter.name)
+                    guard try FileFrames.regularSize(receipt) == 36 else { throw Failure.unavailable }
+                    try fm.linkItem(at: receipt, to: stage.appending(path: FolderWriter.name))
+                }
                 let target = MediaVault(directory: stage.appending(path: "Media"), session: VaultSession(key))
                 progress?.completedUnitCount = Int64(clamping: journal)
                 try media.copyContents(to: target, files: files, progress: progress)

@@ -24,6 +24,22 @@ private actor SampleFaceKeys: FaceKeyStore {
 }
 
 final class WritingTests: XCTestCase {
+    @MainActor func testWindowReleasesPlacesOutsideASwiftTask() async {
+        // UIKit can drop the last window reference on a run-loop callback.
+        await withCheckedContinuation { finished in
+            DispatchQueue.main.async {
+                weak var released: Places?
+                autoreleasepool {
+                    let places = Places()
+                    released = places
+                    places.forget()
+                }
+                XCTAssertNil(released)
+                finished.resume()
+            }
+        }
+    }
+
     @MainActor func testReadingPositionKeepsTheSameLineWhenTheWindowNarrows() throws {
         let scroll = UIScrollView()
         let ink = InkTextView()
@@ -256,10 +272,32 @@ final class WritingTests: XCTestCase {
         XCTAssertTrue(visit === duplicate)
         try await visit.start()
         let day = try XCTUnwrap(visit.session?.day)
-        let fresh = Sample.note("刚写的风声", at: .now)
-        visit.replace([fresh])
-        gate.requestReview(.entry(day, passage: fresh.id))
+        let fresh = try XCTUnwrap(visit.passages.first)
+        let cursor = InkCursor(), view = UITextView()
+        visit.bodyCursor = cursor
+        let editor = InkEditor(block: fresh.blocks[0], passageID: fresh.id, editing: true,
+                               requested: false, cursor: cursor) { previous, updated in
+            var parts = visit.passages
+            parts[0].replaceText(updated, replacing: previous, at: .now)
+            visit.replace(parts)
+        }
+        let delegate = editor.makeCoordinator()
+        defer { withExtendedLifetime(delegate) {} }
+        delegate.update(editor, view: view)
+        delegate.textViewDidBeginEditing(view)
+        view.setMarkedText("风", selectedRange: NSRange(location: 1, length: 0))
+        delegate.textViewDidChange(view)
+        XCTAssertTrue(visit.passages[0].isEmpty)
+        gate.requestReview(visit.reviewTarget(day))
+        XCTAssertNil(view.markedTextRange)
+        XCTAssertEqual(gate.review, .entry(day, passage: fresh.id))
+        // A later marked update must also be captured without a keyboard resignation.
+        view.setMarkedText("sheng", selectedRange: NSRange(location: 5, length: 0))
+        delegate.textViewDidChange(view)
+        XCTAssertEqual(visit.passages[0].plainText, "风")
         try await gate.unlock(password: "123456")
+        XCTAssertNil(view.markedTextRange)
+        XCTAssertEqual(right.visible.first?.plainText, "风sheng")
         XCTAssertEqual(gate.status, .open)
         XCTAssertNil(gate.takeReview())
         XCTAssertEqual(left.page, old)
@@ -658,6 +696,7 @@ final class WritingTests: XCTestCase {
         let page = try await main.entry(original.day)
         XCTAssertEqual(page?.passages, original.passages)
         XCTAssertEqual(page?.late.flatMap(\.media), [file])
+        XCTAssertEqual(page?.unsealedLate, [try XCTUnwrap(page?.late.first?.id)])
         XCTAssertEqual(try main.media.load(file), bytes)
         XCTAssertTrue(try WritingInbox.pending(url).isEmpty)
     }
@@ -754,5 +793,6 @@ final class WritingTests: XCTestCase {
         XCTAssertEqual(after?.passages, old.passages)
         XCTAssertEqual(after?.fixedIDs, old.fixedIDs)
         XCTAssertEqual(after?.late.map(\.plainText), ["另存"])
+        XCTAssertEqual(after?.unsealedLate, [note.id])
     }
 }

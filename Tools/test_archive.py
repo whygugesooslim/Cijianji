@@ -36,6 +36,9 @@ import CryptoKit
         later.seal(at:t.addingTimeInterval(400))
         a=a.merging(later)
         precondition(a.fixedLateAt?[audio.id] == later.sealedAt)
+        let draft=Passage(beganAt:t.addingTimeInterval(500),blocks:[DiaryBlock(text:"稍后写的草稿")])
+        a=a.merging(JournalEntry(day:a.day,passages:[draft]))
+        precondition(a.unsealedLate == [draft.id])
         let rich=DiaryBlock(text:"窗外",legacyRTF:Data(#"{\rtf1\ansi\pard\fs38\b\uc0\u31383 \u22806 }"#.utf8))
         let styled=DiaryBlock(text:"晨光\n🌙雨 e\u{301} 晚风",styles:[
             TextRun(start:0,length:3,paragraph:.title,size:20,bold:true),
@@ -84,7 +87,8 @@ class Interop(unittest.TestCase):
         self.assertEqual(b["passages"][0]["place"], "书桌")
         self.assertTrue(a["manualSeal"])
         self.assertFalse(b["manualSeal"])
-        self.assertTrue({"fixedIDs", "fixedAt", "fixedLateAt", "removals", "restored"}.isdisjoint(a))
+        self.assertTrue({"fixedIDs", "fixedAt", "fixedLateAt", "unsealedLate", "removals", "restored"}.isdisjoint(a))
+        self.assertEqual(a["late"][1]["blocks"][0]["text"], "稍后写的草稿")
         self.assertEqual(a["late"][0]["blocks"][0]["kind"], "audio")
         self.assertEqual(base64.b64decode(p["blocks"][0]["rtf"]), b"=" * 820000)
         self.assertEqual(p["blocks"][1], b["passages"][0]["blocks"][0])
@@ -185,6 +189,7 @@ class Interop(unittest.TestCase):
                        dict(restored=["invalid", 1]), dict(fixedIDs=["bad"]), dict(fixedAt=[1]),
                        dict(fixedIDs=[item]), dict(fixedAt=[], sealedAt=10), dict(late=[{}]),
                        dict(fixedIDs=[], fixedAt=[item, 20], sealedAt=10),
+                       dict(fixedIDs=[], unsealedLate=[item], sealedAt=10), dict(unsealedLate=[]),
                        dict(fixedIDs=[], fixedLateAt=[item, 20], sealedAt=10), dict(fixedLateAt=[item]),
                        dict(fixedIDs=[item], fixedAt=[item, 9], sealedAt=10)]:
             with self.assertRaises(ValueError):

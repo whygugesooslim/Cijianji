@@ -125,6 +125,66 @@ extension DiaryImages {
         }
     }
 
+    // Only a reference already in this entry can survive a failed decode.
+    // A cancelled request, a lost grant or a newly inserted image must still fail.
+    @concurrent static func canKeepReference(_ file: MediaFile, recorded: [Passage]?, in vault: MediaVault,
+                                             after error: Error) async -> Bool {
+        guard !Task.isCancelled, !vault.session.locked,
+              recorded?.contains(where: { $0.blocks.contains { $0.assets.contains(file) } }) == true else { return false }
+        do {
+            try vault.checkDirectory()
+            switch error {
+            case JournalFailure.unavailableMedia:
+                return try vault.isMissing(file.fileName)
+            case JournalFailure.invalid, CocoaError.fileReadCorruptFile:
+                // A failed read alone is inconclusive. Confirm that a regular
+                // original can be opened and still fails a tiny fresh decode.
+                let url = vault.url(for: file)
+                _ = try FileFrames.regularSize(url)
+                try FileHandle(forReadingFrom: url).close()
+                do { _ = try thumbnail(file, in: vault, pixels: 1) }
+                catch JournalFailure.invalid, CocoaError.fileReadCorruptFile { return true }
+                return false
+            default: return false
+            }
+        } catch { return false }
+    }
+
+    static func readNotice(_ day: Day, partial: Bool) -> String {
+        partial ? "\(day) 有图片缺失或损坏。正文、图注和其余附件已保留，补回原件后可重新打开。"
+                : "\(day) 的图片未能载入。可以先读正文和图注，稍后重新打开再看原件。"
+    }
+
+    struct IncompleteSeal: LocalizedError {
+        var errorDescription: String? { "有附件缺失或损坏，暂不能封存。可点「完成」保存退出，补回原件后再试。" }
+    }
+
+    // A cached bitmap is not proof that its original still exists. Check the
+    // current page's file headers on explicit seal, without decoding the album.
+    @concurrent static func requireOriginals(_ parts: [Passage], failed: Bool, in vault: MediaVault) async throws {
+        try Task.checkCancellation()
+        guard let access = vault.session.openID else { throw CancellationError() }
+        guard !failed else { throw IncompleteSeal() }
+        let files = parts.flatMap(\.media)
+        guard !files.isEmpty else { return }
+        try vault.checkDirectory()
+        for file in files {
+            try Task.checkCancellation()
+            guard vault.session.openID == access else { throw CancellationError() }
+            do {
+                let input = try vault.reader(for: file)
+                defer { input.close() }
+                guard input.mediaSize > 0 else { throw IncompleteSeal() }
+            } catch JournalFailure.invalid { throw IncompleteSeal() }
+            catch JournalFailure.unavailableMedia {
+                if try vault.isMissing(file.fileName) { throw IncompleteSeal() }
+                throw JournalFailure.unavailableMedia
+            }
+        }
+        try Task.checkCancellation()
+        guard vault.session.openID == access else { throw CancellationError() }
+    }
+
     static func thumbnail(_ file: MediaFile, in vault: MediaVault, pixels: Int) throws -> CGImage {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

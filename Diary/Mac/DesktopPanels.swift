@@ -36,7 +36,7 @@ struct DesktopPanels: ViewModifier {
             }, set: { if !$0 { book.notice = nil } })) {
                 if let read = book.textOption {
                     Button("只读文字", action: read)
-                    Button("取消", role: .cancel) {}
+                    Button(book.textDismissTitle, role: .cancel) {}
                 } else if book.conflicted {
                     Button("留在本页", role: .cancel) {}
                     Button("放弃本窗口的改动…", role: .destructive) { book.confirmDiscard = true }
@@ -96,26 +96,13 @@ private struct DesktopPreferences: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack {
-                Text("主题与设置").font(.system(size: 19, weight: .medium, design: .serif))
+                Text("设置").font(.system(size: 19, weight: .medium, design: .serif))
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             let current = themes.current ?? .whiteNebula
-            LazyVGrid(columns: Array(repeating: GridItem(), count: 3), spacing: 14) {
-                ForEach(ThemePreferences.themes) { item in
-                    let selected = item == current || item.isRiver && current.isRiver
-                    Button {
-                        themes.choose(item.isRiver && UserDefaults.standard.bool(forKey: "riverGlass") ? .glass : item)
-                    } label: {
-                        Text(item.title).frame(maxWidth: .infinity).padding(.vertical, 9)
-                            .foregroundStyle(selected ? WritingInk.gold : WritingInk.moon.opacity(0.78))
-                            .background(WritingInk.gold.opacity(selected ? 0.08 : 0), in: Capsule())
-                    }
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
-            }
             if current.isRiver {
-                Toggle("水面透光", isOn: Binding(get: { current == .glass },
+                Toggle("琉璃水面", isOn: Binding(get: { current == .glass },
                                               set: { themes.choose($0 ? .glass : .mist) }))
             }
             if current.collectsDust { Toggle("光尘汇聚", isOn: $fingerGlow) }

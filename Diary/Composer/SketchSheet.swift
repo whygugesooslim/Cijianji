@@ -159,6 +159,8 @@ private struct HandwritingCanvas: UIViewRepresentable {
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.bounces = false
+        canvas.showsHorizontalScrollIndicator = false
+        canvas.showsVerticalScrollIndicator = false
         canvas.undoManager?.levelsOfUndo = 48
         canvas.accessibilityIdentifier = "sketch.canvas"
         canvas.isAccessibilityElement = true

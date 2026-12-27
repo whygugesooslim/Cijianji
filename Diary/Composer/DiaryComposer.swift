@@ -193,8 +193,11 @@ struct DiaryComposer: View {
             cursor.reset()
             captionCursor.reset()
             shelf = nil
-            if value { focusLast() }
-            else { recording = false }
+            if value {
+                book.bodyCursor = cursor
+                book.captionCursor = captionCursor
+                focusLast()
+            } else { recording = false }
         }
         .onChange(of: editing && photos.isEmpty && !recording && !drawing &&
                   cursor.insertion(in: passages)?.blockID != cursor.blockID) { _, invalid in
@@ -487,7 +490,6 @@ struct DiaryComposer: View {
                                  editing: editing, vault: media, active: active,
                                  initial: editing || isReference ? nil : book.page.flatMap { book.readingLayouts[$0.day]?.heights })
             }
-            .scrollIndicators(.hidden)
             .defaultScrollAnchor(editing ? .bottom : .top, for: .initialOffset)
             .defaultScrollAnchor(UnitPoint(x: 0.5, y: 0.32 * breathingRoom * breathingRoom * breathingRoom),
                                  for: .alignment)

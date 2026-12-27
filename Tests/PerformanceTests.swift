@@ -673,7 +673,7 @@ final class PerformanceTests: XCTestCase {
             var buf = Data(count: 816 * 1400 * 4)
             let t0 = ContinuousClock.now
             let ok = buf.withUnsafeMutableBytes {
-                sky_paint_strip($0.bindMemory(to: UInt8.self).baseAddress, 816, 1400, 680, plate, seed, -340, nil)
+                sky_paint_strip($0.bindMemory(to: UInt8.self).baseAddress, 816, 1400, 680, plate, seed, -340, 0, nil)
             }
             let t1 = ContinuousClock.now
             XCTAssertEqual(ok, 1)
@@ -693,7 +693,7 @@ final class PerformanceTests: XCTestCase {
                 trace.withUnsafeMutableBytes { dst in
                     buf.withUnsafeBytes { src in
                         sky_paint_trace(dst.bindMemory(to: UInt8.self).baseAddress, 208,
-                                        src.bindMemory(to: UInt8.self).baseAddress, 816, 1400, 680, 0.5, 700, 0.35, 19)
+                                        src.bindMemory(to: UInt8.self).baseAddress, 816, 1400, 680, 0.5, 700, 0.35, 19, 0)
                     }
                 }
                 XCTAssertTrue(trace.contains { $0 != 0 })

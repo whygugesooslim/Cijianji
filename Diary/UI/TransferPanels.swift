@@ -224,7 +224,9 @@ struct SyncFolderButton: View {
     @State private var request: FileRequest?
     @State private var phase = TransferPhase.idle
     @State private var confirming = false
-    @State private var archiving = false
+    @State private var switching = false
+    // Both choices use one prepared picker. Only archiving has no pairing intent.
+    @State private var intent: FolderIntent? = .join
 
     var body: some View {
         if let cleanup = sync.cleanup {
@@ -245,7 +247,7 @@ struct SyncFolderButton: View {
                     Button("整理旧批次") { tidy() }
                     if sync.canArchive {
                         Button("同时移出未引用附件…") {
-                            archiving = true
+                            intent = nil
                             request = .open(.folder)
                         }
                     }
@@ -256,22 +258,56 @@ struct SyncFolderButton: View {
                          : "请先将所有设备更新至 1.14.2 或更高版本。仅清理已有替代的旧批次，保留日记和附件。")
                 }
         }
-        Button(sync.enabled ? "重新选择原文件夹" : "选择同步文件夹") {
-            archiving = false
-            request = .open(.folder)
+        if !sync.enabled {
+            Button("创建同步") { choose(.create) }
+                .disabled(request != nil || sync.configuring || sync.running)
+                .accessibilityIdentifier("folder.create")
         }
-        .disabled(request != nil || sync.configuring || sync.running)
-        .accessibilityIdentifier("folder.choose")
-        .background {
-            if !measuring {
-                FilePicker(request: $request, phase: $phase, anticipatedType: .folder) { url in
-                    guard book.ownsSettings else { return }
-                    if archiving { tidy(archive: url) }
-                    else { Task { if book.ownsSettings { await sync.select(url) } } }
-                }
-                .frame(width: 0, height: 0)
+        connection
+            .disabled(request != nil || sync.configuring || sync.running)
+    }
+
+    // A disclosure's children are separate Form rows. Keep the Files host on
+    // its persistent label so opening or folding the options cannot replace it.
+    @ViewBuilder private var picker: some View {
+        if !measuring {
+            FilePicker(request: $request, phase: $phase, anticipatedType: .folder) { url in
+                guard book.ownsSettings else { return }
+                if let intent { Task { if book.ownsSettings { await sync.select(url, for: intent) } } }
+                else { tidy(archive: url) }
             }
+            .frame(width: 0, height: 0)
         }
+    }
+
+    @ViewBuilder private var connection: some View {
+        if sync.enabled {
+            DisclosureGroup(isExpanded: $switching) {
+                Button("加入已有同步") { choose(.join) }
+                    .accessibilityIdentifier("folder.choose")
+                Button("创建同步") { choose(.create) }
+                    .accessibilityIdentifier("folder.create")
+                Button("重新选择原文件夹") { choose(.renew) }
+                    .accessibilityIdentifier("folder.renew")
+            } label: {
+                Text("更换同步文件夹").foregroundStyle(.tint)
+                    .accessibilityIdentifier("folder.change")
+                    .background { picker }
+            }
+            .onChange(of: phase) { _, phase in
+                // Fold the options back only once Files covers the drawer.
+                if phase == .inFiles { switching = false }
+            }
+        } else {
+            Button("加入已有同步") { choose(.join) }
+                .accessibilityIdentifier("folder.choose")
+                .background { picker }
+        }
+    }
+
+    private func choose(_ intent: FolderIntent) {
+        self.intent = intent
+        request = .open(.folder)
     }
 
     private func tidy(archive: URL? = nil) {

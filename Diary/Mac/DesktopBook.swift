@@ -23,7 +23,9 @@ final class DesktopBook {
     var comparing: Bool { desk == nil && reference != nil && page != nil && reference?.day != page?.day }
     var showingReference = false
     var late = false
+    var referenceLate = false
     var menu = false
+    var choosingTheme = false
     var typing = false
     var searching = false {
         willSet { if !newValue { cancelSearchOpen() } }
@@ -38,6 +40,7 @@ final class DesktopBook {
     var sheet: Sheet?
     var notice: String? { didSet { textOption = nil } }
     @ObservationIgnored private(set) var textOption: (() -> Void)?
+    @ObservationIgnored private(set) var textDismissTitle = "取消"
     @ObservationIgnored private(set) var firstScreen: DesktopFirstScreen?
     private(set) var textOnly = false
     private(set) var textReference = false
@@ -72,6 +75,13 @@ final class DesktopBook {
         home()
         menu = false
         searching = true
+    }
+
+    func showThemes() {
+        guard !busy, sheet == nil, page == nil, desk == nil, peek == nil, !searching else { return }
+        menu = false
+        level = .home
+        choosingTheme = true
     }
 
     func run(_ operation: @escaping @MainActor () async throws -> Void) {
@@ -111,6 +121,7 @@ final class DesktopBook {
         pinning?.cancel()
         previewTask?.cancel()
         menu = false
+        choosingTheme = false
         sheet = nil
         peek = nil
         choosingPhoto = false
@@ -138,6 +149,7 @@ final class DesktopBook {
         // Another window may have changed it since the space bar went down.
         opening = Task {
             guard let access = store.media.session.openID, !Task.isCancelled else { return }
+            let partial: Bool
             do {
                 let entry = try await store.entryForReading(day)
                 try Task.checkCancellation()
@@ -145,7 +157,9 @@ final class DesktopBook {
                 guard let entry, !entry.isEmpty else { peek = nil; return }
                 let late = entry.passages.isEmpty || (showLate && !entry.late.isEmpty)
                 let parts = late ? entry.late : entry.passages
-                let images = textOnly ? nil : try await prepareImages(parts, for: day, in: store.media)
+                let retry = self.textOnly && page?.day == day && self.late == late
+                let images = textOnly ? nil : try await prepareImages(parts, for: day, in: store.media,
+                                                                      recorded: retry ? nil : parts)
                 if images != nil, try await store.entry(day) != entry {
                     if !Task.isCancelled, access == store.media.session.openID {
                         read(day, in: store, late: showLate, anniversary: origin)
@@ -155,20 +169,28 @@ final class DesktopBook {
                 guard !Task.isCancelled, access == store.media.session.openID, !editing else { return }
                 if let origin, anniversary != origin, Day(.now) != origin { return }
                 show(entry, late: showLate, anniversary: origin, images: images, textOnly: textOnly)
+                guard images?.unavailable.isEmpty == false else { return }
+                partial = true
             } catch JournalFailure.unavailableMedia {
                 guard !Task.isCancelled, access == store.media.session.openID else { return }
-                let previous = page?.day
-                notice = "\(day) 的图片未能载入。可以先读正文和图注，稍后重新打开再看原件。"
-                textOption = { [weak self] in
-                    guard let self, self.page?.day == previous, store.media.session.openID == access else { return }
-                    self.read(day, in: store, late: showLate, anniversary: origin, textOnly: true)
-                }
-            } catch { if !Task.isCancelled, access == store.media.session.openID { report(error) } }
+                partial = false
+            } catch {
+                if !Task.isCancelled, access == store.media.session.openID { report(error) }
+                return
+            }
+            let previous = page?.day
+            notice = DiaryImages.readNotice(day, partial: partial)
+            textDismissTitle = partial ? "继续阅读" : "取消"
+            textOption = { [weak self] in
+                guard let self, self.page?.day == previous, store.media.session.openID == access else { return }
+                self.read(day, in: store, late: showLate, anniversary: origin, textOnly: true)
+            }
         }
     }
 
     private func show(_ entry: JournalEntry, late: Bool = false, anniversary: Day? = nil,
                       images: DesktopFirstScreen? = nil, textOnly: Bool = false) {
+        if reference?.day == entry.day { unpin() }
         firstScreen = images
         self.textOnly = textOnly
         if searching { fromSearch = true }
@@ -197,7 +219,7 @@ final class DesktopBook {
         anniversary = nil
     }
 
-    func pin(_ day: Day, in store: JournalStore) {
+    func pin(_ day: Day, in store: JournalStore, late showLate: Bool = false) {
         guard desk == nil, !editing, !busy else { return }
         opening?.cancel()
         pinning?.cancel()
@@ -205,8 +227,7 @@ final class DesktopBook {
         menu = false
         if reference?.day == day { unpin(); return }
         if let page, day == page.day {
-            textReference = textOnly
-            reference = page
+            setReference(page, late: late, textOnly: textOnly)
             home()
             return
         }
@@ -215,29 +236,38 @@ final class DesktopBook {
                 guard let access = store.media.session.openID else { return }
                 let entry = try await store.entryForReading(day)
                 try Task.checkCancellation()
-                guard access == store.media.session.openID, let entry, !entry.isEmpty else { return }
-                textReference = false
-                reference = entry
+                guard access == store.media.session.openID, let entry, !entry.isEmpty, page?.day != day else { return }
+                setReference(entry, late: showLate, textOnly: false)
                 focus = day
             } catch { report(error) }
         }
     }
 
+    private func setReference(_ entry: JournalEntry?, late: Bool, textOnly: Bool) {
+        guard let entry, !entry.isEmpty else { unpin(); return }
+        reference = entry
+        referenceLate = entry.passages.isEmpty || (late && !entry.late.isEmpty)
+        textReference = textOnly
+    }
+
     func unpin() {
         pinning?.cancel()
         reference = nil
+        referenceLate = false
         textReference = false
         showingReference = false
     }
 
-    var years: [Day] {
-        guard let anniversary, let library else { return [] }
-        return anniversary.pastYears(in: library.days)
+    var readingDays: [Day] {
+        guard let library else { return [] }
+        let order = anniversary?.pastYears(in: library.days) ?? library.days
+        guard let reference, reference.day != page?.day else { return order }
+        return order.filter { $0 != reference.day }
     }
 
     func step(_ delta: Int) {
-        guard desk == nil, !editing, let library, let store, let day = page?.day else { return }
-        let days = anniversary == nil ? library.days : years
+        guard desk == nil, !editing, let store, let day = page?.day else { return }
+        let days = readingDays
         guard let index = days.firstIndex(of: day) else { return }
         let next = index + delta
         if days.indices.contains(next) { read(days[next], in: store, anniversary: anniversary) }
@@ -248,8 +278,7 @@ final class DesktopBook {
         if let previous = reference {
             let changed = try await store.entry(previous.day)
             if store.media.session.openID == access, reference == previous, changed != previous {
-                if let changed, !changed.isEmpty { reference = changed }
-                else { unpin() }
+                setReference(changed, late: referenceLate, textOnly: textReference)
             }
         }
         if let previous = peek {
@@ -267,7 +296,7 @@ final class DesktopBook {
                     late = changed.passages.isEmpty || (late && !changed.late.isEmpty)
                     page = changed
                 } else if showingReference, let reference {
-                    show(reference, textOnly: textReference)
+                    show(reference, late: referenceLate, textOnly: textReference)
                 } else { home() }
             }
         }
@@ -304,7 +333,8 @@ final class DesktopBook {
                 let ticket = try await destination.begin(day)
                 do {
                     let images = try await prepareImages(ticket.entry.passages.map(\.groupingPhotos),
-                                                         for: ticket.day, in: destination.media, editing: true)
+                                                         for: ticket.day, in: destination.media, editing: true,
+                                                         recorded: ticket.entry.passages)
                     guard cycle == library.lock.lockCycle, !library.lock.concealed,
                           (locked ? library.lock.status == .locked : !library.lock.covered),
                           !Task.isCancelled, self.library != nil else { throw CancellationError() }
@@ -396,7 +426,7 @@ final class DesktopBook {
 
     func receive(_ draft: JournalEntry) {
         guard desk == nil else { return }
-        if reference?.day == draft.day { reference = draft.isEmpty ? nil : draft }
+        if reference?.day == draft.day { setReference(draft, late: referenceLate, textOnly: textReference) }
         if peek?.day == draft.day { peek = draft.isEmpty ? nil : draft }
         if !editing, page?.day == draft.day { page = draft.isEmpty ? nil : draft }
     }
@@ -425,7 +455,13 @@ final class DesktopBook {
         if visible.isEmpty, !sealing, let draft = try await store.retainedDraftIfExpired(ticket, at: now, zone: zone) {
             visible = draft.passages
         }
-        let images = try await prepareImages(visible, for: ticket.day, in: store.media)
+        guard let access = store.media.session.openID else { throw CancellationError() }
+        let recorded = sealing ? visible : await store.session?.entry.passages
+        let images = try await prepareImages(visible, for: ticket.day, in: store.media, recorded: recorded)
+        if sealing {
+            try await DiaryImages.requireOriginals(visible, failed: images?.unavailable.isEmpty == false, in: store.media)
+        }
+        guard !Task.isCancelled, store.media.session.openID == access else { throw CancellationError() }
         let entry = try await store.save(passages, in: ticket, revision: revision + 1,
                                          mode: sealing ? .seal : .finish, at: now, zone: zone)
         await leave(with: entry, images: images)
@@ -438,7 +474,7 @@ final class DesktopBook {
         let day = WritingWindow().other(than: ticket.day)
         let target = try await store.entry(day) ?? JournalEntry(day: day)
         let images = try await prepareImages(target.passages.map(\.groupingPhotos), for: day,
-                                             in: store.media, editing: true)
+                                             in: store.media, editing: true, recorded: target.passages)
         let change = try await store.changeDay(to: target, from: ticket, parts: passages, revision: revision + 1)
         saved = revision
         confirmRecordings()

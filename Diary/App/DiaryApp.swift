@@ -5,7 +5,7 @@ import SwiftUI
 extension JournalStore {
     // Historical dates cannot be backdated in the editor. Only seed a fresh UI test library.
     func seedTestEntries(_ data: Data) throws {
-        guard writing == nil, try days().isEmpty else { return }
+        guard writing == nil, try db.days().isEmpty else { return }
         let entries = try JSONDecoder().decode([String: String].self, from: data)
         let shared = ProcessInfo.processInfo.arguments.contains("-DiarySharedDraft") ? UUID() : nil
         let kinds = ProcessInfo.processInfo.environment["DiaryTestMedia"] ?? "{}"
@@ -75,6 +75,7 @@ struct DiaryApp: App {
 
     private var diary: some View {
         PrivacyGate(windows: windows)
+            .scrollIndicators(.never)
             .tint(Color(uiColor: .diaryAccent))
             .environment(\.locale, Locale(identifier: "zh-Hans"))
             #if DEBUG && targetEnvironment(simulator)
@@ -452,7 +453,7 @@ private struct Home: View {
 
     private func pageView(_ day: Day) -> some View {
         let review: (() -> Void)? = publicDesk ? {
-            lock.requestReview(.entry(day, passage: book.passages.first { !$0.isEmpty }?.id))
+            lock.requestReview(book.reviewTarget(day))
         } : nil
         // Keep the outgoing paper's layout after close clears the live notebook.
         // In the editor, continue observing changes locally as the user types.
@@ -545,7 +546,7 @@ private struct Home: View {
             .alert(DiaryApp.displayName, isPresented: Binding(get: { book.notice != nil }, set: { if !$0 { book.notice = nil } })) {
                 if let action = book.noticeAction {
                     Button(action.title) { action.run(book) }
-                    Button("取消", role: .cancel) {}
+                    Button(action.dismissTitle, role: .cancel) {}
                 } else {
                     Button("好", role: .cancel) {}
                 }
@@ -671,9 +672,11 @@ private struct Home: View {
 
     private var sky: some View {
         let review: ((PrivacyLock.Review) -> Void)? = publicDesk ? { lock.requestReview($0) } : nil
+        let selector: ScenePortraits? = if case .themes(let scenes) = panel, SkyPlatform.largeScreen { scenes } else { nil }
         return DiarySky(days: publicDesk ? [] : book.days, focus: publicDesk ? nil : book.focus, theme: theme,
                  cloudHours: publicDesk ? [:] : book.cloudHours, limited: limited,
                  previewing: (panel != nil || book.returning || book.notice != nil) && phase == .active && !covered,
+                 selector: selector,
                  fingerGlow: fingerGlow, visit: learned ? 0 : visit, painted: { ready in
                     guard ready == theme, !covered, phase == .active,
                           ready != .cloudDream || book.cloudHours != nil else { return }

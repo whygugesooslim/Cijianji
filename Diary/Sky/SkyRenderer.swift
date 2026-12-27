@@ -180,7 +180,7 @@ final class SkyRenderer {
         preparation = Task { [weak self, art, prior = beacons.values.map(\.paint)] in
             let result = await Self.paint(missing, in: timeline, art: art, sharing: prior)
             guard !Task.isCancelled, let self, self.art === art else { return }
-            prepared = result.filter { beacons[$0.key] == nil }
+            prepared = result.filter { self.beacons[$0.key] == nil }
             preparation = nil
         }
     }
@@ -381,16 +381,7 @@ final class SkyRenderer {
             if fade == 0 { clearDust() }
             return
         }
-        let width: Int
-        if wide {
-            // Size by area, not orientation. A 768-pixel strip would turn a
-            // single tap into a visible square on a large Retina display.
-            let budget: CGFloat = f.constrained ? 1_200_000 : 2_560_000
-            let density = min(2, sqrt(budget / (f.width * f.height)), 2560 / max(f.width, f.height))
-            width = max(1, Int(f.width * density))
-        } else {
-            width = min(f.constrained ? 576 : 768, Int(ceil(f.width * 2)))
-        }
+        let width = Int(f.surfaceSize(phoneWidth: 768).width)
         let scale = CGFloat(width) / f.width
         let height = min(wide ? 2560 : 1800, Int(ceil(f.height * scale)))
         if wide && (dust.bounds.width != f.width || abs(dust.bounds.height - f.height) > 1 / scale) {
@@ -449,7 +440,6 @@ final class SkyRenderer {
                 let y = texture.start + texture.bounded(phase) + texture.length / 2
                 layer.bounds = CGRect(origin: .zero, size: size)
                 layer.position = f.worldPoint(0.5, y)
-                layer.setAffineTransform(CGAffineTransform(rotationAngle: -f.projection.angle))
             } else {
                 layer.frame = CGRect(origin: f.fieldOrigin(texture, at: phase), size: size)
             }
@@ -688,13 +678,23 @@ private final class Mote {
             for day in days where abs(day.center.y - center.y) < unit * 0.22 &&
                                   abs(day.center.x - center.x) < unit * 0.22 {
                 let d = day.distance(to: center) / unit
-                let edge = min(day.center.y, f.height - day.center.y) / f.height
                 let clear = smooth((d - 0.082 - size * 0.29) / 0.087)
-                opacity *= mix(1, clear, smooth((edge - 0.056) / 0.052))
+                let weight: CGFloat
+                if f.projection.expanded {
+                    let fade = f.projected(day.index, theme: .fragments).fade
+                    weight = smooth((fade - SkySpot.hitThreshold) / (1 - SkySpot.hitThreshold))
+                } else {
+                    let edge = min(day.center.y, f.height - day.center.y) / f.height
+                    weight = smooth((edge - 0.056) / 0.052)
+                }
+                opacity *= mix(1, clear, weight)
             }
         }
         let shine = 0.78 + 0.22 * sin(wave * 1.84 + glint)
-        sprite.place(center, unit * size * distance * f.scale, shine * opacity * (1 - f.lift),
+        let distant = !star && f.projection.expanded
+        if distant { opacity *= 0.64 + 0.24 * depth }
+        let width = unit * size * distance * f.scale * (distant ? 0.81 + 0.11 * depth : 1)
+        sprite.place(center, width, shine * opacity * (1 - f.lift),
                      star ? 0 : phase + 0.53 * sin(wave))
     }
 }

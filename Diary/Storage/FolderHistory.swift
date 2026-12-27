@@ -32,16 +32,20 @@ struct FolderHistory: Codable {
 
     // A move back, an automatic seal or finishing an identical draft must
     // not manufacture a new edit. Include stamps, runs, captions and files.
-    private static func signatures(_ entry: JournalEntry) throws -> [UUID: Set<Data>] {
+    private static func signatures(_ parts: [Passage], removals: [UUID: Date] = [:]) throws -> [UUID: Set<Data>] {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        var values = entry.removals.mapValues { _ in Set<Data>() }
-        for var passage in entry.passages + entry.late {
+        var values = removals.mapValues { _ in Set<Data>() }
+        for var passage in parts {
             passage.modifiedAt = nil
-            let digest = SHA256.hash(data: try encoder.encode(passage))
-            values[passage.id, default: []].insert(Data(digest))
+            let digest = Data(SHA256.hash(data: try encoder.encode(passage)))
+            values[passage.id, default: []].insert(digest)
         }
         return values
+    }
+
+    private static func signatures(_ entry: JournalEntry) throws -> [UUID: Set<Data>] {
+        try signatures(entry.passages + entry.late, removals: entry.removals)
     }
 
     func publishing(_ entry: JournalEntry, proofs: [String: AttachmentProof], owner: String,
@@ -72,12 +76,19 @@ struct FolderHistory: Codable {
     }
 
     private struct Version {
-        let writing: Set<Data>
+        var writing: Set<Data>
         let clock: Clock
         let source: String?
+        let deleted: Bool
         var pending = false
         var legacy = false
         var movedAt: Date?
+
+        func excluding(_ original: Set<Data>) -> Self? {
+            var draft = self
+            draft.writing.subtract(original)
+            return draft.writing.isEmpty && !deleted ? nil : draft
+        }
 
         func follows(_ prior: Version, owner: String) -> Bool {
             // Our earlier upload can arrive after an interrupted acknowledgement.
@@ -95,13 +106,13 @@ struct FolderHistory: Codable {
         if let local {
             // Existing v1 installations have no per-passage receipts. Only a
             // clean day can safely be treated as already acknowledged.
-            let cleanLegacy = try receipts.isEmpty && db.query("SELECT 1 FROM days WHERE day=? AND dirty=0",
-                                                               key: local.day.description) > 0
+            let cleanLegacy = try receipts.isEmpty && !db.needsUpload(local.day)
             for (id, writing) in try Self.signatures(local) {
                 let known = receipts[id]
                 let moved = known?.movedAt == local.removals[id] ? known?.movedAt : nil
                 versions[id] = [Version(writing: writing, clock: known?.clock ?? [:],
-                                        source: nil, pending: !cleanLegacy && known?.writing != writing,
+                                        source: nil, deleted: local.removals[id] != nil,
+                                        pending: !cleanLegacy && known?.writing != writing,
                                         legacy: cleanLegacy, movedAt: moved)]
             }
         }
@@ -117,17 +128,25 @@ struct FolderHistory: Codable {
                 let clock = page.clocks?[id] ?? [item.id: page.revision]
                 let moved = page.moved?.contains(id) == true ? page.entry.removals[id] : nil
                 versions[id, default: []].append(Version(writing: writing, clock: clock, source: item.id,
+                                                         deleted: page.entry.removals[id] != nil,
                                                          legacy: page.clocks == nil, movedAt: moved))
             }
         }
         let retained = try Self.signatures(result)
+        let protection = result.draftProtection
+        let originals = try Self.signatures(protection.originals)
         var merged = Self()
         var branches = [UUID: [Data: Passage]]()
-        for (id, candidates) in versions {
-            guard let writing = retained[id] else { throw FolderFailure.writingConflict(result.day) }
+        for (id, all) in versions {
+            guard let full = retained[id] else { throw FolderFailure.writingConflict(result.day) }
+            // Frozen writing was already checked by preservesSeals. Only
+            // the draft and actual removals contribute to its edit clock.
+            let candidates = originals[id].map { frozen in all.compactMap { $0.excluding(frozen) } } ?? all
+            let writing = originals[id].map { full.subtracting($0) } ?? full
+            let canDecide = !protection.locked.contains(id)
             let kept = candidates.filter { $0.writing.isSubset(of: writing) && $0.writing.isEmpty == writing.isEmpty }
             var conflict = false
-            if !writing.isEmpty, result.removals[id] == nil, result.manualSeal == nil {
+            if !writing.isEmpty, result.removals[id] == nil, canDecide {
                 for removed in candidates where removed.writing.isEmpty && removed.movedAt == nil && !removed.legacy {
                     if !kept.contains(where: { $0.follows(removed, owner: owner) }) { conflict = true }
                 }
@@ -139,7 +158,7 @@ struct FolderHistory: Codable {
                 if !kept.contains(where: { $0.follows(lost, owner: owner) }) { conflict = true }
             }
             if conflict {
-                guard keeping, result.manualSeal == nil, result.late.isEmpty else {
+                guard keeping, canDecide else {
                     throw FolderFailure.writingConflict(result.day)
                 }
                 var distinct = [Data: Passage]()
@@ -148,7 +167,8 @@ struct FolderHistory: Codable {
                     if candidates.contains(where: { $0.follows(version, owner: owner) }) { continue }
                     let source = version.source == nil ? local : items.first { $0.id == version.source }?.snapshot.entry
                     guard version.writing.count == 1, let signature = version.writing.first,
-                          let part = source?.passages.first(where: { $0.id == id }) else { throw JournalFailure.invalid }
+                          let part = source?.late.first(where: { $0.id == id }) ??
+                            source?.passages.first(where: { $0.id == id }) else { throw JournalFailure.invalid }
                     if let old = distinct[signature], old.revision >= part.revision { continue }
                     distinct[signature] = part
                 }
@@ -159,7 +179,7 @@ struct FolderHistory: Codable {
             for item in candidates { clock.merge(item.clock, uniquingKeysWith: max) }
             let published = !conflict && kept.contains { !$0.pending && $0.writing == writing }
             let moved = conflict ? nil : candidates.compactMap(\.movedAt).first { $0 == result.removals[id] }
-            merged.receipts[id] = Receipt(clock: clock, writing: published ? writing : nil, movedAt: moved)
+            merged.receipts[id] = Receipt(clock: clock, writing: published ? full : nil, movedAt: moved)
         }
         return (merged, branches)
     }

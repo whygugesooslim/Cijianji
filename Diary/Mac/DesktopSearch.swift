@@ -156,7 +156,7 @@ struct DesktopSearch: View {
         guard current else { return }
         book.selectedResult = match.id
         if (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.shift) {
-            book.pin(match.id, in: store)
+            book.pin(match.id, in: store, late: match.late)
         } else {
             book.read(match.id, in: store, late: match.late, anniversary: resolved?.empty == true ? Day(.now) : nil)
         }
@@ -223,7 +223,7 @@ struct DesktopSearch: View {
                                     .foregroundStyle(book.selectedResult == match.id ? WritingInk.gold : WritingInk.mist)
                             }
                         }.scrollTargetLayout()
-                    }.scrollIndicators(.hidden).scrollPosition($scroll)
+                    }.scrollPosition($scroll)
                 }.frame(maxWidth: 380).padding(.top, 12)
             }
             Spacer(minLength: 0)
@@ -329,12 +329,14 @@ struct DesktopSearch: View {
 extension JournalStore {
     // A writer may have reordered the day since the query was published.
     // Check just this day and read it in the same turn of the store actor.
-    func previewEntry(for hit: Match, term: String, filter: MediaFilter) throws -> JournalEntry? {
-        try Task.checkCancellation()
-        guard hit.passageIndex != nil, let found = try matches(term, media: filter, dates: hit.id...hit.id).first,
-              found.source == hit.source, found.late == hit.late, found.excerpt == hit.excerpt,
-              let entry = try entry(hit.id), found.passage(in: entry) != nil else { return nil }
-        return entry
+    func previewEntry(for hit: Match, term: String, filter: MediaFilter) async throws -> JournalEntry? {
+        try await readDuringRestore {
+            try Task.checkCancellation()
+            guard hit.passageIndex != nil, let found = try db.matches(term, media: filter, dates: hit.id...hit.id).first,
+                  found.source == hit.source, found.late == hit.late, found.excerpt == hit.excerpt,
+                  let entry = try db.entry(hit.id), found.passage(in: entry) != nil else { return nil }
+            return entry
+        }
     }
 }
 

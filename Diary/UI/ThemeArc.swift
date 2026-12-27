@@ -1,27 +1,5 @@
 import SwiftUI
 
-/// One position per scene. Both river finishes occupy the same position.
-enum ThemeArc {
-    static let themes = ThemePreferences.themes
-
-    static func index(_ theme: SkyTheme) -> Int {
-        themes.firstIndex(of: theme.isRiver ? .mist : theme) ?? 0
-    }
-
-    static func slot(_ n: Int) -> Int {
-        (n % themes.count + themes.count) % themes.count
-    }
-
-    static func delta(_ d: CGFloat) -> CGFloat {
-        let count = CGFloat(themes.count)
-        return d - count * floor((d + count / 2) / count)
-    }
-
-    static func destination(_ position: CGFloat, inertia: CGFloat) -> CGFloat {
-        (position + min(0.39, max(-0.39, inertia))).rounded()
-    }
-}
-
 // Blend in position space, including across the 5 ↔ 0 seam. The motion
 // curve is already eased. Only round the ends of each interval so the
 // colours travel with the cards through the middle of a slow drag.
@@ -54,18 +32,17 @@ struct SceneMix {
 }
 
 struct SceneArt {
-    private static let keys = ["Starlight", "Water", "Nebula", "Fragments", "Galaxy", "Cloud", "Crystal"]
     private let still: URL?
     let cut: UIImage
     let movie: URL?
     init(_ id: Int) {
-        let name = "Arc" + Self.keys[id]
+        let name = "Arc" + ThemeArc.keys[id]
         still = Bundle.main.url(forResource: name, withExtension: "jpg")
         let tile = Bundle.main.url(forResource: name + "Tile", withExtension: "jpg")
         cut = Self.decode(tile)
         movie = Bundle.main.url(forResource: name, withExtension: "mp4")
     }
-    static let all = keys.indices.map(SceneArt.init)
+    static let all = ThemeArc.keys.indices.map(SceneArt.init)
     private static func decode(_ url: URL?) -> UIImage {
         guard let url, let image = UIImage(contentsOfFile: url.path) else { return UIImage() }
         return image.preparingForDisplay() ?? image
@@ -73,8 +50,6 @@ struct SceneArt {
     struct FirstLight: Sendable {
         let seed: UInt64
         let center, scroll: CGFloat
-        let largeScreen: Bool
-        let aim: SkyAim?
         var offset: CGFloat { scroll - center }
     }
 
@@ -86,7 +61,7 @@ struct SceneArt {
             if index == 0, let firstLight {
                 guard !Task.isCancelled,
                       let field = SkyTexture.window(.whiteNebula, seed: firstLight.seed, at: firstLight.center,
-                                                    replacing: nil, progress: nil, largeScreen: firstLight.largeScreen) else { return nil }
+                                                    replacing: nil, progress: nil) else { return nil }
                 return UIImage(cgImage: field.image)
             }
             guard !Task.isCancelled, let url = SceneArt.all[index].still,
@@ -124,6 +99,7 @@ struct SceneArt {
 /// complete composition together, including title, status bar and glass.
 @MainActor @Observable
 final class ScenePortraits {
+    var painted: SkyTheme?
     struct Frame {
         let position: CGFloat
         let crystal: Bool
@@ -133,29 +109,19 @@ final class ScenePortraits {
 
     private(set) var images: [Int: UIImage] = [:]
     let firstLight: SceneArt.FirstLight?
-    @ObservationIgnored private(set) var firstLightOffset: CGFloat = 0
     @ObservationIgnored private var last: Frame?
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var pending: (index: Int, task: Task<UIImage?, Never>)?
 
     init(sky: SkyArt? = nil, at position: CGFloat = 0, timeline: SkyTimeline? = nil) {
+        painted = sky?.theme
         guard let sky, sky.theme == .whiteNebula else { firstLight = nil; return }
         let field = sky.field
         let scroll = field.bounded(position - (timeline?.fieldOrigin ?? 0))
-        let aim: SkyAim?
-        if sky.largeScreen, let timeline {
-            aim = SkyAim(timeline: timeline, at: position) { sky.landing($0, in: timeline).x }
-        } else { aim = nil }
-        let crop = SceneArt.FirstLight(seed: sky.seed, center: field.center, scroll: scroll,
-                                       largeScreen: sky.largeScreen, aim: aim)
-        firstLight = crop
-        firstLightOffset = crop.offset
-        images[0] = UIImage(cgImage: field.image)
-    }
-
-    func firstLightShift(in projection: SkyProjection) -> CGPoint {
-        let x = firstLight?.aim?.offset(in: projection, for: .whiteNebula) ?? 0
-        return projection.vector(x: -x, y: firstLightOffset)
+        firstLight = SceneArt.FirstLight(seed: sky.seed, center: field.center, scroll: scroll)
+        // On iPad the actual sky remains on screen. Keep only its world
+        // position so a distant theme can release this entire texture.
+        if !sky.largeScreen { images[0] = UIImage(cgImage: field.image) }
     }
 
     // A fast tap or an arc crossing can change the window before its first
@@ -164,13 +130,6 @@ final class ScenePortraits {
         if let pending, pending.index == index { return await pending.task.value }
         pending?.task.cancel()
         let task = Task { () -> UIImage? in
-            if index == 0, SkyPlatform.largeScreen, firstLight == nil {
-                guard let sky = await SkyCache.load(.whiteNebula), !Task.isCancelled else { return nil }
-                // The current window can start above the centre if another
-                // scene has scrolled. Keep the image and its origin together.
-                firstLightOffset = sky.field.start + sky.field.length / 2 - 0.5
-                return UIImage(cgImage: sky.field.image)
-            }
             return await SceneArt.decoder.portrait(index, firstLight: firstLight)
         }
         pending = (index, task)

@@ -107,7 +107,8 @@ struct WritingInbox: Sendable {
                 }
                 let new = try JSONDecoder().decode(JournalEntry.self, from: data)
                 guard new.sealedAt == nil, new.late.isEmpty, new.fixedIDs == nil, new.fixedAt == nil,
-                      new.fixedLateAt == nil, new.removals.isEmpty, new.restored == nil else { throw JournalFailure.invalid }
+                      new.fixedLateAt == nil, new.unsealedLate == nil, new.removals.isEmpty,
+                      new.restored == nil else { throw JournalFailure.invalid }
                 draft = new
             }
             let originals = folder.appending(path: "Media")
@@ -127,14 +128,7 @@ struct WritingInbox: Sendable {
                 var entry = try db.entry(new.day) ?? JournalEntry(day: new.day)
                 let prior = Set((entry.passages + entry.late).map(\.id)).union(entry.removals.keys)
                 guard prior.isDisjoint(with: new.passages.map(\.id)) else { throw JournalFailure.invalid }
-                if entry.sealedAt == nil {
-                    entry.passages += new.passages
-                    entry.passages.sort(by: Passage.chronological)
-                } else {
-                    // In particular, a clock change cannot insert into an already sealed page.
-                    entry.late += new.passages
-                    entry.late.sort(by: Passage.chronological)
-                }
+                entry.appendUnsealed(new.passages)
                 try entry.validate()
                 var created: [URL] = []
                 var proofs = [AttachmentProof]()

@@ -17,7 +17,8 @@ struct DesktopSky: NSViewRepresentable {
     let onPin: (Day) -> Void
     let onCompose: () -> Void
     let onBlank: () -> Void
-    var onReady: () -> Void = {}
+    var onReady: (SkyTheme) -> Void = { _ in }
+    var onBrowse: ((Int) -> Void)?
 
     func makeNSView(context: Context) -> DesktopSkyView { DesktopSkyView(self) }
 
@@ -104,7 +105,8 @@ final class DesktopSkyView: NSView {
 
     init(_ content: DesktopSky) {
         self.content = content
-        timeline = SkyTimeline(days: content.days, cloudHours: content.theme == .cloudDream ? content.cloudHours : nil)
+        timeline = SkyTimeline(days: content.days, cloudHours: content.theme == .cloudDream ? content.cloudHours : nil,
+                               largeScreen: true)
         timeline.frameFirstLight(content.theme == .whiteNebula)
         requested = content.level.wrappedValue
         super.init(frame: .zero)
@@ -158,6 +160,7 @@ final class DesktopSkyView: NSView {
         let changedDay = content.focus != next.focus
         let destination: SkyLevel = next.days.isEmpty ? .home : next.level.wrappedValue
         let previous = active
+        let changedMode = (content.onBrowse == nil) != (next.onBrowse == nil)
         let old = (fresh || changingTheme) && !changedDay ? (level == .home ? timeline.centered(at: scroll.position) : focus) : nil
         let bookmark = old.map { timeline.bookmark($0, at: scroll.position, time: clock) }
         if changingTheme, content.theme == .whiteNebula { firstLightOrigin = timeline.fieldOrigin }
@@ -166,13 +169,15 @@ final class DesktopSkyView: NSView {
         self.motion = motion
         if fresh || changingTheme {
             let prior = timeline, before = scroll.position
-            renderer?.clearDays()
+            // Leave the old painting intact until its successor can dissolve in.
+            if !changingTheme { renderer?.clearDays() }
             headerKey = ""
             spots = []
             labels = [:]
             setAccessibilityChildren([])
             if fresh {
-                timeline = SkyTimeline(days: next.days, cloudHours: next.theme == .cloudDream ? next.cloudHours : nil)
+                timeline = SkyTimeline(days: next.days, cloudHours: next.theme == .cloudDream ? next.cloudHours : nil,
+                                       largeScreen: true)
             }
             restoreFocus(next.focus)
             if !changedDay, !datesChanged, level == .home {
@@ -196,7 +201,8 @@ final class DesktopSkyView: NSView {
                   !spots.contains(where: { timeline.entries[$0.index].civil == day }) {
             restoreFocus(day)
         }
-        if !active || changingTheme || fresh { clearInput() }
+        if !active || changedMode || changingTheme || fresh { clearInput() }
+        if changedMode { wheel = 0; wheelLanded = false; wheelTime = 0 }
         if requested != destination {
             requested = destination
             go(destination, report: false)
@@ -208,7 +214,7 @@ final class DesktopSkyView: NSView {
                 content.level.wrappedValue = .home
             }
         }
-        if previous != active && active { takeFocus() }
+        if active && (previous != active || changedMode) { takeFocus() }
         if renderer?.art.theme != next.theme { prepare(at: scroll.position) }
         refreshClock()
         drawScene()
@@ -320,7 +326,7 @@ final class DesktopSkyView: NSView {
         clock += dt
         if zoom.moving {
             if zoom.advance(dt) { refreshClock() }
-        } else if level == .home, motion, contact == nil, selected == nil, preview == nil, arrival == nil,
+        } else if level == .home, motion, content.onBrowse == nil, contact == nil, selected == nil, preview == nil, arrival == nil,
                   scroll.fast || pointer.flatMap(closest) == nil {
             if scroll.advance(dt, theme: content.theme, in: timeline) { refreshClock() }
         }
@@ -363,7 +369,7 @@ final class DesktopSkyView: NSView {
                     let blend = CABasicAnimation(keyPath: "opacity")
                     blend.fromValue = 0
                     blend.toValue = 1
-                    blend.duration = 0.4
+                    blend.duration = ThemeArc.dissolve
                     blend.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                     next.layer.superlayer?.insertSublayer(next.layer, above: old)
                     next.layer.add(blend, forKey: "change")
@@ -427,10 +433,11 @@ final class DesktopSkyView: NSView {
         updateHeader(f)
         updateAccessibility()
         if pendingReady {
-            pendingReady = false
             Task { @MainActor [weak self, weak renderer] in
-                guard let self, self.renderer === renderer, window != nil else { return }
-                content.onReady()
+                guard let self, let renderer, pendingReady, self.renderer === renderer,
+                      content.theme == renderer.art.theme, window != nil else { return }
+                pendingReady = false
+                content.onReady(renderer.art.theme)
             }
         }
     }
@@ -466,7 +473,7 @@ final class DesktopSkyView: NSView {
     }
 
     private func updateAccessibility() {
-        guard active, settled else {
+        guard active, settled, content.onBrowse == nil else {
             if !labels.isEmpty { labels = [:]; setAccessibilityChildren([]) }
             return
         }
@@ -575,7 +582,7 @@ final class DesktopSkyView: NSView {
 
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseMoved(with event: NSEvent) {
-        guard interactive, settled, preview == nil else { return }
+        guard interactive, settled, preview == nil, content.onBrowse == nil else { return }
         let point = local(event)
         selected = nil
         pointer = point
@@ -591,6 +598,7 @@ final class DesktopSkyView: NSView {
     override func mouseDown(with event: NSEvent) {
         guard acceptsPointer, settled else { return }
         takeFocus()
+        if content.onBrowse != nil { content.onBlank(); return }
         let point = local(event)
         pressTime = clock
         shift = event.modifierFlags.contains(.shift)
@@ -609,8 +617,8 @@ final class DesktopSkyView: NSView {
         let point = local(event)
         press.move(to: point, time: event.timestamp, home: level == .home, wide: true)
         if level == .home && press.mode == .pan {
-            let length = SkyProjection(bounds.size, expanded: true).canvas.height
-            scroll.move(to: press.scroll + press.offset / max(1, length), in: timeline,
+            let viewport = SkyProjection(bounds.size, expanded: true)
+            scroll.move(to: press.scroll + viewport.travel(press.offset), in: timeline,
                         sample: motion && dt > 0 ? dt : nil)
         }
         contact = press
@@ -647,28 +655,30 @@ final class DesktopSkyView: NSView {
         let x = event.scrollingDeltaX, y = event.scrollingDeltaY
         let delta = abs(x) > abs(y) ? x : y
         let distance = delta * (event.hasPreciseScrollingDeltas ? 1 : 32)
-        if level == .home {
-            let length = SkyProjection(bounds.size, expanded: true).canvas.height
+        if level == .home, content.onBrowse == nil {
+            let viewport = SkyProjection(bounds.size, expanded: true)
             selected = nil
             scroll.stop()
-            scroll.move(to: scroll.position + distance / max(1, length), in: timeline)
+            scroll.move(to: scroll.position + viewport.travel(distance), in: timeline)
             drawScene()
         } else if event.momentumPhase.isEmpty {
-            if event.phase == .began || event.timestamp - wheelTime > 0.33 {
+            if event.phase == .began || event.timestamp - wheelTime > 0.33 ||
+                (!event.hasPreciseScrollingDeltas && event.timestamp - wheelTime > 0.09) {
                 wheel = 0
                 wheelLanded = false
             }
             wheelTime = event.timestamp
             wheel += distance
             if abs(wheel) >= (event.hasPreciseScrollingDeltas ? 44 : 24), !wheelLanded {
-                step(older: wheel > 0)
+                if let browse = content.onBrowse { browse(wheel > 0 ? -1 : 1) }
+                else { step(older: wheel > 0) }
                 wheelLanded = true
             }
         }
     }
 
     override func magnify(with event: NSEvent) {
-        guard interactive, preview == nil, arrival == nil || zoom.held else { return }
+        guard interactive, content.onBrowse == nil, preview == nil, arrival == nil || zoom.held else { return }
         if event.phase == .began || !zoom.held {
             contact = nil
             scroll.stop()
@@ -702,6 +712,16 @@ final class DesktopSkyView: NSView {
         guard interactive, event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
             super.keyDown(with: event); return
         }
+        if let browse = content.onBrowse {
+            switch event.keyCode {
+            case 36, 76, 53: content.onBlank()
+            case 123, 126: browse(-1)
+            case 124, 125: browse(1)
+            case 49: if !event.isARepeat && content.theme.isRiver { browse(0) }
+            default: super.keyDown(with: event)
+            }
+            return
+        }
         switch event.keyCode {
         case 49:
             guard !event.isARepeat, settled, level != .year, preview == nil, let current else { return }
@@ -721,8 +741,8 @@ final class DesktopSkyView: NSView {
             if preview != nil { preview = nil; refreshClock(); content.onPreview(nil) }
             else if level != .home { go(level == .year ? .month : .home) }
             else { selected = nil; drawScene() }
-        case 123, 125: step(older: true)
-        case 124, 126: step(older: false)
+        case 123, 126: step(older: true)
+        case 124, 125: step(older: false)
         default:
             switch event.charactersIgnoringModifiers {
             case "-", "_": go(level == .home ? .month : .year)

@@ -21,27 +21,36 @@ private struct BitmapKey: Hashable, Sendable {
 // A thumbnail takes ownership on appearance. There is no second pixel copy.
 @MainActor final class FirstScreenImages {
     private var images = [BitmapKey: CGImage]()
+    private(set) var unavailable = Set<UUID>()
 
     static func prepare(_ targets: [DiaryComposer.MediaTarget], in vault: MediaVault,
-                        priority: Int, pin: Bool = true) async throws -> FirstScreenImages? {
+                        priority: Int, pin: Bool = true, recorded: [Passage]? = nil) async throws -> FirstScreenImages? {
         try Task.checkCancellation()
         guard let access = vault.session.openID else { throw CancellationError() }
         if priority == 3 && pin { DiaryImages.trim(keeping: Set(targets.map(\.file.id))) }
         guard !targets.isEmpty else { return nil }
         let prepared = priority == 3 ? FirstScreenImages() : nil
-        try await withThrowingTaskGroup(of: (Int, CGImage).self) { group in
+        try await withThrowingTaskGroup(of: (Int, CGImage?).self) { group in
             for (index, item) in targets.enumerated() {
                 if let image = DiaryImages.cached(item.file, in: vault, pixels: item.pixels) {
                     prepared?.add(image, for: item.file, in: vault, pixels: item.pixels)
                     continue
                 }
                 group.addTask {
-                    (index, try await DiaryImages.load(item.file, in: vault, pixels: item.pixels, priority: priority))
+                    do {
+                        return (index, try await DiaryImages.load(item.file, in: vault, pixels: item.pixels,
+                                                                  priority: priority))
+                    } catch {
+                        guard await DiaryImages.canKeepReference(item.file, recorded: recorded, in: vault,
+                                                                  after: error) else { throw error }
+                        return (index, nil)
+                    }
                 }
             }
             for try await (index, image) in group {
                 let item = targets[index]
-                prepared?.add(image, for: item.file, in: vault, pixels: item.pixels)
+                if let image { prepared?.add(image, for: item.file, in: vault, pixels: item.pixels) }
+                else { prepared?.unavailable.insert(item.file.id) }
             }
         }
         try Task.checkCancellation()
@@ -59,7 +68,10 @@ private struct BitmapKey: Hashable, Sendable {
         return take ? images.removeValue(forKey: key) : images[key]
     }
 
-    func clear() { images.removeAll() }
+    func clear() {
+        images.removeAll()
+        unavailable.removeAll()
+    }
 }
 
 extension EnvironmentValues {
@@ -526,7 +538,7 @@ struct DiaryThumbnail: View {
                     .aspectRatio(contentMode: .fit)
                     .colorMultiply(drawing ? WritingInk.strokes : .white)
                     .clipShape(outline)
-            } else if failed {
+            } else if failed || (available && firstScreen?.unavailable.contains(file.id) == true) {
                 Label("图片不可用", systemImage: "photo.badge.exclamationmark")
                     .font(.footnote).foregroundStyle(.secondary)
             } else {

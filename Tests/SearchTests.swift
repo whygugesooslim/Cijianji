@@ -270,6 +270,42 @@ final class SearchTests: XCTestCase {
         do { _ = try await cancelled.value; XCTFail() } catch is CancellationError {}
     }
 
+    func testLongMixedSearchKeepsOriginalCharacterRangesAndCancels() async throws {
+        let db = try JournalDatabase(folder: Sample.root(), memoryOnly: true)
+        let day = Day(Sample.midday, zone: .gmt)
+        let ascii = String(repeating: "a", count: 2_000) + "b"
+        let mixed = String(repeating: "啊", count: 1_000) + "，的"
+        let text = String(repeating: "A", count: 8_192) + String(repeating: "啊", count: 4_000)
+        try db.put(JournalEntry(day: day, passages: [Sample.note(text)]))
+        let plan = JournalQuery(ascii).statement(media: .all, dates: nil, missing: "0")
+        XCTAssertEqual(try db.query(plan.sql, parameters: plan.values), 0)
+        XCTAssertEqual(try db.matches("-b" + String(repeating: "a", count: 2_000)).map(\.id), [day])
+        for input in [ascii, mixed] {
+            XCTAssertTrue(try db.matches(input).isEmpty)
+            XCTAssertEqual(try db.matches("-" + input).map(\.id), [day])
+            let word = JournalQuery.Word(input, exact: true)
+            let end = text + input.uppercased()
+            for simple in [true, false] {
+                let range = try XCTUnwrap(word.range(in: end, simple: simple))
+                XCTAssertEqual(end[range], input.uppercased()[...])
+                let cancelled = Task.detached {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return try word.range(in: text, simple: simple)
+                }
+                do { _ = try await cancelled.value; XCTFail("取消后仍返回结果") } catch is CancellationError {}
+            }
+        }
+        let term = String(repeating: "CAFÉ京☀12ß👨‍👩‍👧", count: 3) + "\r\nＡＢＣ，𠀀甲"
+        let field = String(repeating: "Cafe\u{301}京\u{FE00}☀️1️⃣2SS👨‍👩‍👧", count: 3) + "\r\nａｂｃ，𠀀甲"
+        for draft in [true, false] {
+            try db.put(JournalEntry(day: day, passages: [Sample.note("在这🪶" + field + "！")]), draft: draft)
+            let hit = try XCTUnwrap(db.matches("“\(term)”").first)
+            let expected = field.replacingOccurrences(of: "\r\n", with: " ")
+            XCTAssertTrue(marked(hit).utf8.elementsEqual(expected.utf8))
+            XCTAssertTrue(try db.matches("-“\(term)”").isEmpty)
+        }
+    }
+
     func testBlockedProximityAgreesWithScalarScanAcrossWindows() throws {
         var seed: UInt64 = 7129
         func roll(_ stop: Int) -> Int {

@@ -196,9 +196,9 @@ actor SyncKeychain: SyncSecrets {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "Diary") + ".folder-sync.v1"
         ]
-        // The isolated Mac trial uses ad-hoc signing without an access group.
-        // Select the local login keychain up front, never on a read failure.
-        #if !DIARY_MAC_TRIAL
+        // Mac builds without a provisioned access group select the login
+        // keychain at build time. Never switch stores on a read failure.
+        #if !os(macOS) || !DIARY_MAC_LOCAL_KEYCHAIN
         request[kSecUseDataProtectionKeychain as String] = true
         #endif
         request[kSecAttrAccount as String] = folderID
@@ -244,7 +244,7 @@ actor SyncKeychain: SyncSecrets {
     private func save(_ bytes: Data, for folderID: String) throws {
         let request = query(folderID)
         var values: [String: Any] = [kSecValueData as String: bytes]
-        #if !DIARY_MAC_TRIAL
+        #if !os(macOS) || !DIARY_MAC_LOCAL_KEYCHAIN
         values[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         #endif
         let result = SecItemUpdate(request as CFDictionary, values as CFDictionary)

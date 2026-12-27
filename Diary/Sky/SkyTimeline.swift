@@ -89,7 +89,7 @@ enum SkyLevel: Int {
     func timeline(_ days: [Day], hours: [Day: Int]?) -> SkyTimeline {
         if let last, days == last.days && hours == last.hours { return last.timeline }
         clear()
-        let timeline = SkyTimeline(days: days, cloudHours: hours)
+        let timeline = SkyTimeline(days: days, cloudHours: hours, largeScreen: SkyPlatform.largeScreen)
         last = (days, hours, timeline)
         return timeline
     }
@@ -194,6 +194,9 @@ struct SkyTimeline {
     static let monthMarks = ["壹", "貳", "參", "肆", "伍", "陸", "柒", "捌", "玖", "拾", "拾壹", "拾貳"]
     static let dayNames = (1...31).map(String.init)
     static let horizon: CGFloat = 0.56
+    // Keep today below centre and the first cloud still as a new diary
+    // acquires its first entry. Earlier dates extend towards the top.
+    static let wideHorizon: CGFloat = 0.60
     private static let spacing: [CGFloat] = [0.152, 0.183, 0.148, 0.201, 0.159, 0.172, 0.193, 0.143]
     let entries: [Entry]
     let periods: [Int]
@@ -201,12 +204,13 @@ struct SkyTimeline {
     let byMonth: [Int: [Int]]
     let byYear: [Int: [Int]]
     private let seed: UInt64
+    private let clouds: DaylightMap
 
     // Keep a diary's civil date stable across time zones.
-    init(days: [Day], cloudHours: [Day: Int]? = nil, seed: UInt64 = SkyIdentity.local) {
+    init(days: [Day], cloudHours: [Day: Int]? = nil, seed: UInt64 = SkyIdentity.local, largeScreen: Bool = false) {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt
-        self.init(days, instants: nil, calendar: calendar, cloudHours: cloudHours, seed: seed)
+        self.init(days, instants: nil, calendar: calendar, cloudHours: cloudHours, seed: seed, largeScreen: largeScreen)
     }
 
     init(_ dates: [Date], calendar: Calendar = Calendar(identifier: .gregorian),
@@ -225,7 +229,8 @@ struct SkyTimeline {
         return before + priorDays[day.month - 1] + day.number + (leap && day.month > 2 ? 1 : 0)
     }
 
-    private init(_ days: [Day], instants: [Date]?, calendar: Calendar, cloudHours: [Day: Int]?, seed: UInt64) {
+    private init(_ days: [Day], instants: [Date]?, calendar: Calendar, cloudHours: [Day: Int]?,
+                 seed: UInt64, largeScreen: Bool = false) {
         self.seed = seed
         var records: [Entry] = []
         records.reserveCapacity(days.count)
@@ -235,7 +240,7 @@ struct SkyTimeline {
         // rounding change at a half-row can shift the brightest ridge sideways.
         var altitude: CGFloat = 0
         var opening = DaylightMap.first
-        let sky = cloudHours == nil ? nil : DaylightMap(.cloudDream, seed: seed)
+        clouds = DaylightMap(.cloudDream, seed: seed, largeScreen: largeScreen)
         var previous = 0
         for i in days.indices.reversed() {
             let day = days[i], instant = instants?[i]
@@ -249,10 +254,10 @@ struct SkyTimeline {
                     gap = calendar.dateComponents([.day], from: prior.date, to: date).day ?? 1
                 }
                 guard gap > 0 else { continue }
-                if let sky {
+                if cloudHours != nil {
                     // Skip one opening after a gap of at least three days.
                     opening += gap >= 3 ? 2 : 1
-                    altitude = sky.opening(opening).y - Self.horizon
+                    altitude = clouds.opening(opening).y - Self.horizon
                 } else {
                     let extra = min(0.125, log2(CGFloat(gap)) * 0.037)
                     altitude += Self.spacing[(records.count - 1) % Self.spacing.count] + extra
@@ -260,11 +265,11 @@ struct SkyTimeline {
             }
             previous = number
             var entry = Entry(civil: day, instant: instant, altitude: altitude)
-            if let cloudHours, let sky {
+            if let cloudHours {
                 entry.opening = opening
                 let hour = cloudHours[day]
                 entry.cloudTone = hour.map(CloudOpening.Tone.init)
-                    ?? CloudOpening.all[sky.bank(opening / 5).slot(opening % 5)].tone
+                    ?? CloudOpening.all[clouds.bank(opening / 5).slot(opening % 5)].tone
             }
             records.append(entry)
         }
@@ -296,7 +301,7 @@ struct SkyTimeline {
     mutating func frameFirstLight(_ enabled: Bool, centered: Bool = true, keeping old: SkyTimeline? = nil,
                                   from before: CGFloat = 0, to after: CGFloat = 0, worldScroll: CGFloat = 0) {
         // Phones keep their seven positions. The wider projection frames its central axis.
-        baseline = enabled && centered ? 0.5 : Self.horizon
+        baseline = enabled && centered ? Self.wideHorizon : Self.horizon
         guard enabled else { openingAltitude = nil; return }
         // A selector may already be showing a patch far from the first screen.
         guard let old, let anchor = old.openingAltitude else {
@@ -336,7 +341,7 @@ struct SkyTimeline {
     // The same seed positions both visible lights and dates entering during a pinch.
     func suggested(_ index: Int, theme: SkyTheme) -> CGPoint {
         let slot = rank(index)
-        var x = Self.pointX(theme == .cloudDream ? entries[index].opening : slot, theme: theme, seed: seed)
+        var x = pointX(theme == .cloudDream ? entries[index].opening : slot, theme: theme)
         if theme == .fragments {
             let detail = SkyIdentity.mix(seed &+ UInt64(slot))
             x += (CGFloat(detail & 1023) / 1023 - 0.5) * 0.098
@@ -443,13 +448,13 @@ struct SkyTimeline {
         return CGPoint(x: x, y: y)
     }
 
-    private static func pointX(_ index: Int, theme: SkyTheme, seed: UInt64) -> CGFloat {
+    private func pointX(_ index: Int, theme: SkyTheme) -> CGFloat {
         let points: [CGFloat]
         switch theme {
         case .nebula: points = [0.688,0.30,0.704,0.482,0.23,0.654,0.323,0.496,0.722,0.34,0.55,0.278]
         case .galaxy: points = [0.286,0.727,0.256,0.573,0.319,0.653,0.447,0.273,0.676,0.52,0.335,0.68]
         case .whiteNebula: points = [0.237,0.564,0.787,0.294,0.593,0.151,0.677,0.324,0.682,0.51,0.764]
-        case .cloudDream: return DaylightMap(theme, seed: seed).opening(index).x
+        case .cloudDream: return clouds.opening(index).x
         case .glass, .mist: points = [0.301,0.702,0.386,0.698,0.518,0.208,0.669,0.354,0.737,0.491,0.732]
         case .fragments: points = [0.549,0.27,0.707,0.451,0.246,0.636,0.303,0.712,0.476,0.258,0.673,0.39]
         }

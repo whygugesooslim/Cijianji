@@ -7,7 +7,11 @@ struct WritingReview: Identifiable, Sendable {
     var id: Day { day }
     let local: JournalEntry?
     var incoming: [JournalEntry] { items.map(\.snapshot.entry) }
-    let canKeepAll: Bool
+    fileprivate let disputed: Set<UUID>
+    var canKeepAll: Bool { !disputed.isEmpty }
+    func includesDeletion(in entry: JournalEntry) -> Bool {
+        !disputed.isDisjoint(with: entry.removals.keys)
+    }
     fileprivate let items: [SyncIncoming]
     fileprivate let plan: SyncAgreement
     fileprivate let access: UUID
@@ -38,20 +42,18 @@ extension JournalStore {
         let items = try db.snapshots(day, cipher: cipher)
         guard !items.isEmpty else { return nil }
         let local = try db.entry(day)
-        var allowed = false
+        var disputed = Set<UUID>()
         do {
-            let result = try combine(local, items, joining: plan.joiningDrafts?.contains(day) == true)
-            let decision = try FolderHistory.read(day, from: db)
-                .merging(local, with: items, result: result, owner: plan.objectID(for: day), db: db, keeping: true)
+            let decision = try combine(local, items, plan: plan, keeping: true)
             guard !decision.branches.isEmpty else { return nil }
-            allowed = true
+            disputed = Set(decision.branches.keys)
         } catch FolderFailure.sealConflict, FolderFailure.writingConflict {
             // Seals and ambiguous source identities can be reviewed but never rewritten here.
         }
         guard try db.externalVersion == external, media.session.openID == access else {
             throw FolderFailure.reviewChanged
         }
-        return WritingReview(day: day, local: local, canKeepAll: allowed, items: items, plan: plan,
+        return WritingReview(day: day, local: local, disputed: disputed, items: items, plan: plan,
                              access: access, connection: ObjectIdentifier(db), version: db.contentVersion, external: external)
     }
 
@@ -81,12 +83,9 @@ extension JournalStore {
         let day = review.day
         let items = try db.snapshots(day, cipher: cipher)
         guard items == review.items, try db.entry(day) == review.local else { throw FolderFailure.reviewChanged }
-        let merged = try combine(review.local, items, joining: false)
-        let owner = review.plan.objectID(for: day)
-        let decision = try FolderHistory.read(day, from: db)
-            .merging(review.local, with: items, result: merged, owner: owner, db: db, keeping: true)
-        guard !decision.branches.isEmpty else { throw FolderFailure.reviewChanged }
-        let resolved = try PreservedWriting(merged, branches: decision.branches, review: review)
+        let decision = try combine(review.local, items, plan: review.plan, keeping: true)
+        guard review.disputed == Set(decision.branches.keys) else { throw FolderFailure.reviewChanged }
+        let resolved = try PreservedWriting(decision)
         let pages = try db.knownPages()
         try await remote.verify(cipher)
         guard try await remote.inventory().completePages == pages else { throw FolderFailure.reviewChanged }
@@ -140,17 +139,15 @@ private struct PreservedWriting: Sendable {
     let entry: JournalEntry
     private(set) var copies = [UUID: MediaFile]()
 
-    init(_ merged: JournalEntry, branches: [UUID: [Data: Passage]], review: WritingReview) throws {
-        let sources = review.incoming + [review.local].compactMap { $0 }
-        guard sources.allSatisfy({ $0.manualSeal == nil && $0.late.isEmpty }) else {
-            throw FolderFailure.sealConflict(merged.day)
-        }
+    init(_ decision: JournalStore.IncomingDay) throws {
+        let merged = decision.merged
+        let sources = decision.items.map(\.snapshot.entry) + [decision.local].compactMap { $0 }
         // Advance only the logical receipt for each confirmed choice. The physical
         // writing dates, original timezone, edits and unaffected tombstones stay intact.
         var decisions = JournalEntry(day: merged.day)
         var prior = JournalEntry(day: merged.day)
         var extras = [(Data, Passage)]()
-        for (id, values) in branches {
+        for (id, values) in decision.branches {
             let ordered = values.sorted {
                 if $0.value.revision != $1.value.revision { return $0.value.revision > $1.value.revision }
                 return $0.key.lexicographicallyPrecedes($1.key)
@@ -158,7 +155,7 @@ private struct PreservedWriting: Sendable {
             guard let winner = ordered.first else { throw JournalFailure.invalid }
             decisions.passages.append(winner.value)
             for source in sources {
-                let edit = source.passages.first { $0.id == id }?.revision
+                let edit = source.late.first { $0.id == id }?.revision ?? source.passages.first { $0.id == id }?.revision
                 let stamps = [edit, source.restored?[id], source.removals[id]].compactMap { $0 }
                 if let latest = stamps.max() { prior.removals[id] = max(prior.removals[id] ?? .distantPast, latest) }
             }
@@ -166,8 +163,11 @@ private struct PreservedWriting: Sendable {
         }
         decisions.reinstating(over: prior, at: .distantPast)
         var result = merged.merging(decisions)
-        guard decisions.passages.allSatisfy(result.passages.contains) else { throw JournalFailure.invalid }
+        guard decisions.passages.allSatisfy({ result.passages.contains($0) || result.late.contains($0) }) else {
+            throw FolderFailure.sealConflict(merged.day)
+        }
         var used = Set(result.media.map(\.id))
+        var additions = [Passage]()
         for (signature, source) in extras.sorted(by: { $0.0.lexicographicallyPrecedes($1.0) }) {
             // Peers can confirm the same two versions independently. Give the
             // extra passage and its repeated IDs the same identity on both.
@@ -188,10 +188,11 @@ private struct PreservedWriting: Sendable {
                     copies[replacement] = file
                 }
             }
-            result.passages.append(extra)
+            additions.append(extra)
         }
-        result.passages.sort(by: Passage.chronological)
+        result.appendUnsealed(additions)
         try result.validate()
+        guard result.preservesSeals(from: sources) else { throw FolderFailure.sealConflict(merged.day) }
         entry = result
     }
 

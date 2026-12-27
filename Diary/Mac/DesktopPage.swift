@@ -60,7 +60,6 @@ struct DesktopPage: View {
     let role: Role
     let active: Bool
     var hit: DesktopSearchPreview?
-    @State private var alternate = false
     @State private var palette = false
     @State private var expanded: UUID?
     @State private var changing: Passage?
@@ -70,7 +69,8 @@ struct DesktopPage: View {
     private var writing: Bool { role == .primary && book.editing }
     private var secondary: Bool {
         if let hit { return hit.late }
-        return !writing && !entry.late.isEmpty && (entry.passages.isEmpty || (role == .primary ? book.late : alternate))
+        let selected = right ? book.late : (role == .reference && book.referenceLate)
+        return !writing && !entry.late.isEmpty && (entry.passages.isEmpty || selected)
     }
     private var parts: [Passage] {
         if let hit { return [hit.passage] }
@@ -110,14 +110,14 @@ struct DesktopPage: View {
                         if right, book.desk == nil, !writing, let origin = book.anniversary {
                             ScrollView(.horizontal) {
                                 HStack(spacing: 18) {
-                                    ForEach(book.years, id: \.self) { day in
+                                    ForEach(book.readingDays, id: \.self) { day in
                                         Button(String(day.year)) { book.read(day, in: store, anniversary: origin) }
                                             .foregroundStyle(day == entry.day ? WritingInk.gold : WritingInk.mist)
                                             .disabled(day == entry.day)
                                     }
                                 }.font(.custom("Georgia", size: 16)).buttonStyle(.plain)
                             }
-                            .scrollIndicators(.hidden).defaultScrollAnchor(.center, for: .alignment)
+                            .defaultScrollAnchor(.center, for: .alignment)
                             .frame(width: measure.text).padding(.vertical, 20)
                         }
                         if writing {
@@ -131,7 +131,7 @@ struct DesktopPage: View {
                     .padding(.bottom, 78)
                     .scrollTargetLayout()
                 }
-                .scrollIndicators(.hidden)
+                .scrollIndicators(.never)
                 .id(entry.day.description + (secondary ? "-late" : ""))
                 .onChange(of: book.focusBlock, initial: true) { _, id in
                     if writing, let id { reader.scrollTo(id, anchor: .center) }
@@ -211,7 +211,7 @@ struct DesktopPage: View {
             } else if role != .preview {
                 if !entry.late.isEmpty && !entry.passages.isEmpty {
                     symbol(secondary ? "book" : "clock.arrow.circlepath", secondary ? "回看原文" : entry.additionalTitle) {
-                        if right { book.late.toggle() } else { alternate.toggle() }
+                        if right { book.late.toggle() } else { book.referenceLate.toggle() }
                     }
                 }
                 if right {

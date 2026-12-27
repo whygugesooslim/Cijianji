@@ -3,7 +3,7 @@
   <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">
     <PreActions>
       <ExecutionAction ActionType="Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.ShellScriptAction">
-        <ActionContent title="准备桌面图标" scriptText="set -eu&#10;cd &quot;$SRCROOT&quot;&#10;/usr/bin/python3 -I -B Tools/mac_icon.py&#10;">
+        <ActionContent title="准备桌面图标与选景缩图" scriptText="set -eu&#10;cd &quot;$SRCROOT&quot;&#10;/usr/bin/python3 -I -B Tools/mac_icon.py&#10;/usr/bin/env -i HOME=&quot;$HOME&quot; USER=&quot;${USER:-}&quot; TMPDIR=&quot;${TMPDIR:-/tmp}&quot; PATH=/usr/bin:/bin:/usr/sbin:/sbin DEVELOPER_DIR=&quot;${DEVELOPER_DIR:-$(/usr/bin/xcode-select -p)}&quot; /bin/sh Tools/Scenery/bake.sh tiles&#10;">
           <EnvironmentBuildable>
             <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="DA7A00000000000000000014" BuildableName="DiaryMac.app" BlueprintName="DiaryMac" ReferencedContainer="container:Diary.xcodeproj"/>
           </EnvironmentBuildable>

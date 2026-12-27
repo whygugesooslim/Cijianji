@@ -200,8 +200,9 @@ private struct DesktopThumbnail: View {
                         Image(decorative: image, scale: 1).resizable()
                             .colorMultiply(drawing ? WritingInk.strokes : .white)
                             .clipShape(RoundedRectangle(cornerRadius: drawing ? 0 : 10, style: .continuous))
-                    } else if failed {
-                        Image(systemName: "photo").foregroundStyle(WritingInk.moon.opacity(0.45))
+                    } else if failed || firstScreen?.unavailable.contains(file.id) == true {
+                        Label("图片不可用", systemImage: "photo.badge.exclamationmark")
+                            .font(.footnote).foregroundStyle(WritingInk.moon)
                     } else {
                         RoundedRectangle(cornerRadius: 12).fill(WritingInk.gold.opacity(0.035))
                     }

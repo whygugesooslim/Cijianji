@@ -28,13 +28,7 @@ struct RecordingDraft: Sendable {
             guard !entry.media.contains(where: { $0.id == file.id }) else { return false }
             let part = Passage(id: passage, beganAt: began, modifiedAt: began, offsetSeconds: offset,
                                blocks: [DiaryBlock(kind: .audio, assets: [file])])
-            if entry.sealedAt == nil {
-                entry.passages.append(part)
-                entry.passages.sort(by: Passage.chronological)
-            } else {
-                entry.late.append(part)
-                entry.late.sort(by: Passage.chronological)
-            }
+            entry.appendUnsealed([part])
             try entry.validate()
             return true
         }

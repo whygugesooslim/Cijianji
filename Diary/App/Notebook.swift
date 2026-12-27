@@ -15,6 +15,8 @@ final class Notebook {
     let sync: FolderSync
     let windowID: UUID
     @ObservationIgnored private weak var windows: LibraryWindows?
+    @ObservationIgnored weak var bodyCursor: InkCursor?
+    @ObservationIgnored weak var captionCursor: InkCursor?
     @ObservationIgnored private var readerUpdate: Task<Void, Never>?
     @ObservationIgnored private var refreshing = false
     let skyHistory = SkyHistory()
@@ -52,6 +54,7 @@ final class Notebook {
     var showingLate = false
     struct NoticeAction {
         let title: String
+        var dismissTitle = "取消"
         let run: @MainActor (Notebook) -> Void
     }
     var notice: String? { didSet { noticeAction = nil } }
@@ -212,7 +215,8 @@ final class Notebook {
         let targets = DiaryComposer.mediaTargets(in: reference.passages, width: size.width,
                                                  viewportHeight: size.height, scale: displayScale,
                                                  yRange: 0...size.height)
-        let images = try? await FirstScreenImages.prepare(targets, in: store.media, priority: 3, pin: false)
+        let images = try? await FirstScreenImages.prepare(targets, in: store.media, priority: 3, pin: false,
+                                                          recorded: reference.passages)
         guard !Task.isCancelled, store.media.session.openID == access, self.reference?.day == reference.day,
               size == viewport, revision == libraryRevision else { return }
         referenceImages = images
@@ -269,7 +273,8 @@ final class Notebook {
             if let fresh, fresh != page {
                 let late = fresh.passages.isEmpty || (showingLate && !fresh.late.isEmpty)
                 let onlyText = textReading != nil
-                let prepared = onlyText ? nil : try await preheatFirstScreen(fresh, late: late)
+                let prepared = onlyText ? nil : try await preheatFirstScreen(fresh, late: late,
+                                                                              recorded: late ? fresh.late : fresh.passages)
                 guard current(), page?.day == day, !writing else { return }
                 // A same-day selection may already have mounted the fresh
                 // entry with its own original/late sheet and bitmaps.
@@ -340,13 +345,13 @@ final class Notebook {
     }
 
     func reportReadFailure(_ error: Error, day: Day, late: Bool = false, containing passage: UUID? = nil,
-                           origin: SkyBookmark? = nil, revisit: Revisit? = nil,
+                           origin: SkyBookmark? = nil, revisit: Revisit? = nil, partial: Bool = false,
                            completion: @escaping @MainActor () -> Void = {}) {
         guard case JournalFailure.unavailableMedia = error, !writing, !returning,
               let access = store.media.session.openID else { notice = error.localizedDescription; return }
         let generation = libraryRevision, previous = page?.day
-        notice = "\(day) 的图片未能载入。可以先读正文和图注，稍后重新打开再看原件。"
-        noticeAction = NoticeAction(title: "只读文字") { book in
+        notice = DiaryImages.readNotice(day, partial: partial)
+        noticeAction = NoticeAction(title: "只读文字", dismissTitle: partial ? "继续阅读" : "取消") { book in
             guard !book.writing, !book.returning, !book.busy, book.page?.day == previous,
                   book.libraryRevision == generation, book.store.media.session.openID == access else { return }
             book.requestRead(day, late: late, containing: passage, origin: origin, revisit: revisit,
@@ -449,8 +454,9 @@ final class Notebook {
                 : layout(for: entry, late: useLate)
             let prepared: FirstScreenImages?
             do {
+                let retry = textReading != nil && page?.day == day && useLate == showingLate
                 prepared = try await FirstScreenImages.prepare(layout.targets, in: store.media, priority: 3,
-                                                                pin: activeTurn == nil)
+                                                                pin: activeTurn == nil, recorded: retry ? nil : layout.grouped)
             } catch is CancellationError { throw CancellationError() }
             catch {
                 try checkRequest()
@@ -497,6 +503,10 @@ final class Notebook {
         display(entry, grouped: reading.late || reading.textOnly ? nil : reading.layout.grouped)
         if reading.textOnly { textReading = reading.layout.grouped }
         showingLate = reading.late
+        if reading.images?.unavailable.isEmpty == false {
+            reportReadFailure(JournalFailure.unavailableMedia, day: entry.day, late: reading.late,
+                              revisit: revisit, partial: true)
+        }
         scheduleNeighborPreload(around: entry.day)
     }
 
@@ -619,7 +629,7 @@ final class Notebook {
     }
 
     private func preheatFirstScreen(_ entry: JournalEntry, late: Bool = false,
-                                    editing: Bool = false) async throws -> FirstScreenImages? {
+                                    editing: Bool = false, recorded: [Passage]? = nil) async throws -> FirstScreenImages? {
         let grouped = (late ? entry.late : entry.passages).map(\.groupingPhotos)
         guard let access = store.media.session.openID else { throw CancellationError() }
         // The editor enters at the last paragraph, reading starts at the top.
@@ -631,7 +641,7 @@ final class Notebook {
             let targets = DiaryComposer.mediaTargets(in: grouped, width: viewport.width,
                                                      viewportHeight: height, scale: displayScale, editing: editing,
                                                      yRange: editing ? nil : 0...height)
-            let images = try await FirstScreenImages.prepare(targets, in: store.media, priority: 3)
+            let images = try await FirstScreenImages.prepare(targets, in: store.media, priority: 3, recorded: recorded)
             try Task.checkCancellation()
             guard access == store.media.session.openID else { throw CancellationError() }
             if layout == (viewport, displayScale, JournalFace.current) { return images }
@@ -657,7 +667,7 @@ final class Notebook {
         let ticket = try await store.begin(day)
         do {
             await prepareReference(beside: ticket.day)
-            firstScreen = try await preheatFirstScreen(ticket.entry, editing: true)
+            firstScreen = try await preheatFirstScreen(ticket.entry, editing: true, recorded: ticket.entry.passages)
             try Task.checkCancellation()
             if let windows, windows.phases[windowID] == nil { throw CancellationError() }
         } catch {
@@ -887,6 +897,18 @@ final class Notebook {
         }
     }
 
+    // A password prompt may own focus by now. Only settle this paper's fields.
+    private func settleComposition() {
+        guard writing, !busy else { return }
+        bodyCursor?.editor?.settleComposition()
+        captionCursor?.editor?.settleComposition()
+    }
+
+    func reviewTarget(_ day: Day) -> PrivacyLock.Review {
+        settleComposition()
+        return .entry(day, passage: passages.first { !$0.isEmpty }?.id)
+    }
+
     // Commit under the cover before switching libraries. A failed final write
     // must leave the live editor in place, even when its autosave was pending.
     func commitBeforeReview() async throws {
@@ -895,6 +917,7 @@ final class Notebook {
         guard !busy, !store.media.hasActiveWrites else { throw JournalFailure.busy }
         cancelRead()
         guard let ticket = session else { return }
+        settleComposition()
         autosave?.cancel()
         let stored = try await store.save(passages, in: ticket, revision: revision + 1, mode: .finish)
         leaveEditor(afterSaving: stored)
@@ -906,14 +929,21 @@ final class Notebook {
         autosave?.cancel()
         preparingExit = true
         defer { preparingExit = false }
-        // A failed image read must leave the current editor and its live
-        // session together. Finish only when the reading layout is usable.
+        // Never replace the stored assets with their presentation placeholders.
         let now = Date(), zone = TimeZone.current
         var preview = JournalEntry(day: ticket.day, passages: passages.filter { !$0.isEmpty })
         if preview.isEmpty, !sealing, let draft = try await store.retainedDraftIfExpired(ticket, at: now, zone: zone) {
             preview = draft
         }
-        let prepared = try await preheatFirstScreen(preview)
+        guard let access = store.media.session.openID else { throw CancellationError() }
+        // The live ticket also includes originals accepted by an intervening autosave.
+        let recorded = sealing ? preview.passages : await store.session?.entry.passages
+        let prepared = try await preheatFirstScreen(preview, recorded: recorded)
+        if sealing {
+            try await DiaryImages.requireOriginals(preview.passages, failed: prepared?.unavailable.isEmpty == false,
+                                                    in: store.media)
+        }
+        guard !Task.isCancelled, store.media.session.openID == access else { throw CancellationError() }
         let entry = try await store.save(passages, in: ticket, revision: revision + 1, mode: sealing ? .seal : .finish,
                                          at: now, zone: zone)
         entryCache[entry.day] = entry
@@ -937,7 +967,7 @@ final class Notebook {
         let destination = try await store.entry(target) ?? JournalEntry(day: target)
         guard destination.editable(in: WritingWindow()) else { throw JournalFailure.sealed }
         await prepareReference(beside: target)
-        let prepared = try await preheatFirstScreen(destination, editing: true)
+        let prepared = try await preheatFirstScreen(destination, editing: true, recorded: destination.passages)
         autosave?.cancel()
         let change = try await store.changeDay(to: destination, from: current, parts: passages, revision: revision + 1)
         leaveEditor(afterSaving: change.previous, continuing: true)
@@ -981,7 +1011,11 @@ final class Notebook {
     }
 
     private func leaveEditor(afterSaving entry: JournalEntry? = nil, continuing: Bool = false) {
-        if !continuing { windows?.release(self) }
+        if !continuing {
+            bodyCursor = nil
+            captionCursor = nil
+            windows?.release(self)
+        }
         windows?.changed(by: self, entry: entry)
         confirmRecordings(through: revision)
         if let entry, !hasContent && !entry.isEmpty {
@@ -1032,6 +1066,7 @@ final class Notebook {
     }
 
     func endEditing() {
+        settleComposition()
         if SkyPlatform.largeScreen { windows?.endEditing(in: self) }
         else { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
     }

@@ -50,15 +50,17 @@ struct SkyTexture: Sendable {
     let image: CGImage
     private let pixels: Data
     private let span: Int
+    private let aspect: CGFloat
     let firstRow: Int
     let daylight: Daylight?
     let gpu: DaylightBuffer?
     var cost: Int { (gpu?.cost ?? pixels.count) + (daylight?.cost ?? 0) }
 
-    init?(width: Int, height: Int, span: Int? = nil, firstRow: Int = 0,
+    init?(width: Int, height: Int, span: Int? = nil, firstRow: Int = 0, aspect: CGFloat = SkyCanvas.aspect,
           daylight: Daylight? = nil, gpu: DaylightBuffer? = nil, dust: DustBuffers? = nil,
           paint: (UnsafeMutablePointer<UInt8>) -> Void) {
         self.span = span ?? width
+        self.aspect = aspect
         self.firstRow = firstRow
         self.daylight = daylight
         self.gpu = gpu
@@ -77,18 +79,21 @@ struct SkyTexture: Sendable {
             paint(storage.bindMemory(to: UInt8.self, capacity: count))
             bytes = NSData(bytesNoCopy: storage, length: count, freeWhenDone: true)
         }
+        // In the landscape cloud strip the fourth byte describes the fold.
+        // Keep it for Metal and CPU tracing. The visible painting is opaque.
+        let alpha: CGImageAlphaInfo = daylight?.hasCloudEdges == true ? .noneSkipLast : .premultipliedLast
         guard let provider = CGDataProvider(data: bytes),
               let space = CGColorSpace(name: CGColorSpace.sRGB),
               let result = CGImage(width: width, height: height,
                                    bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-                                   space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                   space: space, bitmapInfo: CGBitmapInfo(rawValue: alpha.rawValue),
                                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         else { return nil }
         pixels = Data(referencing: bytes)
         image = result
     }
 
-    var density: CGFloat { CGFloat(span) * SkyCanvas.aspect }
+    var density: CGFloat { CGFloat(span) * aspect }
     var start: CGFloat { CGFloat(firstRow) / density }
     var length: CGFloat { CGFloat(image.height) / density }
     var center: CGFloat { 0.5 - start - length * 0.5 }
@@ -106,32 +111,47 @@ struct SkyTexture: Sendable {
         #else
         let daytime = 480
         #endif
-        let wideLight = largeScreen && theme == .whiteNebula
-        let span = wideLight ? 1680 : theme.isDaylight ? daytime : theme == .fragments ? 630 : 680
-        let old = old?.span == span ? old : nil
+        let span: Int
+        if largeScreen {
+            // Spend the pixels on the visible width, instead of decoding a
+            // phone-length strip and turning it sideways in a landscape window.
+            span = switch theme {
+            case .whiteNebula: 1680
+            case .mist, .glass: 900
+            case .cloudDream: 1050
+            case .fragments: 1152
+            case .galaxy: 1440
+            case .nebula: 1320
+            }
+        } else {
+            span = theme.isDaylight ? daytime : theme == .fragments ? 630 : 680
+        }
+        let aspect = largeScreen ? SkyCanvas.wideAspect : SkyCanvas.aspect
+        let old = old?.span == span && old?.aspect == aspect ? old : nil
         let width = SkyCanvas.width(for: span)
-        let density = CGFloat(span) * SkyCanvas.aspect
+        let density = CGFloat(span) * aspect
         let height = Int((2 * density).rounded())
         let top = Int((density * (0.5 - position) - CGFloat(height) / 2).rounded())
         let daylight: Daylight?
         if theme.isDaylight {
-            guard let source = old?.daylight ?? Daylight(theme, seed: seed) else { return nil }
+            guard let source = old?.daylight ?? Daylight(theme, seed: seed, largeScreen: largeScreen) else { return nil }
             daylight = source
         } else { daylight = nil }
         if let old, old.firstRow == top { return old }
         let gpu = theme.isRiver || theme == .cloudDream ? DaylightBuffer(width, height) : nil
         var success = true
-        let window = SkyTexture(width: width, height: height, span: span, firstRow: top,
+        let window = SkyTexture(width: width, height: height, span: span, firstRow: top, aspect: aspect,
                                 daylight: daylight, gpu: gpu) { raw in
             func paint(_ begin: Int, _ end: Int) {
                 guard success, end > begin else { return }
                 let start = raw.advanced(by: (begin - top) * width * 4)
                 if let daylight {
-                    success = daylight.paint(start, rows: begin..<end, width: width, density: density, progress: progress)
+                    success = daylight.paint(start, rows: begin..<end, width: width, density: density,
+                                             aspect: aspect, progress: progress)
                     return
                 }
                 success = sky_paint_strip(start, Int32(width), Int32(end - begin), Int32(span),
-                                          theme.plate, seed, Int64(begin)) {
+                                          theme.plate, seed, Int64(begin), largeScreen ? 1 : 0) {
                     progress?.isCancelled == true ? 1 : 0
                 } != 0
             }
@@ -158,21 +178,24 @@ struct SkyTexture: Sendable {
     func landing(_ preferred: CGPoint, theme: SkyTheme, freedom: ClosedRange<CGFloat>) -> CGPoint {
         guard theme != .fragments, theme != .cloudDream else { return preferred }
         let row = Int((preferred.y * density).rounded()) - firstRow
+        // The two site samplers measure vertical freedom in portrait units.
+        let units = aspect / SkyCanvas.aspect
+        let low = Float(freedom.lowerBound * units), high = Float(freedom.upperBound * units)
         if theme.isDaylight {
             guard row >= 80 && row < image.height - 80 else { return preferred }
             let site = pixels.withUnsafeBytes { raw in
                 sky_sunlit_site(raw.bindMemory(to: UInt8.self).baseAddress, Int32(image.width), Int32(image.height),
                                 Int32(span), Int32(row), Float(preferred.x),
-                                Float(freedom.lowerBound), Float(freedom.upperBound), theme == .whiteNebula ? 1 : 0)
+                                low, high, theme == .whiteNebula ? 1 : 0)
             }
-            return CGPoint(x: CGFloat(site.x), y: preferred.y + CGFloat(site.offset))
+            return CGPoint(x: CGFloat(site.x), y: preferred.y + CGFloat(site.offset) / units)
         }
         let match = pixels.withUnsafeBytes { data in
             sky_landing(data.bindMemory(to: UInt8.self).baseAddress, Int32(image.width), Int32(image.height),
                         Int32(span), theme.plate, Int32(clamping: row), Float(preferred.x),
-                        Float(freedom.lowerBound), Float(freedom.upperBound))
+                        low, high)
         }
-        return CGPoint(x: CGFloat(match.x), y: preferred.y + CGFloat(match.offset))
+        return CGPoint(x: CGFloat(match.x), y: preferred.y + CGFloat(match.offset) / units)
     }
 
     /// Only visible days need a rim. Use their actual silhouette and cloud ridges.
@@ -212,13 +235,13 @@ struct SkyTexture: Sendable {
     }
 
     func glowMask(position: CGPoint, angle: CGFloat, seed: Int) -> CGImage? {
-        let side = 208
+        let side = aspect == SkyCanvas.wideAspect ? 512 : 208
         let v = position.y * density - CGFloat(firstRow)
         return SkyTexture(width: side, height: side) { raw in
             pixels.withUnsafeBytes { buffer in
                 sky_paint_trace(raw, Int32(side), buffer.bindMemory(to: UInt8.self).baseAddress,
                                 Int32(image.width), Int32(image.height), Int32(span), Float(position.x), Float(v),
-                                Float(angle), UInt32(truncatingIfNeeded: seed))
+                                Float(angle), UInt32(truncatingIfNeeded: seed), daylight?.hasCloudEdges == true ? 1 : 0)
             }
         }?.image
     }
@@ -262,7 +285,7 @@ final class SkyArt: Sendable {
     init?(theme: SkyTheme, seed: UInt64 = SkyIdentity.local, at position: CGFloat = 0,
           progress: Progress? = nil, sharing source: SkyArt? = nil, largeScreen: Bool = false) {
         let sharedRiver = theme.isRiver && source?.theme.isRiver == true
-        let sameMaterial = theme != .whiteNebula || source?.largeScreen == largeScreen
+        let sameMaterial = source?.largeScreen == largeScreen
         let prior = source?.seed == seed && sameMaterial && (source?.theme == theme || sharedRiver) ? source : nil
         guard !Task.isCancelled, progress?.isCancelled != true,
               let field = SkyTexture.window(theme, seed: seed, at: position,
@@ -272,8 +295,9 @@ final class SkyArt: Sendable {
         self.theme = theme
         self.field = field
         self.largeScreen = largeScreen
-        twilight = theme == .cloudDream && field.gpu != nil ? (prior?.twilight ?? CloudLight()) : nil
-        water = theme.isRiver && field.gpu != nil ? (prior?.water ?? (try? WaterLight())) : nil
+        twilight = theme == .cloudDream && field.gpu != nil
+            ? (prior?.twilight ?? CloudLight(largeScreen: largeScreen)) : nil
+        water = theme.isRiver && field.gpu != nil ? (prior?.water ?? (try? WaterLight(largeScreen: largeScreen))) : nil
 
         func stamps(_ stamp: SkyStamp, count: Int, side: Int) -> [CGImage] {
             (0..<count).compactMap { i in
@@ -497,7 +521,6 @@ struct SkyBackdrop: View {
                     Image(decorative: texture.image, scale: 1)
                         .resizable()
                         .frame(width: projection.canvas.width * SkyArt.coverage, height: height)
-                        .rotationEffect(.radians(-projection.angle))
                         .offset(x: delta.x, y: (size.height - height) * 0.5 + delta.y)
                         .opacity(source.theme.isDaylight == theme.isDaylight ? 1 : 0.5)
                         .id(source.theme)

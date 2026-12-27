@@ -198,7 +198,8 @@ final class JournalDatabase {
     }
 
     private var failure: JournalFailure {
-        .storage(String(cString: sqlite3_errmsg(db)))
+        if writesReserved && sqlite3_errcode(db) == SQLITE_BUSY { return .busy }
+        return .storage(String(cString: sqlite3_errmsg(db)))
     }
 
     func execute(_ statement: String) throws {
@@ -469,6 +470,10 @@ final class JournalDatabase {
 
     func setMetadata(_ key: String, _ value: some Encodable) throws {
         try query("INSERT OR REPLACE INTO meta VALUES(?,?)", key: key, data: encoder.encode(value))
+    }
+
+    func needsUpload(_ day: Day) throws -> Bool {
+        try query("SELECT 1 FROM days WHERE day=? AND dirty=1", key: day.description) > 0
     }
 
     func acknowledge(_ entry: JournalEntry) throws {

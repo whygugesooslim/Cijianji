@@ -3,27 +3,35 @@ import SQLCipher
 import XCTest
 @testable import Diary
 
-private actor MemorySecrets: SyncSecrets {
+actor MemorySecrets: SyncSecrets {
     private var keys = [String: SyncCipher]()
+    private var interruptSave = false
+    func interruptAfterSaving() { interruptSave = true }
     func load(_ folderID: String) -> SyncCipher? { keys[folderID] }
-    func save(_ cipher: SyncCipher) { keys[cipher.folderID] = cipher }
+    func save(_ cipher: SyncCipher) {
+        keys[cipher.folderID] = cipher
+        if interruptSave {
+            interruptSave = false
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+    }
     func savedFolders() -> Set<String> { Set(keys.keys) }
     func remove(_ folderID: String) { keys[folderID] = nil }
 }
 
 @MainActor
 final class FolderSyncTests: XCTestCase {
-    private let fm = FileManager.default
+    let fm = FileManager.default
 
-    private func makeFolder(_ root: URL, name: String = "共享目录") throws -> URL {
+    func makeFolder(_ root: URL, name: String = "共享目录") throws -> URL {
         let url = root.appending(path: name, directoryHint: .isDirectory)
         try fm.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
 
-    private func create(_ url: URL, using sync: FolderSync) async throws -> SyncCipher {
+    func create(_ url: URL, using sync: FolderSync) async throws -> SyncCipher {
         sync.active = true
-        await sync.select(url)
+        await sync.select(url, for: .create)
         let pairing = try XCTUnwrap(sync.pairing, sync.message ?? "")
         let cipher = try XCTUnwrap(pairing.creating)
         try await sync.confirm(pairing, input: cipher.groups[pairing.challenge])
@@ -32,15 +40,15 @@ final class FolderSyncTests: XCTestCase {
         return cipher
     }
 
-    private func join(_ url: URL, using sync: FolderSync, secret: SyncCipher) async throws {
+    func join(_ url: URL, using sync: FolderSync, secret: SyncCipher) async throws {
         sync.active = true
-        await sync.select(url)
+        await sync.select(url, for: .join)
         let pairing = try XCTUnwrap(sync.pairing, sync.message ?? "")
         XCTAssertNil(pairing.creating)
         try await sync.confirm(pairing, input: secret.groups.joined(separator: " "))
     }
 
-    private func run(_ sync: FolderSync, manual: Bool = false, line: UInt = #line) async throws {
+    func run(_ sync: FolderSync, manual: Bool = false, line: UInt = #line) async throws {
         await sync.update(manual: manual) {}
         XCTAssertNil(sync.message, line: line)
         XCTAssertNotNil(sync.lastCheck, line: line)
@@ -272,15 +280,20 @@ final class FolderSyncTests: XCTestCase {
         XCTAssertTrue(before.isSubset(of: interrupted))
         XCTAssertGreaterThan(interrupted.count, before.count)
         await source.update(manual: true, cleanup: FolderCleanup(archive: nil)) {}
-        XCTAssertTrue(source.message?.contains("减少") == true, source.message ?? "")
         let compact = try await vault.inventory().pages
         XCTAssertEqual(compact.count, 1)
+        XCTAssertEqual(compact, interrupted.subtracting(before))
+        XCTAssertEqual(source.message, "已整理 \(before.count) 个旧批次。")
         try await run(other)
+        let withEdit = try await vault.inventory().pages
+        XCTAssertEqual(withEdit.subtracting(compact).count, 1)
         // The folder picker can finish during an automatic merge.
         await source.update(manual: false) {
             await source.update(manual: true, cleanup: FolderCleanup(archive: nil)) {}
         }
-        XCTAssertTrue(source.message?.contains("减少") == true, source.message ?? "")
+        let after = try await vault.inventory().pages
+        XCTAssertEqual(after, withEdit, "完整的批次和离线设备的新稿无需重写")
+        XCTAssertEqual(source.message, "整理完成。")
         let merged = try await writer.entry(day)
         let fromReader = try await reader.entry(day)
         XCTAssertEqual(merged, fromReader)
@@ -317,6 +330,8 @@ final class FolderSyncTests: XCTestCase {
         let ticket = try await b.begin(original.day, at: Sample.midday + 1, zone: .gmt)
         try await b.remove(ticket, at: Sample.midday + 2, zone: .gmt)
         try await run(peer)
+        XCTAssertEqual(peer.lastChange?.changes, SyncChanges(deletions: 1))
+        XCTAssertEqual(peer.changeSummary, "同步 1 条删除记录")
 
         let later = Date.now + 31 * 86_400
         let db = try JournalDatabase(folder: root.appending(path: "b"))
@@ -372,8 +387,15 @@ final class FolderSyncTests: XCTestCase {
         XCTAssertTrue(untouched.archived.isEmpty)
         let db = try JournalDatabase(folder: root.appending(path: "a"))
         try db.execute("DELETE FROM folder_sources") // upgrade from a page-only index
+        let prior = try await vault.inventory().pages
         await source.update(manual: true, cleanup: FolderCleanup(archive: nil)) {}
-        XCTAssertTrue(source.message?.contains("减少") == true, source.message ?? "")
+        // Retire the obsolete reference, then repack the surviving version
+        // with the publisher's update. File count alone cannot show this.
+        let current = try await vault.inventory().pages
+        XCTAssertEqual(prior.count, 1)
+        XCTAssertEqual(current.count, 1)
+        XCTAssertTrue(current.isDisjoint(with: prior))
+        XCTAssertEqual(source.message, "已整理 2 个旧批次。")
         XCTAssertFalse(try db.hasUnknownSources)
         let now = try await a.tidy(vault, cipher: key, request: FolderCleanup(archive: archive))
         XCTAssertTrue(now.archived.isEmpty)
@@ -485,7 +507,10 @@ final class FolderSyncTests: XCTestCase {
         do {
             _ = try await vault.tidy(known: ready, candidates: candidates, cipher: key,
                                      request: FolderCleanup(archive: archive)) {
-                _ = try await vault.writePage(payload)
+                // A late page lands after the copy has been verified, at
+                // the boundary between preparing and removing originals.
+                let copy = archive.appending(path: "media-" + file.id.uuidString + ".cij")
+                if FileManager.default.fileExists(atPath: copy.path) { _ = try await vault.writePage(payload) }
             }
             XCTFail()
         } catch FolderFailure.waiting {}
@@ -536,6 +561,140 @@ final class FolderSyncTests: XCTestCase {
         }
     }
 
+    func testJoiningAnEmptyFolderNeverCreatesAKeyAndCreatingNeverReusesOne() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let dir = try makeFolder(root)
+        let keys = MemorySecrets()
+        let store = try JournalStore(folder: root.appending(path: "本机"))
+        let sync = FolderSync(store: store, keys: keys)
+        sync.active = true
+        await sync.select(dir, for: .join)
+        XCTAssertNil(sync.pairing)
+        XCTAssertEqual(sync.message, FolderFailure.notInitialized.localizedDescription)
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: dir.path).isEmpty)
+        let peer = FolderSync(store: try JournalStore(folder: root.appending(path: "首台")), keys: MemorySecrets())
+        let key = try await create(dir, using: peer)
+        await sync.select(dir, for: .create)
+        XCTAssertNil(sync.pairing)
+        XCTAssertEqual(sync.message, FolderFailure.alreadyConnected.localizedDescription)
+        let saved = await keys.savedFolders()
+        XCTAssertTrue(saved.isEmpty)
+        let prior = try await store.agreement()
+        XCTAssertNil(prior)
+        try await join(dir, using: sync, secret: key)
+        let joined = try await store.agreement()
+        XCTAssertEqual(joined?.folderID, key.folderID)
+        XCTAssertEqual(peer.destination?.number, sync.destination?.number)
+        XCTAssertEqual(sync.destination?.number.count, 8)
+        try await run(sync, manual: true)
+        XCTAssertNil(sync.changeSummary)
+        XCTAssertTrue(try XCTUnwrap(sync.checkSummary).contains("无新变化"))
+    }
+
+    func testSwitchKeepsBothLibrariesThroughCancellationWrongKeyAndRollback() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let first = try makeFolder(root, name: "甲/此间集")
+        let second = try makeFolder(root, name: "乙/此间集")
+        let local = root.appending(path: "本机")
+        let store = try JournalStore(folder: local)
+        let other = try JournalStore(folder: root.appending(path: "另一台"))
+        let keys = MemorySecrets()
+        let client = FolderSync(store: store, keys: keys)
+        let host = FolderSync(store: other, keys: MemorySecrets())
+        let oldKey = try await create(first, using: client)
+        let key = try await create(second, using: host)
+        let sent = try await Sample.write(store, [Sample.note("本机原文")])
+        let later = Sample.midday + 86_400
+        let arrived = try await Sample.write(other, [Sample.note("另一台", at: later)], at: later)
+        try await run(client)
+        try await run(host)
+        let old = try await store.agreement()
+        let contents = try fm.contentsOfDirectory(atPath: first.path).sorted()
+        let sql = try JournalDatabase(folder: local)
+        let pages = try sql.knownPages()
+        await client.select(second, for: .renew)
+        XCTAssertEqual(client.message, FolderFailure.wrongSelection.localizedDescription)
+        XCTAssertNil(client.pairing)
+        await client.select(second, for: .join)
+        let choice = try XCTUnwrap(client.pairing)
+        XCTAssertTrue(choice.changing)
+        XCTAssertEqual(choice.origin, client.destination)
+        XCTAssertEqual(choice.destination, host.destination)
+        XCTAssertNotEqual(choice.origin?.number, choice.destination.number)
+        XCTAssertFalse(choice.destination.title.contains(root.path))
+        XCTAssertEqual(choice.action, "更换并同步")
+        do { try await client.confirm(choice, input: oldKey.groups.joined()); XCTFail() }
+        catch FolderFailure.invalidSecret {}
+        client.cancelPairing()
+        XCTAssertEqual(client.link, old?.link)
+        try await run(client, manual: true)
+        await client.select(second, for: .join)
+        let pending = try XCTUnwrap(client.pairing)
+        try sql.execute("""
+            CREATE TRIGGER reject_change BEFORE INSERT ON meta WHEN NEW.key='folder.sync.v1'
+            BEGIN SELECT RAISE(ABORT,'simulated'); END
+            """)
+        do { try await client.confirm(pending, input: key.groups.joined()); XCTFail() }
+        catch { XCTAssertFalse(error is CancellationError) }
+        try sql.execute("DROP TRIGGER reject_change")
+        let afterFailure = try await store.agreement()
+        XCTAssertEqual(afterFailure, old)
+        XCTAssertEqual(client.link, old?.link)
+        XCTAssertEqual(try sql.knownPages(), pages)
+        try await client.confirm(pending, input: key.groups.joined())
+        XCTAssertEqual(client.link?.name, old?.link?.name)
+        XCTAssertNil(client.lastCheck)
+        XCTAssertNil(client.lastChange)
+        await client.update(manual: true) {
+            // The user returns from the picker during the observer's pass.
+            XCTAssertTrue(client.running)
+            await client.select(first, for: .join)
+        }
+        XCTAssertNil(client.message)
+        XCTAssertEqual(client.pairing?.destination.id, oldKey.folderID)
+        client.cancelPairing()
+        XCTAssertEqual(client.lastChange?.changes, SyncChanges(received: 1, written: 1))
+        XCTAssertEqual(client.changeSummary, "收到 1 篇 · 写入文件夹 1 篇")
+        try await run(client)
+        XCTAssertTrue(try XCTUnwrap(client.checkSummary).contains("无新变化"))
+        XCTAssertTrue(try XCTUnwrap(client.changeSummary).contains("最近变更"))
+        XCTAssertEqual(client.lastChange?.changes, SyncChanges(received: 1, written: 1))
+        try await run(host)
+        XCTAssertEqual(host.lastChange?.changes, SyncChanges(received: 1))
+        let phone = try await store.entry(arrived.day), mac = try await other.entry(sent.day)
+        XCTAssertEqual(phone, arrived)
+        XCTAssertEqual(mac, sent)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: first.path).sorted(), contents)
+        await client.select(first, for: .join)
+        let back = try XCTUnwrap(client.pairing)
+        XCTAssertTrue(back.returning && back.changing)
+        try await client.confirm(back, input: "")
+        try await run(client)
+        let retained = try await store.entry(arrived.day)
+        XCTAssertEqual(retained, arrived)
+    }
+
+    func testNewFolderMustStillMatchTheSourceOfItsConfirmation() async throws {
+        let root = Sample.root()
+        defer { try? fm.removeItem(at: root) }
+        let old = try makeFolder(root), new = try makeFolder(root, name: "新目录")
+        let store = try JournalStore(folder: root.appending(path: "本机"))
+        let sync = FolderSync(store: store, keys: MemorySecrets())
+        let key = try await create(old, using: sync)
+        await sync.select(new, for: .create)
+        let request = try XCTUnwrap(sync.pairing)
+        XCTAssertTrue(request.changing)
+        let challenge = try XCTUnwrap(request.creating).groups[request.challenge]
+        try await store.chooseSync(folderID: key.folderID, link: nil)
+        do { try await sync.confirm(request, input: challenge); XCTFail() }
+        catch FolderFailure.changedFolder {}
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: new.path).isEmpty)
+        let stopped = try await store.agreement()
+        XCTAssertNil(stopped?.link)
+    }
+
     func testPairingWhileEditingLeavesTheFolderAndSecretsUntouched() async throws {
         let root = Sample.root(), keys = MemorySecrets()
         defer { try? fm.removeItem(at: root) }
@@ -543,7 +702,7 @@ final class FolderSyncTests: XCTestCase {
         let store = try JournalStore(folder: root.appending(path: "a"))
         let sync = FolderSync(store: store, keys: keys)
         sync.active = true
-        await sync.select(dir)
+        await sync.select(dir, for: .create)
         let request = try XCTUnwrap(sync.pairing)
         let key = try XCTUnwrap(request.creating)
         let ticket = try await store.begin()
@@ -606,7 +765,7 @@ final class FolderSyncTests: XCTestCase {
         let store = try JournalStore(folder: root.appending(path: "a"))
         let sync = FolderSync(store: store, keys: MemorySecrets())
         sync.active = true
-        await sync.select(dir)
+        await sync.select(dir, for: .create)
         let request = try XCTUnwrap(sync.pairing)
         let key = try XCTUnwrap(request.creating)
         _ = try await FolderVault.connect(request.choice, cipher: key)
@@ -635,7 +794,7 @@ final class FolderSyncTests: XCTestCase {
         do {
             try await sync.whileRestoring {
                 await sync.update(manual: true) { XCTFail() }
-                await sync.select(dir)
+                await sync.select(dir, for: .renew)
                 await sync.stop()
                 XCTAssertNil(sync.lastCheck)
                 XCTAssertNil(sync.pairing)
@@ -693,7 +852,7 @@ final class FolderSyncTests: XCTestCase {
         try await Sample.write(b, [other])
 
         first.active = true
-        await first.select(dir)
+        await first.select(dir, for: .create)
         let discarded = try XCTUnwrap(first.pairing, first.message ?? "")
         do { try await first.confirm(discarded, input: "BAD"); XCTFail() } catch LockIssue.wrongGroup {}
         first.cancelPairing()
@@ -703,6 +862,7 @@ final class FolderSyncTests: XCTestCase {
         let secret = try await create(dir, using: first)
         let link = try XCTUnwrap(first.link)
         try await run(first)
+        XCTAssertEqual(first.lastChange?.changes, SyncChanges(written: 1, originals: 3))
         let names = try fm.contentsOfDirectory(atPath: dir.path)
         XCTAssertEqual(names.filter { $0.hasPrefix("media-") }.count, 3)
         XCTAssertEqual(names.filter { $0.hasPrefix("page-") }.count, 1)
@@ -717,7 +877,7 @@ final class FolderSyncTests: XCTestCase {
         }
 
         second.active = true
-        await second.select(dir)
+        await second.select(dir, for: .join)
         let request = try XCTUnwrap(second.pairing, second.message ?? "")
         do { try await second.confirm(request, input: String(repeating: "F", count: 64)); XCTFail() }
         catch FolderFailure.invalidSecret {}
@@ -765,6 +925,8 @@ final class FolderSyncTests: XCTestCase {
 
         await again.stop()
         XCTAssertFalse(again.enabled)
+        XCTAssertNil(again.changeSummary)
+        XCTAssertNil(again.checkSummary)
         let stopped = try await reopened.agreement()
         XCTAssertNil(stopped?.link)
         let later = Sample.midday + 86_400
@@ -772,7 +934,7 @@ final class FolderSyncTests: XCTestCase {
         await again.update(manual: true) { XCTFail() }
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).sorted(), settled)
         for file in files { XCTAssertEqual(try reopened.media.load(file), bytes) }
-        await again.select(dir)
+        await again.select(dir, for: .join)
         let known = try XCTUnwrap(again.pairing)
         XCTAssertTrue(known.returning)
         try await again.confirm(known, input: "")
@@ -794,10 +956,12 @@ final class FolderSyncTests: XCTestCase {
         XCTAssertEqual(remaining, [otherFolder.folderID])
         await again.prepareKeyOptions()
         XCTAssertEqual(again.savedFolders, remaining)
-        await again.select(dir)
+        await again.select(dir, for: .join)
         let rejoin = try XCTUnwrap(again.pairing)
         XCTAssertFalse(rejoin.returning)
         try await again.confirm(rejoin, input: secret.groups.joined())
+        let returned = try await reopened.agreement()
+        XCTAssertEqual(returned?.installation, stopped?.installation, "本机主动遗忘密钥后仍有写入回执")
         for file in files { XCTAssertEqual(try reopened.media.load(file), bytes) }
     }
 
@@ -843,52 +1007,6 @@ final class FolderSyncTests: XCTestCase {
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).count, 4)
     }
 
-    func testNewPageDetectedWhileOpenAndPresenterReleasedOnPause() async throws {
-        let root = Sample.root()
-        defer { try? fm.removeItem(at: root) }
-        let dir = try makeFolder(root)
-        let writer = try JournalStore(folder: root.appending(path: "writer"))
-        let reader = try JournalStore(folder: root.appending(path: "reader"))
-        let first = FolderSync(store: writer, keys: MemorySecrets())
-        let second = FolderSync(store: reader, keys: MemorySecrets())
-        let secret = try await create(dir, using: first)
-        try await join(dir, using: second, secret: secret)
-        try await run(second)
-        let link = try XCTUnwrap(second.link)
-        let ownLink = try XCTUnwrap(first.link)
-        let own = Task {
-            try await FolderAccess.observe(ownLink, observer: first.observer) {
-                XCTFail("发布本机批次不应唤起第二次同步")
-            }
-        }
-        let observer = Task {
-            try await FolderAccess.observe(link, observer: second.observer) {
-                await second.update(manual: false) {}
-            }
-        }
-        defer { observer.cancel(); own.cancel() }
-        func listening() -> Bool {
-            NSFileCoordinator.filePresenters.filter { $0.presentedItemURL?.lastPathComponent == dir.lastPathComponent
-                && $0.presentedItemURL?.deletingLastPathComponent().lastPathComponent == root.lastPathComponent }.count == 2
-        }
-        let deadline = ContinuousClock.now + .seconds(6)
-        while !listening() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertTrue(listening())
-        let source = try await Sample.write(writer, [Sample.note("隔岸来信")])
-        try await run(first)
-        while try await reader.days().isEmpty, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(40))
-        }
-        let received = try await reader.entry(source.day)
-        XCTAssertEqual(received, source)
-        second.active = false
-        observer.cancel()
-        own.cancel()
-        do { try await own.value } catch is CancellationError {}
-        do { try await observer.value } catch is CancellationError {}
-        XCTAssertFalse(listening())
-    }
-
     func testMissingOrReplacedFolderNeverReceivesEntriesAndFailedSetupDoesNotEnroll() async throws {
         let root = Sample.root()
         defer { try? fm.removeItem(at: root) }
@@ -900,19 +1018,19 @@ final class FolderSyncTests: XCTestCase {
         let doc = occupied.appending(path: "别的文件")
         try Data([1, 2, 3]).write(to: doc)
         sync.active = true
-        await sync.select(occupied)
+        await sync.select(occupied, for: .create)
         XCTAssertNil(sync.pairing)
         XCTAssertEqual(sync.message, FolderFailure.occupied.localizedDescription)
         XCTAssertEqual(try Data(contentsOf: doc), Data([1, 2, 3]))
         let alias = try makeFolder(root, name: "链接目录")
         try fm.createSymbolicLink(at: alias.appending(path: "Cijian.sync"), withDestinationURL: doc)
-        await sync.select(alias)
+        await sync.select(alias, for: .join)
         XCTAssertNil(sync.pairing)
         XCTAssertEqual(try Data(contentsOf: doc), Data([1, 2, 3]))
 
         let dir = try makeFolder(root)
         let entry = try await Sample.write(a, [Sample.note("只给指定的目录")])
-        await sync.select(dir)
+        await sync.select(dir, for: .create)
         let pending = try XCTUnwrap(sync.pairing)
         let fresh = try XCTUnwrap(pending.creating)
         _ = try await create(dir, using: peer)
@@ -929,7 +1047,7 @@ final class FolderSyncTests: XCTestCase {
         await sync.update(manual: true) { XCTFail() }
         XCTAssertNotNil(sync.message)
         XCTAssertTrue(try fm.contentsOfDirectory(atPath: own.path).isEmpty)
-        await sync.select(own)
+        await sync.select(own, for: .renew)
         XCTAssertNil(sync.pairing)
         let replacement = try Data(contentsOf: dir.appending(path: "Cijian.sync"))
         try replacement.write(to: identity)
@@ -967,6 +1085,8 @@ final class FolderSyncTests: XCTestCase {
         try Data([0]).write(to: page)
         await second.update(manual: true, cleanup: FolderCleanup(archive: nil)) {}
         XCTAssertEqual(second.message, FolderFailure.invalidObject.localizedDescription)
+        XCTAssertEqual(second.lastChange?.changes, SyncChanges(received: 1, written: 1))
+        XCTAssertTrue(try XCTUnwrap(second.changeSummary).hasPrefix("部分完成"))
         let partial = try await b.days()
         XCTAssertEqual(partial, [local.day, incoming.day])
         let after = try pages()

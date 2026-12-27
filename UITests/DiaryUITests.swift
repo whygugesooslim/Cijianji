@@ -347,6 +347,8 @@ final class DiaryUITests: XCTestCase {
         see("search.2024-04-12").tap()
         let alert = app.alerts.firstMatch
         XCTAssertTrue(alert.waitForExistence(timeout: 6))
+        XCTAssertTrue(alert.buttons["继续阅读"].exists)
+        snapshot("缺图保留原页")
         alert.buttons["只读文字"].tap()
         XCTAssertEqual(see("reader.date").label, "日记 2024-04-12")
         let text = see("reader.text")

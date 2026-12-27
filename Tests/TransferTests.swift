@@ -624,6 +624,84 @@ final class TransferTests: XCTestCase {
         XCTAssertEqual(try b.media.load(items[1]), Data([9]))
     }
 
+    func testLargeRestoreKeepsForegroundReadsAvailableUntilPublication() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root.appending(path: "本机"), access: VaultSession(.init(size: .bits256)))
+        let local = try await Sample.write(store, [Sample.note("本机原文")])
+        let media = MediaVault(directory: root.appending(path: "样本"))
+        let photo = MediaFile(name: "原图.jpeg")
+        let bytes = Data(repeating: 0x53, count: 3 * FileFrames.chunk + 19)
+        try media.save(bytes, as: photo)
+        let archive = root.appending(path: "多日.diary")
+        // The day rows and search index together exceed the 2 MiB worker cache.
+        let count = 32, text = String(repeating: "x", count: 64 << 10)
+        try DiaryBackup.write(count: count, media: media, password: "样本", to: archive) { i in
+            let date = Sample.midday - Double((i + 1) * 86_400)
+            var part = Sample.note("待补日" + text, at: date)
+            if i == 0 { part.blocks.append(DiaryBlock(kind: .photo, assets: [photo])) }
+            return JournalEntry(day: Day(date, zone: .gmt), passages: [part])
+        }
+
+        for cancel in [true, false] {
+            let paused = expectation(description: "正在核对原件")
+            let publishing = expectation(description: "索引已写，事务未提交")
+            let release = DispatchSemaphore(value: 0)
+            let progress = Progress(totalUnitCount: -1)
+            let watcher = progress.observe(\.completedUnitCount, options: .old) { value, change in
+                let remaining = value.totalUnitCount - value.completedUnitCount
+                let previous = value.totalUnitCount - (change.oldValue ?? 0)
+                if remaining < 2 << 20, previous >= 2 << 20 { paused.fulfill() }
+                else if remaining == 1 { publishing.fulfill() }
+                else { return }
+                XCTAssertEqual(release.wait(timeout: .now() + 8), .success)
+            }
+            defer { watcher.invalidate() }
+            let restoring = Task { try await store.restore(archive, password: "样本", progress: progress) }
+            await fulfillment(of: [paused], timeout: 8)
+            do {
+                try await store.settle(at: Sample.midday, zone: .gmt)
+                let index = try await store.skyIndex()
+                let page = try await store.entryForReading(local.day)
+                let matches = try await store.matches("待补日")
+                XCTAssertEqual(index.0, [local.day])
+                XCTAssertEqual(page, local)
+                XCTAssertTrue(matches.isEmpty)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: store.media.url(for: photo).path))
+            } catch { XCTFail("核对附件时前台读取失败，\(error)") }
+            release.signal()
+            await fulfillment(of: [publishing], timeout: 10)
+            // The rollback journal has spilled. These are real SQLite readers
+            // on the main connection; closing a search must not cancel restore.
+            let reader = Task { try await store.days() }
+            let search = Task { try await store.matches("待补日") }
+            let deadline = ContinuousClock.now + .seconds(3)
+            while await store.restoreReaders?.count != 2, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let waiting = await store.restoreReaders?.count
+            XCTAssertEqual(waiting, 2)
+            search.cancel()
+            do { _ = try await search.value; XCTFail("已取消的检索不能继续") } catch is CancellationError {}
+            if cancel { progress.cancel() }
+            release.signal()
+            let visible = try await reader.value
+            XCTAssertEqual(visible.count, cancel ? 1 : count + 1)
+            do {
+                let report = try await restoring.value
+                XCTAssertFalse(cancel)
+                XCTAssertEqual(report.added, count)
+                XCTAssertEqual(try store.media.load(photo), bytes)
+            } catch is CancellationError {
+                XCTAssertTrue(cancel)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: store.media.url(for: photo).path))
+            }
+            let days = try await store.days(), hits = try await store.matches("待补日")
+            XCTAssertEqual(days.count, cancel ? 1 : count + 1)
+            XCTAssertEqual(hits.count, cancel ? 0 : count)
+        }
+    }
+
     func testCancelRestoreReleasesAWaitingProviderBeforeTheFileArrives() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }

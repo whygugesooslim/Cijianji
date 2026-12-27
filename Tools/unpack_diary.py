@@ -388,11 +388,17 @@ def render(entry, media, *, markdown=True):
             lines.append("　".join([part["localTime"]] + [literal(x) for x in location if x]))
         if page == "late" and entry[page]:
             lines.insert(heading, "## 另存的落笔" if earlier else "## 封存后")
-    if late_times is not None:
+    drafts = entry.pop("unsealedLate", None)
+    if late_times is not None or drafts is not None:
         require(fixed is not None and type(sealed) in (int, float))
         late_ids = {uuid_text(part["id"]) for part in entry["late"]}
+        late_times = late_times or []
         require(all(uuid_text(late_times[i]) in late_ids and late_times[i + 1] >= sealed
                     for i in range(0, len(late_times), 2)))
+        if drafts is not None:
+            require(isinstance(drafts, list))
+            allowed = late_ids - {uuid_text(value) for value in late_times[::2]}
+            require(all(uuid_text(value) in allowed for value in drafts))
     # Keep the exact reference-date numbers, style ranges and legacy RTF.
     for key in ("fixedIDs", "fixedAt", "fixedLateAt", "removals", "restored"):
         entry.pop(key, None)

@@ -3,6 +3,30 @@ import XCTest
 @testable import Diary
 
 final class DaylightMapTests: XCTestCase {
+    @MainActor func testWideLaunchCropsTheSameCloudAsTheFirstFrame() throws {
+        let scene = UIStoryboard(name: "LaunchPad", bundle: nil)
+        let cover = try XCTUnwrap(scene.instantiateInitialViewController()?.view)
+        let portrait = try XCTUnwrap(cover.subviews.first as? UIImageView)
+        let shade = try XCTUnwrap(cover.subviews.first { $0.backgroundColor == UIColor(named: "LaunchShade") })
+        XCTAssertNotNil(portrait.image)
+        for (w, h) in [(1194, 834), (834, 1194), (320, 1120), (2100, 520)] {
+            let size = CGSize(width: w, height: h)
+            let frame = SkyProjection(size, expanded: true)
+            cover.frame = CGRect(origin: .zero, size: size)
+            cover.setNeedsLayout()
+            cover.layoutIfNeeded()
+            XCTAssertEqual(portrait.frame.width, frame.canvas.width, accuracy: 0.6)
+            XCTAssertEqual(portrait.center.x, size.width / 2, accuracy: 0.6)
+            XCTAssertEqual(shade.frame, cover.bounds)
+            for point in [CGFloat(0), size.height / 2, size.height] {
+                let y = (point - portrait.frame.minY) / portrait.frame.height
+                let world = 0.5 + frame.travel(point - size.height / 2)
+                let live = FirstLightMap.opening(at: world, aspect: SkyCanvas.wideAspect)
+                XCTAssertEqual(FirstLightMap.opening(at: y).y, live.y, accuracy: 0.0002)
+            }
+        }
+    }
+
     @MainActor func testFirstLightLaunchAndMenuShareTheVisibleWindow() async throws {
         let art = try XCTUnwrap(SkyArt(theme: .whiteNebula, seed: 42))
         let field = art.field
@@ -229,10 +253,12 @@ final class DaylightMapTests: XCTestCase {
     }
 
     func testWindowReuseMatchesColdPaintAndSeedChangesMaterial() throws {
-        for theme in [SkyTheme.mist, .glass, .whiteNebula, .cloudDream] {
+        for (theme, wide) in [(SkyTheme.mist, false), (.glass, false), (.whiteNebula, false), (.cloudDream, false),
+                              (.mist, true), (.cloudDream, true)] {
             try autoreleasepool {
                 func paint(_ scroll: CGFloat, _ seed: UInt64 = 101, _ old: SkyTexture? = nil) throws -> SkyTexture {
-                    try XCTUnwrap(SkyTexture.window(theme, seed: seed, at: scroll, replacing: old, progress: nil))
+                    try XCTUnwrap(SkyTexture.window(theme, seed: seed, at: scroll, replacing: old,
+                                                     progress: nil, largeScreen: wide))
                 }
                 let original = try paint(0)
                 if let gpu = original.gpu {
@@ -254,11 +280,11 @@ final class DaylightMapTests: XCTestCase {
                         XCTAssertEqual(try sample(original, y: y), try sample(other, y: y))
                     }
                     XCTAssertNotEqual(try sample(original, y: -0.31), try sample(other, y: -0.31))
-                    XCTAssertEqual(try XCTUnwrap(shifted.image.dataProvider?.data) as Data,
-                                   try XCTUnwrap(cold.image.dataProvider?.data) as Data)
                 } else {
                     XCTAssertNotEqual(middle, try sample(other, y: 0.56))
                 }
+                XCTAssertEqual(try XCTUnwrap(shifted.image.dataProvider?.data) as Data,
+                               try XCTUnwrap(cold.image.dataProvider?.data) as Data)
                 XCTAssertNotEqual(middle, try sample(paint(-2.555), y: 3.115))
                 let target = CGPoint(x: 0.58, y: 0.56)
                 XCTAssertEqual(original.landing(target, theme: theme, freedom: -0.03...0.03),
@@ -294,21 +320,85 @@ final class DaylightMapTests: XCTestCase {
         }
     }
 
+    func testWideRiverExposesOnlyOneSmallFanEvenOnPullback() throws {
+        for seed: UInt64 in [0, 137, 1 << 63, .max] {
+            let river = DaylightMap(.mist, seed: seed, largeScreen: true)
+            let glass = DaylightMap(.glass, seed: seed, largeScreen: true)
+            for i in -32...32 {
+                let a = river.waterRow(i, fraction: 0), b = river.waterRow(i, fraction: 1)
+                // Clear samples must never run across the leaf bands in Riverbed.
+                for y: Float in [0.132, 0.246, 0.366, 0.486, 0.645, 0.78, 0.862] {
+                    let start = a.y - y, end = b.y - y
+                    XCTAssertGreaterThan(min(abs(start), abs(end)), 0.023)
+                    if abs(a.y - b.y) < 0.5 { XCTAssertGreaterThan(start * end, 0) }
+                }
+            }
+            var last: CGFloat?, inLeaf = false, count = 0
+            for row in -1200...1200 {
+                let y = CGFloat(row) / 100
+                guard let leaf = river.ginkgo(at: y) else { inLeaf = false; continue }
+                if !inLeaf {
+                    if let last { XCTAssertGreaterThan(y - last, 1 / 0.85) }
+                    let matching = try XCTUnwrap(glass.ginkgo(at: y))
+                    XCTAssertEqual(leaf.x, matching.x)
+                    XCTAssertEqual(leaf.row.y, matching.row.y)
+                    XCTAssertLessThan(0.38 / abs(leaf.row.scale), 0.12)
+                    count += 1
+                }
+                inLeaf = true
+                last = y
+            }
+            XCTAssertGreaterThan(count, 5)
+        }
+    }
+
+    func testWideCloudDistinguishesTinyFlecksFromContinuousFolds() {
+        let light: [UInt8] = [246, 239, 221, 255]
+        let shadow: [UInt8] = [203, 196, 180, 255]
+        var sky = Array(repeating: light, count: 17 * 17).flatMap { $0 }
+        func sample(wide: Bool) -> [UInt8] {
+            var pixel = [UInt8](repeating: 0, count: 4)
+            let at = SkyDayRow(x: 0.5, y: 0.5, scale: 1)
+            sky_daylight_row(&pixel, 1, sky, 17, 17, at, at, 1, wide ? 1 : 0)
+            return pixel
+        }
+        let middle = 4 * (8 * 17 + 8)
+        sky.replaceSubrange(middle..<middle + 4, with: shadow)
+        XCTAssertEqual(sample(wide: true), light)
+        XCTAssertEqual(sample(wide: false), shadow)
+        for x in 1...7 {
+            let start = middle + 4 * x
+            sky.replaceSubrange(start..<start + 4, with: shadow)
+        }
+        XCTAssertEqual(sample(wide: true), shadow)
+    }
+
     func testOpeningsStayOnTheSameCloudWhenWritingTomorrow() {
         let dates = (0..<100).map { Date(timeIntervalSinceReferenceDate: -86_400 * Double($0)) }
-        for seed: UInt64 in [1, 137, UInt64.max] {
-            let old = SkyTimeline(Array(dates.dropFirst()), cloudHours: [:], seed: seed)
-            let new = SkyTimeline(dates, cloudHours: [:], seed: seed)
-            let map = DaylightMap(.cloudDream, seed: seed)
+        let days = dates.map { Day($0, zone: .gmt) }
+        for (seed, wide) in [(UInt64(1), false), (137, false), (.max, false), (1, true), (137, true), (.max, true)] {
+            let old = SkyTimeline(days: Array(days.dropFirst()), cloudHours: [:], seed: seed, largeScreen: wide)
+            let new = SkyTimeline(days: days, cloudHours: [:], seed: seed, largeScreen: wide)
+            let map = DaylightMap(.cloudDream, seed: seed, largeScreen: wide)
             for i in old.entries.indices {
                 let id = old.entries[i].opening
                 let p = old.suggested(i, theme: .cloudDream)
                 XCTAssertEqual(p, new.suggested(i + 1, theme: .cloudDream))
                 let part = map.bank(id / 5)
+                if wide {
+                    XCTAssertGreaterThan(part.x - abs(part.sx) / 2, 0)
+                    XCTAssertLessThan(part.x + abs(part.sx) / 2, 1)
+                    // A one-row refill still uses the very same cloud as the dated seam.
+                    let density = 1050 * SkyCanvas.wideAspect
+                    let y = Int(floor(p.y * density))
+                    let sites = map.cloudSites(rows: y..<(y + 1), density: density)
+                    XCTAssertTrue(zip(sites, sites.dropFirst()).allSatisfy { $0.row < $1.row })
+                    XCTAssertTrue(sites.contains { abs($0.row - p.y * density) < 0.001 && $0.x == Float(p.x) })
+                }
                 let crease = CloudOpening.all[part.slot(id % 5)]
                 XCTAssertEqual(old.entries[i].cloudTone, crease.tone)
                 XCTAssertEqual(new.entries[i + 1].cloudTone, crease.tone)
-                let local = p.y + map.origin - CGFloat(id / 5) * DaylightMap.length
+                let local = p.y + map.origin - CGFloat(id / 5) * map.bankLength
                 let row = part.row(local)
                 XCTAssertEqual(part.x + (p.x - 0.5) * part.sx, crease.x, accuracy: 0.00001)
                 XCTAssertEqual(CGFloat(row.y) * DaylightMap.period, crease.y, accuracy: 0.00001)

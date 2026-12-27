@@ -6,6 +6,7 @@ import AppKit
 final class DesktopFirstScreen {
     private let access: UUID
     private var images = [UUID: CGImage]()
+    private(set) var unavailable = Set<UUID>()
 
     private init(access: UUID) { self.access = access }
 
@@ -22,7 +23,7 @@ final class DesktopFirstScreen {
     }
 
     static func prepare(_ parts: [Passage], in media: MediaVault, size: CGSize, scale: CGFloat,
-                        editing: Bool) async throws -> DesktopFirstScreen? {
+                        editing: Bool, recorded: [Passage]? = nil) async throws -> DesktopFirstScreen? {
         try Task.checkCancellation()
         guard let access = media.session.openID else { throw CancellationError() }
         guard parts.contains(where: { $0.blocks.contains { $0.kind == .photo || $0.kind == .drawing } })
@@ -35,13 +36,16 @@ final class DesktopFirstScreen {
             guard media.session.openID == access else { throw CancellationError() }
             do { page.images[file.id] = try await DesktopImages.shared.load(file, in: media, pixels: pixels) }
             catch {
-                guard !Task.isCancelled, access == media.session.openID else { throw CancellationError() }
-                throw JournalFailure.unavailableMedia
+                guard !Task.isCancelled, !(error is CancellationError), access == media.session.openID
+                else { throw CancellationError() }
+                guard await DiaryImages.canKeepReference(file, recorded: recorded, in: media, after: error)
+                else { throw JournalFailure.unavailableMedia }
+                page.unavailable.insert(file.id)
             }
         }
         try Task.checkCancellation()
         guard media.session.openID == access else { throw CancellationError() }
-        return page.images.isEmpty ? nil : page
+        return rows.isEmpty ? nil : page
     }
 
     // Measure only the opening rows. Never walk the full album to open a note.
@@ -91,11 +95,12 @@ final class DesktopFirstScreen {
 
 extension DesktopBook {
     func prepareImages(_ parts: [Passage], for day: Day, in media: MediaVault,
-                       editing: Bool = false) async throws -> DesktopFirstScreen? {
+                       editing: Bool = false, recorded: [Passage]? = nil) async throws -> DesktopFirstScreen? {
         let available = window?.contentView?.bounds.size ?? CGSize(width: 1120, height: 758)
         let paired = reference != nil && reference?.day != day && store?.writing == nil
         let size = PaperMeasure.viewport(available, paired: paired)
         return try await DesktopFirstScreen.prepare(parts, in: media, size: size,
-                                                     scale: window?.backingScaleFactor ?? 2, editing: editing)
+                                                     scale: window?.backingScaleFactor ?? 2, editing: editing,
+                                                     recorded: recorded)
     }
 }

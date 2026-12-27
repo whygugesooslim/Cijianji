@@ -18,7 +18,10 @@ final class RiverTests: XCTestCase {
                         scroll: 0, level: .home, zoom: 2, focus: 0, swipe: 0)
     }
 
-    private func pixels(_ device: MTLDevice, encode: (MTLTexture) -> MTLCommandBuffer?) throws -> [UInt8] {
+    private func pixels(_ device: MTLDevice, size: CGSize? = nil,
+                        encode: (MTLTexture) -> MTLCommandBuffer?) throws -> [UInt8] {
+        let width = size.map { Int($0.width) } ?? self.width
+        let height = size.map { Int($0.height) } ?? self.height
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
             width: width, height: height, mipmapped: false)
         descriptor.usage = .renderTarget
@@ -126,6 +129,50 @@ final class RiverTests: XCTestCase {
             XCTAssertGreaterThan(lit, 500, "Opening \(slot)")
             XCTAssertGreaterThan(along, 2.25 * across, "Opening \(slot)")
             XCTAssertLessThan(clipped * 20, lit, "Opening \(slot)")
+        }
+    }
+
+    @MainActor func testWideCloudLightFollowsThePaintedFoldDuringPinch() throws {
+        let day = try XCTUnwrap(Day("2026-06-24"))
+        let timeline = SkyTimeline(days: [day], cloudHours: [day: 17], seed: seed, largeScreen: true)
+        let size = CGSize(width: 736, height: 480)
+        var f = SkyFrame(size: size, time: 2, timeline: timeline, scroll: 0,
+                         level: .home, zoom: 2, focus: 0, swipe: 0, expanded: true)
+        let art = try XCTUnwrap(SkyArt(theme: .cloudDream, seed: seed, at: f.worldScroll, largeScreen: true))
+        let sky = try XCTUnwrap(art.twilight)
+        let map = try XCTUnwrap(art.field.daylight?.map)
+        let renderer = SkyRenderer(art: art)
+        // The spare channel must never make holes in the non-Metal painting.
+        XCTAssertEqual(art.field.image.alphaInfo, .noneSkipLast)
+        for zoom: CGFloat in [2, 1.45, 2.18] {
+            f.zoom = zoom
+            renderer.locate(&f)
+            // Without a parent layer the renderer takes its real fallback path.
+            let spot = try XCTUnwrap(renderer.draw(f).first)
+            let trace = try XCTUnwrap(renderer.visiblePaint[0]?.surface)
+            let data = try XCTUnwrap(trace.dataProvider?.data) as Data
+            let layers = (renderer.layer.sublayers ?? []).flatMap { $0.sublayers ?? [] }
+            let sizeOnScreen = try XCTUnwrap(layers.first { ($0.contents as AnyObject?) === trace }).bounds.size
+            let light = CloudLight.light(f, map: map, spot: spot, power: zoom == 2 ? 0 : 1)
+            func draw(_ lights: [CloudLight.Opening]) throws -> [UInt8] {
+                try pixels(sky.device, size: size) { sky.draw(f, field: art.field, lights: lights, into: $0) }
+            }
+            let base = try draw([]), lit = try draw([light])
+            // Compare the visible change against the fallback at the moving date.
+            var changed = 0, onEdge = 0
+            for i in stride(from: 0, to: base.count, by: 4) {
+                let delta = abs(Int(lit[i]) - Int(base[i])) + abs(Int(lit[i+2]) - Int(base[i+2]))
+                guard delta > 18 else { continue }
+                changed += 1
+                let dx = CGFloat(i / 4 % Int(size.width)) + 0.5 - spot.center.x
+                let dy = CGFloat(i / 4 / Int(size.width)) + 0.5 - spot.center.y
+                let x = Int((0.5 + dx / sizeOnScreen.width) * CGFloat(trace.width))
+                let y = Int((0.5 + dy / sizeOnScreen.height) * CGFloat(trace.height))
+                if (0..<trace.width).contains(x), (0..<trace.height).contains(y),
+                   data[y * trace.bytesPerRow + x * 4 + 3] > 12 { onEdge += 1 }
+            }
+            XCTAssertGreaterThan(changed, 100)
+            XCTAssertGreaterThan(onEdge, changed * 9 / 10, "云缘与金线分离，缩放 \(zoom)")
         }
     }
 

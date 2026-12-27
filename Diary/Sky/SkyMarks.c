@@ -149,12 +149,28 @@ SkyLanding sky_landing(const uint8_t *rgba, int width, int height, int span, Sky
 // Extract an alpha mask from the actual cloud ridges. A moving linear gradient passes
 // through this mask on the GPU; the cloud itself never deforms or grows a star cluster.
 void sky_paint_trace(uint8_t *rgba,int side,const uint8_t *field,int w,int h,
-                     int span,float x,float y,float angle,uint32_t seed) {
+                     int span,float x,float y,float angle,uint32_t seed,int cloudEdges) {
     if (!rgba || !field || span<64 || w<span || h<128 || side<1 || side>1024) return;
     const Pixel *src=(const Pixel *)field;
     Pixel *out=(Pixel *)rgba;
     float ca=cosf(angle), sa=sinf(angle);
     float midX=(w-span)*.5f+x*span,midY=y;
+    // If Metal is unavailable, light the very same fold in the RGBX strip.
+    if (cloudEdges) {
+        for (int j=0;j<side;j++) for (int i=0;i<side;i++) {
+            float dx=((i+.5f)/side-.5f)*.52f,dy=((j+.5f)/side-.5f)*.52f;
+            int sx=midX+span*dx,sy=midY+span*dy;
+            uint8_t a=0;
+            if (fabsf(dx)<.16f && fabsf(dy)<.085f && sx>=0 && sx<w && sy>=0 && sy<h) {
+                float edge=src[sy*w+sx].a/255.f, d=square(1-edge);
+                // Match the reach of CloudLight.lightFold at full pressure.
+                float spread=110*expf(-349*d)+85*expf(-28*d)+60*expf(-4.7f*d);
+                a=byte(bell(dx/.073f)*smooth(0,.31f,edge)*spread);
+            }
+            *out++=(Pixel){a,a,a,a};
+        }
+        return;
+    }
     float mean=0;
     for(int j=-8;j<=8;j++) for(int i=-8;i<=8;i++)
         mean+=light(src,w,h,midX+i*4,midY+j*4);
@@ -174,6 +190,13 @@ void sky_paint_trace(uint8_t *rgba,int side,const uint8_t *field,int w,int h,
         float veins=limit(.31f+.72f*shine,.14f,1.23f);
         float core=expf(-q*1.59f)*veins*(31+192*spine*spine+49*shine);
         float halo=expf(-q*.96f)*(19+45*shine);
+        // Tighten the falloff on high-resolution masks. The brightest part
+        // follows the sampled cloud, leaving gaps wherever the ridge breaks.
+        if (side>256) {
+            float thread=glow(2.5f*u,5.6f*(v+.073f*sinf(2.85f*u+seed*3.69f)));
+            core=core*(.53f+.58f*bell(2.5f*v)) + thread*(23+174*spine*spine+34*shine);
+            halo*=.58f;
+        }
         uint8_t a=byte((core+halo)*smooth(3.36f,1.53f,r2));
         *out++=(Pixel){a,a,a,a};
     }

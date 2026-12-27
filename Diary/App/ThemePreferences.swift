@@ -39,6 +39,8 @@ final class ThemePreferences {
         save(choice)
     }
 
+    var river: SkyTheme { defaults.bool(forKey: "riverGlass") ? .glass : .mist }
+
     func observe(dark: Bool, first: Bool = false) {
         guard dark != systemDark else { return }
         let initial = systemDark == nil
@@ -63,7 +65,7 @@ final class ThemePreferences {
             // Sample slots, not textures. A repeat is a valid independent draw.
             let pool = Self.themes.filter { $0.isDaylight != dark }
             let picked = draw(pool)
-            choice = picked.isRiver && defaults.bool(forKey: "riverGlass") ? .glass : picked
+            choice = picked.isRiver ? river : picked
         }
         if choice != current {
             automaticChange += 1

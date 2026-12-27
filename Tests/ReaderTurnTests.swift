@@ -445,6 +445,82 @@ final class ReaderTurnTests: XCTestCase {
         XCTAssertTrue(book.firstScreen === ready)
     }
 
+    func testUnavailablePicturesKeepTheOriginalRowAndOnlyPreventExplicitSeal() async throws {
+        let root = Sample.root()
+        defer { DiaryImages.purgeAll(); try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root, access: VaultSession(SymmetricKey(size: .bits256)))
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 80, height: 80)).pngData { _ in }
+        let good = try await DiaryImages.store(png, in: store.media)
+        let missing = MediaFile(name: "未补回.png", width: 80, height: 80)
+        let broken = MediaFile(name: "损坏.png", width: 80, height: 80)
+        try store.media.save(png, as: broken)
+        let picture = DiaryBlock(kind: .photo, text: "合影", assets: [missing, good, broken])
+        var note = Sample.note("海边", at: .now)
+        note.blocks.append(picture)
+        let ticket = try await store.begin(Day(.now))
+        let original = try await store.save([note], in: ticket, revision: 1, mode: .finish)
+        // Simulate damage after the genuine original's proof has been recorded.
+        let damaged = Data("损坏".utf8)
+        try store.media.write(store.media.url(for: broken), size: UInt64(damaged.count), replacing: true) { _ in damaged }
+        let book = Notebook(store: store, locate: false)
+        book.pausePredictions(true)
+        try await book.load()
+        try await book.read(original.day)
+        let images = try XCTUnwrap(book.firstScreen)
+        XCTAssertEqual(images.unavailable, [missing.id, broken.id])
+        XCTAssertEqual(book.visible.first?.blocks.last, picture)
+        XCTAssertEqual(book.noticeAction?.dismissTitle, "继续阅读")
+        let targets = DiaryComposer.mediaTargets(in: book.visible, width: book.viewport.width,
+                                                  viewportHeight: book.viewport.height, scale: book.displayScale)
+        let target = try XCTUnwrap(targets.first { $0.file == good })
+        XCTAssertNotNil(images.image(good, in: store.media, pixels: target.pixels))
+        let absent = try XCTUnwrap(targets.first { $0.file == missing })
+        do {
+            _ = try await FirstScreenImages.prepare([absent], in: store.media, priority: 3)
+            XCTFail("新附件不能用占位替代")
+        } catch JournalFailure.unavailableMedia {}
+        book.notice = nil
+        try await book.start(original.day)
+        try await book.switchTo(WritingWindow().yesterday)
+        try await book.switchTo(original.day)
+        XCTAssertEqual(book.firstScreen?.unavailable, [missing.id, broken.id])
+        var changed = book.passages
+        changed[0].blocks[0].text = "雨停了"
+        book.replace(changed)
+        do { try await book.finish(sealing: true); XCTFail() } catch is DiaryImages.IncompleteSeal {}
+        XCTAssertTrue(book.writing)
+        try await book.finish()
+        let saved = try await store.entry(original.day)
+        XCTAssertNil(saved?.sealedAt)
+        XCTAssertEqual(saved?.passages.first?.blocks.last, picture)
+        XCTAssertEqual(saved?.passages.first?.plainText, "雨停了\n合影")
+        try store.media.save(png, as: missing)
+        try store.media.save(png, as: broken)
+        try await book.read(original.day)
+        XCTAssertEqual(book.firstScreen?.unavailable, [])
+        try await book.start(original.day)
+        // All three thumbnails are warm. Deleting a file must still veto the seal.
+        try store.media.removeOriginal(at: store.media.url(for: good))
+        do { try await book.finish(sealing: true); XCTFail() } catch is DiaryImages.IncompleteSeal {}
+        try store.media.save(png, as: good)
+        let added = try await DiaryImages.store(png, in: store.media)
+        var draft = book.passages
+        draft[0].blocks[1].assets.insert(added, at: 0)
+        book.replace(draft)
+        await book.flush()
+        XCTAssertNil(book.notice)
+        let recorded = await store.session?.entry.media
+        XCTAssertEqual(recorded, [added] + picture.assets)
+        try store.media.removeOriginal(at: store.media.url(for: added))
+        try await book.finish()
+        XCTAssertEqual(book.page?.media, [added] + picture.assets)
+        try store.media.save(png, as: added)
+        try await book.start(original.day)
+        try await book.finish(sealing: true)
+        XCTAssertNotNil(book.page?.sealedAt)
+        XCTAssertEqual(book.page?.media, [added] + picture.assets)
+    }
+
     func testTextReadingProtectsBothPagesAndLeavesRetryAndEditorIndependent() async throws {
         let root = Sample.root()
         defer { DiaryImages.purgeAll(); try? FileManager.default.removeItem(at: root) }
@@ -505,6 +581,11 @@ final class ReaderTurnTests: XCTestCase {
             let stored = try await store.entry(target)
             XCTAssertEqual(stored, book.page)
         }
+        // A failed explicit retry must not dismiss the text the reader chose.
+        let retry = try await choice(other, late: true)
+        XCTAssertEqual(retry.dismissTitle, "取消")
+        XCTAssertNotNil(book.textReading)
+        book.notice = nil
         let png = UIGraphicsImageRenderer(size: CGSize(width: 120, height: 90)).pngData { _ in }
         try store.media.save(png, as: file)
         try await book.read(other, late: true)

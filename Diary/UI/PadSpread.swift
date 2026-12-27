@@ -121,6 +121,7 @@ struct PadSpread<Primary: View, Reference: View>: View {
             }
         }
         .onChange(of: split) { if split { turned = false } }
+        .onChange(of: day) { turned = false }
         .onChange(of: other) { turned = false }
     }
 }

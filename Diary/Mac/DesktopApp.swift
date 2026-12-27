@@ -14,6 +14,7 @@ struct DiaryApp: App {
     var body: some Scene {
         WindowGroup(Self.displayName, id: "diary") {
             DesktopWindow(library: library)
+                .scrollIndicators(.never)
                 .environment(library.lock)
                 .environment(\.locale, Locale(identifier: "zh-Hans"))
                 .tint(WritingInk.gold)
@@ -72,7 +73,7 @@ private struct DesktopWindow: View {
         }
         .foregroundStyle(WritingInk.moon)
         .focusEffectDisabled()
-        .background(DesktopHost(book: book))
+        .overlay { DesktopHost(book: book).ignoresSafeArea() }
         .focusedSceneValue(\.desktopBook, visible ? book : nil)
         .onAppear { library.attach(book) }
         .onDisappear { library.detach(book) }
@@ -95,6 +96,7 @@ private struct DesktopSurface: View {
     let library: DesktopLibrary
     let store: JournalStore
     @State private var appeared = false
+    @State private var paintedTheme: SkyTheme?
     @AppStorage("fingerGlow") private var fingerGlow = true
     @Environment(\.accessibilityReduceMotion) private var quiet
     @Environment(\.accessibilityReduceTransparency) private var solid
@@ -104,21 +106,35 @@ private struct DesktopSurface: View {
     private var atSky: Bool { book.page == nil && !book.searching }
     private var readable: Bool { !library.lock.covered }
 
+    private var sky: DesktopSky {
+        let browse: ((Int) -> Void)?
+        if book.choosingTheme { browse = { library.themes.browse($0) } }
+        else { browse = nil }
+        return DesktopSky(days: library.days, focus: book.focus, theme: theme, fingerGlow: fingerGlow, cloudHours: library.hours,
+                          history: readable ? library.history : nil,
+                          active: atSky && !book.menu && book.sheet == nil && readable,
+                          level: $book.level, onRead: { book.read($0, in: store) },
+                          onPreview: { book.preview($0, in: store) },
+                          onPin: { book.pin($0, in: store) },
+                          onCompose: { book.compose(in: library) },
+                          onBlank: {
+                              if book.choosingTheme { book.choosingTheme = false }
+                              else { book.menu.toggle() }
+                          },
+                          onReady: { displayed in
+                              paintedTheme = displayed
+                              if !appeared { appeared = true; library.maintain() }
+                          },
+                          onBrowse: browse)
+    }
+
     var body: some View {
         ZStack {
-            DesktopSky(days: library.days, focus: book.focus, theme: theme, fingerGlow: fingerGlow, cloudHours: library.hours,
-                       history: readable ? library.history : nil,
-                       active: atSky && !book.menu && book.sheet == nil && readable,
-                       level: $book.level, onRead: { book.read($0, in: store) },
-                       onPreview: { book.preview($0, in: store) },
-                       onPin: { book.pin($0, in: store) },
-                       onCompose: { book.compose(in: library) },
-                       onBlank: { book.menu.toggle() },
-                       onReady: { appeared = true; library.maintain() })
+            sky
                 .ignoresSafeArea()
                 .blur(radius: !solid && covered ? (theme.isDaylight ? 8 : 12) : 0, opaque: true)
                 .opacity(appeared ? 1 : 0)
-                .accessibilityHidden(covered || book.menu)
+                .accessibilityHidden(covered || book.menu || book.choosingTheme)
             PaperVeil()
                 .opacity(covered ? 1 : 0)
                 .ignoresSafeArea().allowsHitTesting(false)
@@ -129,6 +145,10 @@ private struct DesktopSurface: View {
                     .transition(.opacity)
             } else if book.searching {
                 DesktopSearch(book: book, store: store, revision: library.revision)
+                    .transition(.opacity)
+            } else if book.choosingTheme {
+                DesktopThemes(themes: library.themes, painted: paintedTheme ?? theme,
+                              settings: { book.present(.settings) }, close: { book.choosingTheme = false })
                     .transition(.opacity)
             } else {
                 if let reference = book.reference, !book.menu {
@@ -148,6 +168,7 @@ private struct DesktopSurface: View {
         .animation(.easeOut(duration: quiet ? 0.11 : 0.32), value: appeared)
         .animation(.easeInOut(duration: quiet ? 0.1 : 0.36), value: covered)
         .animation(.easeOut(duration: 0.18), value: book.menu)
+        .animation(.easeInOut(duration: quiet ? 0.12 : 0.26), value: book.choosingTheme)
         .task(id: theme) { if theme == .cloudDream { await library.loadHours() } }
         .dropDestination(for: URL.self) { urls, _ in
             guard book.editing, book.sheet == nil, readable, !urls.isEmpty else { return false }
@@ -163,8 +184,8 @@ private struct DesktopSurface: View {
         ZStack {
             Color.clear.contentShape(Rectangle()).onTapGesture { book.menu = false }
             HStack(spacing: 10) {
-                Button { book.present(.settings) } label: { mark(.planet, .planet) }
-                    .help("主题与设置").accessibilityLabel("主题与设置")
+                Button { book.showThemes() } label: { mark(.planet, .planet) }
+                    .help("选择主题 ⇧⌘T").accessibilityLabel("选择主题")
                 Button { book.searchHistory() } label: { mark(.lens, .lens) }
                     .help("检索 ⌘F").accessibilityLabel("检索")
                 Button {

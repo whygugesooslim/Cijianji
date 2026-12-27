@@ -93,7 +93,7 @@ void render(const Chip &q,float t){
 static void prepare() {
     constexpr int design=2, seed=7;
     points.clear(); dust.clear();
-    if(!sky_paint_strip((uint8_t*)base,W,H,W,SkyFragments,seed,0,nullptr))abort();
+    if(!sky_paint_strip((uint8_t*)base,W,H,W,SkyFragments,seed,0,0,nullptr))abort();
     for(int i=0;i<24;i++){
         sky_paint_stamp((uint8_t*)tiles[i].chip,S,SkyNacre,i+1);
         sky_paint_rim((uint8_t*)tiles[i].rim,S,(uint8_t*)tiles[i].chip,S,SkyFacetEdge);

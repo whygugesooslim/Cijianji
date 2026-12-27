@@ -48,6 +48,117 @@ final class ConcurrentPassageTests: XCTestCase {
         _ = try await folder.writePage(page)
     }
 
+    func testLateDraftCanStillBeEditedOrDeletedByItsWriterAfterPeerSeals() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for delete in [false, true] {
+            for (shared, publishFirst) in [(false, false), (false, true), (true, false), (true, true)] {
+                let folder = MemoryFolder()
+                let stores = try (0..<3).map { _ in try JournalStore(folder: root.appending(path: UUID().uuidString)) }
+                let a = stores[0], b = stores[1]
+                let original = Sample.note("封存时的原页", at: t - 10)
+                if shared {
+                    try await share(original, from: a, with: b, in: folder)
+                    try await stores[2].enableTestFolder()
+                } else {
+                    for store in stores { try await store.enableTestFolder() }
+                }
+                try await Sample.write(a, [original], at: t, mode: .seal)
+                let draft = shared ? edited(original, "同一次落笔改稿", at: t + 1)
+                    : Sample.note("隔着时差写下的草稿", at: t + 1)
+                try await Sample.write(b, [draft], at: t + 1)
+                try await b.synchronize(with: folder)
+                try await a.synchronize(with: folder)
+                let separate = try await a.entry(day)
+                XCTAssertEqual(separate?.late, [draft])
+                try await stores[2].synchronize(with: folder)
+                let final = edited(draft, "窗外已经天亮", at: t + 2)
+                try await Sample.write(b, delete ? [] : [final], at: t + 2)
+                if publishFirst { await folder.delayNewestPageOnce() }
+                try await b.synchronize(with: folder)
+                let writes = await folder.puts
+                try await stores[2].synchronize(with: folder)
+                let afterReading = await folder.puts
+                XCTAssertEqual(afterReading, writes, "只接收的第三台设备不该成为作者")
+                for store in [a, b, stores[2], a] { try await store.synchronize(with: folder) }
+                let expected = try await a.entry(day)
+                XCTAssertEqual(expected?.passages, [original])
+                XCTAssertEqual(expected?.manualSeal, t)
+                XCTAssertEqual(expected?.late, delete ? [] : [final])
+                XCTAssertEqual(expected?.removals[draft.id], delete ? t + 2 : nil)
+                for store in stores {
+                    let result = try await store.entry(day)
+                    let pending = try await store.hasIncomingWriting()
+                    XCTAssertEqual(result, expected)
+                    XCTAssertFalse(pending)
+                }
+            }
+        }
+    }
+
+    func testConcurrentDraftChangesKeepOriginalEvenWhenItSharesAnID() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        enum Rival: CaseIterable { case earlierDeletion, laterDeletion, edit }
+        for (rival, shared) in Rival.allCases.flatMap({ [($0, false), ($0, true)] }) {
+            let folder = MemoryFolder()
+            let stores = try (0..<4).map { _ in try JournalStore(folder: root.appending(path: UUID().uuidString)) }
+            let a = stores[0], b = stores[1], c = stores[2], base = Sample.note("未封的另一次落笔")
+            try await share(base, from: a, with: b, in: folder)
+            for store in stores.suffix(2) { try await store.enableTestFolder() }
+            if shared { try await c.synchronize(with: folder) }
+            let original = shared ? base : Sample.note("原页", at: t - 20)
+            let frozen = try await Sample.write(c, [original], at: shared ? t + 0.5 : t - 10, mode: .seal)
+            if !shared, rival == .edit {
+                // C has already shelved the base. Neither writer has seen C.
+                let index = await folder.inventory().pages.count
+                try await c.synchronize(with: folder)
+                await folder.setPages(missing: index)
+            }
+            let photo = MediaFile(name: "山中.jpg"), bytes = Data([12, 15, 24])
+            try b.media.save(bytes, as: photo)
+            var edit = edited(base, "雾散了", at: t + 2)
+            edit.blocks.append(DiaryBlock(kind: .photo, text: "远山", assets: [photo]))
+            let other = rival == .edit ? [edited(base, "山路弯弯", at: t + 1)] : []
+            let first = rival != .laterDeletion
+            let competing = try await Sample.write(a, other, at: first ? t + 1 : t + 3)
+            let changed = try await Sample.write(b, [edit], at: t + 2)
+            let index = await folder.inventory().pages.count
+            try await (first ? a : b).synchronize(with: folder)
+            if shared {
+                // C has already accepted one change beside its frozen copy.
+                // Hide both publications until the other edit is uploaded.
+                try await c.synchronize(with: folder)
+                await folder.setPages(missing: index)
+            }
+            let local = try await c.entry(day)
+            await folder.delayNewestPageOnce()
+            try await (first ? b : a).synchronize(with: folder)
+            await folder.setPages()
+            let incoming = shared ? [first ? changed : competing] : [competing, changed]
+            try await expectConflict(c, in: folder, keeping: local, waitingFor: incoming, dirty: !shared && rival != .edit)
+            let review = try await c.review(day, cipher: folder.cipher)
+            XCTAssertTrue(review.canKeepAll)
+            XCTAssertEqual(review.includesDeletion(in: competing), rival != .edit)
+            XCTAssertFalse(review.includesDeletion(in: changed))
+            try await c.keepAll(review, with: folder, cipher: folder.cipher)
+            let kept = try await c.entry(day)
+            XCTAssertEqual(kept?.passages, frozen.passages)
+            XCTAssertEqual(kept?.fixedIDs, frozen.fixedIDs)
+            XCTAssertEqual(kept?.manualSeal, frozen.manualSeal)
+            let late = try XCTUnwrap(kept?.late)
+            XCTAssertEqual(late.map(\.plainText).sorted(), (other + [edit]).map(\.plainText).sorted())
+            XCTAssertTrue(late.contains(edit))
+            XCTAssertEqual(kept?.unsealedLate, Set(late.map(\.id)))
+            for store in [c, a, b, stores[3], c] {
+                try await store.synchronize(with: folder)
+                let value = try await store.entry(day)
+                XCTAssertEqual(value, kept)
+                XCTAssertEqual(try store.media.load(photo), bytes)
+            }
+        }
+    }
+
     func testLegacyDecoderReadsClockedSnapshotAndNewReaderRequiresDeletionClock() throws {
         let cipher = SyncCipher(folderID: "A"), id = legacyOwner.objectID(for: day)
         let base = Sample.note("保留这段"), removed = UUID()

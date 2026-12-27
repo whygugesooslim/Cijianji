@@ -7,9 +7,11 @@ struct DiarySky: View {
     let cloudHours: [Day: Int]?
     let limited: Bool
     let previewing: Bool
+    var selector: ScenePortraits?
     var timeline: SkyTimeline {
         let hours = theme == .cloudDream ? cloudHours : nil
-        return layout?.timeline(days, hours: hours) ?? SkyTimeline(days: days, cloudHours: hours)
+        return layout?.timeline(days, hours: hours)
+            ?? SkyTimeline(days: days, cloudHours: hours, largeScreen: SkyPlatform.largeScreen)
     }
     let fingerGlow: Bool
     let visit: Int
@@ -28,6 +30,17 @@ struct DiarySky: View {
     var overview: Binding<Bool> = .constant(false)
     var layout: SkyLayout? = nil
     var history: SkyHistory? = nil
+
+    // Before the first diary opens there is no home surface behind the iPad
+    // fan. Use the normal renderer with an empty sky and no diary interaction.
+    static func preview(_ theme: SkyTheme, selector: ScenePortraits, limited: Bool) -> some View {
+        DiarySky(days: [], focus: nil, theme: theme, cloudHours: [:], limited: limited,
+                 previewing: true, selector: selector, fingerGlow: false, visit: 0,
+                 painted: { _ in }, onCompose: {}, bookmark: nil, onVisible: { _ in },
+                 onRead: { _, _ in }, cancelRead: {}, onPanel: { _ in }, onRandom: {},
+                 onRevisit: nil, restoreMenu: false)
+            .disabled(true).allowsHitTesting(false).accessibilityHidden(true)
+    }
 
     var body: some View {
         SkyHost(content: self).ignoresSafeArea()
@@ -79,11 +92,12 @@ final class SkySurface: UIView {
             controls.setActionsVisible(active)
         }
     }
-    // A settled choice can replace the paused sky without resuming touches or its clock.
+    // A selector may keep the sky moving while the journal itself has no input.
     private var foreground = false
     private var appPaused = false
     private var scenePaused = false
     private var canPaint: Bool { foreground && !appPaused && !scenePaused && (active || content.previewing) }
+    private var playing: Bool { canPaint && (active || content.selector != nil) }
     private var onscreen: Bool {
         !appPaused && !scenePaused && window?.windowScene?.activationState == .foregroundActive &&
             UIApplication.shared.applicationState == .active
@@ -146,7 +160,10 @@ final class SkySurface: UIView {
         }
         controls.onExit = { [weak self] in self?.settle(.home) }
         controls.onSpread = { [weak self] in self?.compose() }
-        controls.onPinch = { [weak self] in self?.settle(.month) }
+        controls.onPinch = { [weak self] in
+            guard let self, active, !zoom.moving else { return }
+            settle(level == .month ? .year : .month)
+        }
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:))))
         addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover(_:))))
         position(at: content.focus)
@@ -318,7 +335,7 @@ final class SkySurface: UIView {
         if old == nil { guideStart = clock }
         // Let the status bar sample the finished sky, even when a drawer pauses the clock.
         let finished = completion(for: view)
-        let fadeIn = old != nil && motion && window != nil && !content.previewing
+        let fadeIn = old != nil && motion && window != nil && (!content.previewing || content.selector != nil)
         firstFrame = fadeIn ? nil : finished
         renderer = view
         layer.insertSublayer(view.layer, below: controls.layer)
@@ -333,7 +350,7 @@ final class SkySurface: UIView {
             let fade = CABasicAnimation(keyPath: "opacity")
             fade.fromValue = 0
             fade.toValue = 1
-            fade.duration = 0.42
+            fade.duration = ThemeArc.dissolve
             fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             view.layer.add(fade, forKey: "turn")
             CATransaction.commit()
@@ -504,7 +521,7 @@ final class SkySurface: UIView {
         constrained = content.limited || process.isLowPowerModeEnabled ||
             process.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
         if constrained { renderer?.stopPreparing() }
-        if !active || renderer == nil || !onscreen || (!motion && clearAt == nil && !zoom.moving) {
+        if !playing || renderer == nil || !onscreen || (!motion && clearAt == nil && !zoom.moving) {
             link?.invalidate()
             link = nil
             return
@@ -525,11 +542,12 @@ final class SkySurface: UIView {
     }
 
     func advance(_ stamp: TimeInterval) {
-        guard active, onscreen else { return }
+        guard playing, onscreen else { return }
         let dt = CGFloat(min(0.068, max(0, stamp - (previous ?? stamp))))
         previous = stamp
         let wasFlying = finishingPress
         clock += dt
+        if !active { drawFrame(); return }
         if wasFlying && !finishingPress { setClock() }
         if let clearAt, clock >= clearAt {
             touched = nil
@@ -567,6 +585,16 @@ final class SkySurface: UIView {
         // Preserve the outgoing scene while the new material loads. Its targets are no longer live.
         let ready = renderer?.art.theme == content.theme
         if ready { locateDays(&frame) }
+        if ready, let selector = content.selector, selector.painted != content.theme {
+            // Names also change between two daylight scenes. Wait for the
+            // first real frame and ignore a superseded request.
+            Task { @MainActor [weak self] in
+                guard let self, content.selector === selector,
+                      renderer?.art.theme == content.theme, canPaint,
+                      selector.painted != content.theme else { return }
+                selector.painted = content.theme
+            }
+        }
         if ready, content.theme.isDaylight || frame.projection.expanded,
            let hoverPoint, level == .home, drag == nil, !zoom.moving, !controls.menuVisible {
             if frame.projection.expanded { frame.finger = hoverPoint }
@@ -671,7 +699,7 @@ final class SkySurface: UIView {
 
     private func prepareTheme(_ pressing: Bool) {
         guard pressing else { releaseMenu(); return }
-        guard menuPortraits == nil, active, !constrained, !content.limited else { return }
+        guard !SkyPlatform.largeScreen, menuPortraits == nil, active, !constrained, !content.limited else { return }
         let portraits = portraits()
         menuPortraits = portraits
         menuTask = Task { [theme = content.theme] in await portraits.prepareMenu(theme) }
@@ -888,8 +916,8 @@ final class SkySurface: UIView {
         if contact.mode != .tap { controls.setMenu(false, motion: motion) }
         if contact.mode == .pan {
             if level == .home {
-                let distance = SkyProjection(bounds.size, expanded: SkyPlatform.largeScreen).canvas.height
-                scroll.move(to: contact.scroll + contact.offset / distance, in: timeline,
+                let viewport = SkyProjection(bounds.size, expanded: SkyPlatform.largeScreen)
+                scroll.move(to: contact.scroll + viewport.travel(contact.offset), in: timeline,
                             sample: point == prior ? nil : dt)
             } else if motion {
                 swipe = 0.17 * (point.x - contact.origin.x) / max(1, bounds.width)
@@ -972,23 +1000,27 @@ final class SkySurface: UIView {
         drawFrame()
     }
 
-    private func adjacent(older: Bool) {
-        cancelDayOpening()
+    @discardableResult private func adjacent(older: Bool) -> Bool {
         guard let focal = focus,
-              let index = timeline.adjacent(to: focal, level: level, older: older) else { return }
+              let index = timeline.adjacent(to: focal, level: level, older: older) else { return false }
+        cancelDayOpening()
         focus = index
         swipe = !motion ? 0 : older ? -0.15 : 0.15
+        return true
     }
 
     override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
-        guard active else { return false }
+        guard active, !zoom.moving, !timeline.entries.isEmpty else { return false }
         releasedPress = nil
         let older = direction == .down || direction == .right || direction == .previous
         if level == .home {
-            scroll.move(to: scroll.position + (older ? 0.69 : -0.69), in: timeline)
+            let target = min(timeline.last, max(0, scroll.position + (older ? 0.69 : -0.69)))
+            guard older ? target > scroll.position : target < scroll.position else { return false }
+            scroll.stop()
+            scroll.move(to: target, in: timeline)
             focus = timeline.centered(at: scroll.position)
         } else {
-            adjacent(older: older)
+            guard adjacent(older: older) else { return false }
         }
         drawFrame()
         UIAccessibility.post(notification: .pageScrolled, argument: focus.map { timeline.entries[$0].spoken })

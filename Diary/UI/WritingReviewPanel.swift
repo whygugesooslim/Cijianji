@@ -37,7 +37,7 @@ struct WritingReviewPanel: View {
                 Button("重新核对") { request = UUID() }
             } else if let review {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 26) {
                         version("这台设备", review.local)
                         ForEach(Array(review.incoming.enumerated()), id: \.offset) { i, entry in
                             version("来稿 \(i + 1)", entry)
@@ -107,24 +107,43 @@ struct WritingReviewPanel: View {
         notice = FolderSync.explanation(error)
     }
 
-    @ViewBuilder private func version(_ title: String, _ page: JournalEntry?) -> some View {
-        Text(title).font(.headline).foregroundStyle(WritingInk.gold)
-        if let page, !page.isEmpty {
-            ForEach(page.passages + page.late) { part in
-                VStack(alignment: .leading, spacing: 7) {
-                    ForEach(part.blocks) { block in
-                        if !block.assets.isEmpty {
-                            Text(block.mediaLabel).font(.callout).foregroundStyle(.secondary)
-                        }
-                        if !block.text.isEmpty { Text(verbatim: block.text) }
-                    }
-                    if let stamp = part.beganAt, part.dateOnly != true {
-                        Text(stamp, format: .dateTime.hour().minute().timeZone(.specificName(.short)))
-                            .environment(\.timeZone, TimeZone(secondsFromGMT: part.offsetSeconds) ?? .gmt)
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+    private func version(_ title: String, _ page: JournalEntry?) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.headline).foregroundStyle(WritingInk.gold)
+            if let page, !page.isEmpty {
+                if !page.passages.isEmpty { passages(page.passages) }
+                if !page.late.isEmpty {
+                    Text(page.additionalTitle).font(.subheadline).foregroundStyle(.secondary)
+                    passages(page.late)
                 }
+                if review?.includesDeletion(in: page) == true {
+                    Text("部分落笔已删除").font(.callout).foregroundStyle(.secondary)
+                }
+            } else { Text("这份记录已删除或没有正文。").foregroundStyle(.secondary) }
+        }
+    }
+
+    // A passage ID is unique only within a page. A shared lazy stack
+    // flattens adjacent ForEach lists and can drop the other versions.
+    private func passages(_ parts: [Passage]) -> some View {
+        LazyVStack(alignment: .leading, spacing: 18) {
+            ForEach(parts) { passage($0) }
+        }
+    }
+
+    private func passage(_ part: Passage) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(part.blocks) { block in
+                if !block.assets.isEmpty {
+                    Text(block.mediaLabel).font(.callout).foregroundStyle(.secondary)
+                }
+                if !block.text.isEmpty { Text(verbatim: block.text) }
             }
-        } else { Text("这份记录已删除或没有正文。").foregroundStyle(.secondary) }
+            if let stamp = part.beganAt, part.dateOnly != true {
+                Text(stamp, format: .dateTime.hour().minute().timeZone(.specificName(.short)))
+                    .environment(\.timeZone, TimeZone(secondsFromGMT: part.offsetSeconds) ?? .gmt)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }

@@ -120,16 +120,28 @@ struct DesktopLibraryPanel: View {
         }
     }
 
+    private func address(_ destination: FolderSync.Destination, prefix: String = "") -> some View {
+        HStack {
+            Text(prefix + destination.title).font(.title3).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            Text("目录编号 \(destination.number)").font(.callout).monospacedDigit().fixedSize()
+                .foregroundStyle(WritingInk.moon.opacity(0.68))
+        }
+    }
+
     @ViewBuilder private var folder: some View {
-        if let link = sync.link {
-            Text(link.name).font(.title3).lineLimit(1).truncationMode(.middle)
+        if let destination = sync.destination {
+            address(destination)
             if sync.running {
                 HStack {
                     Text("正在同步…")
                     if !job.busy { Button("停止本次同步") { sync.interrupt() } }
                 }
-            } else if let date = sync.lastCheck {
-                Text("上次核对文件夹  \(date.formatted(date: .abbreviated, time: .shortened))")
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    if let check = sync.checkSummary { Text(check) }
+                    if let changes = sync.changeSummary { Text(changes) }
+                }
             }
             if sync.limited { Text("低电量模式下，可手动同步。").font(.callout) }
             HStack(spacing: 22) {
@@ -140,8 +152,15 @@ struct DesktopLibraryPanel: View {
                         .accessibilityIdentifier("folder.review")
                 }
                 Spacer()
+                Menu("更换同步文件夹") {
+                    Button("加入已有同步…") { chooseFolder(.join) }
+                    Button("创建同步…") { chooseFolder(.create) }
+                    Divider()
+                    Button("重新选择原文件夹…") { chooseFolder(.renew) }
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+                .accessibilityIdentifier("folder.change")
                 Menu("管理") {
-                    Button("重新选择原文件夹…") { chooseFolder() }
                     Button("整理旧批次") { update(FolderCleanup(archive: nil)) }
                         .accessibilityIdentifier("folder.tidy")
                     if sync.canArchive {
@@ -159,12 +178,16 @@ struct DesktopLibraryPanel: View {
                 .menuStyle(.borderlessButton).fixedSize()
             }
             .disabled(sync.running || sync.configuring)
+            Text(destination.guidance)
+                .font(.callout).foregroundStyle(WritingInk.moon.opacity(0.68))
         } else {
             Text("在自己的设备间同步").font(.title3)
-            Text("在 iCloud 云盘或其他可用位置选一个专用空文件夹。已有同步日记时，选择同一文件夹，输入同步恢复密钥。")
+            Text(FolderSync.setupGuide)
                 .lineSpacing(4)
             HStack(spacing: 20) {
-                Button("选择文件夹…") { chooseFolder() }.foregroundStyle(WritingInk.gold)
+                Button("创建同步…") { chooseFolder(.create) }.foregroundStyle(WritingInk.gold)
+                    .accessibilityIdentifier("folder.create")
+                Button("加入已有同步…") { chooseFolder(.join) }.foregroundStyle(WritingInk.gold)
                     .accessibilityIdentifier("folder.choose")
                 if !sync.savedFolders.isEmpty {
                     Button("忘记本机同步密钥…") { forgetting = sync.savedFolders }
@@ -174,11 +197,10 @@ struct DesktopLibraryPanel: View {
         }
     }
 
-    private func chooseFolder() {
+    private func chooseFolder(_ intent: FolderIntent) {
         run {
-            let url = try await job.open("选择此间集专用的同步文件夹")
-            guard !sync.running else { throw JournalFailure.busy }
-            await sync.select(url)
+            let url = try await job.open(intent == .create ? "选择专用空文件夹" : "选择已设置同步的文件夹")
+            await sync.select(url, for: intent)
         }
     }
 
@@ -198,8 +220,9 @@ struct DesktopLibraryPanel: View {
     }
 
     @ViewBuilder private func pairing(_ request: FolderSync.Pairing) -> some View {
-        Text(request.choice.link.name).font(.title3).lineLimit(1).truncationMode(.middle)
-        Text("连接后会合并各设备的日记和附件，之后的修改与删除也会同步。").font(.callout)
+        if let origin = request.origin { address(origin, prefix: "原文件夹  ") }
+        address(request.destination, prefix: request.changing ? "新文件夹  " : "")
+        Text(request.explanation).font(.callout).fixedSize(horizontal: false, vertical: true)
         if let key = request.creating, !confirming {
             Text("请按顺序另存同步恢复密钥，仅在此显示一次。它与备份恢复密钥分开使用。")
             DesktopKeyGroups(groups: key.groups)
@@ -212,21 +235,22 @@ struct DesktopLibraryPanel: View {
                 .onSubmit { connect(request) }
         }
         HStack(spacing: 20) {
-            Button(request.creating != nil && !confirming ? "已记下，开始核对" : "连接并同步") {
+            Button(request.creating != nil && !confirming ? "已记下，开始核对" : request.action) {
                 if request.creating != nil && !confirming { confirming = true; return }
                 connect(request)
             }
             .foregroundStyle(WritingInk.gold)
             .accessibilityIdentifier(request.creating != nil && !confirming ? "folder.saved" : "folder.confirm")
-            .disabled(!request.returning && (request.creating == nil || confirming) && answer.isEmpty)
+            .disabled(sync.running || (!request.returning && (request.creating == nil || confirming) && answer.isEmpty))
             Button("取消") { sync.cancelPairing(); job.message = nil }
                 .keyboardShortcut(.cancelAction)
                 .accessibilityIdentifier("folder.cancel")
+            if sync.running { Text("正在完成原文件夹的同步。").font(.callout) }
         }
     }
 
     private func connect(_ request: FolderSync.Pairing) {
-        guard request.returning || !answer.isEmpty else { return }
+        guard !sync.running, request.returning || !answer.isEmpty else { return }
         run {
             try await sync.confirm(request, input: answer)
             answer = ""

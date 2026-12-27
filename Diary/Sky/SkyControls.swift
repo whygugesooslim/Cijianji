@@ -327,6 +327,12 @@ final class SkyControls: UIView {
         ])
         title.accessibilityIdentifier = level == .home ? nil : level == .month ? "sky.month" : "sky.year"
         title.accessibilityLabel = level == .month ? "\(year)年\(month)" : "\(year)年"
+        let name = level == .month ? "查看年览" : "回到月览"
+        title.accessibilityCustomActions = level == .home ? nil : [UIAccessibilityCustomAction(name: name) { [weak self] _ in
+            guard let self, !accessibilityElementsHidden, lastLevel == level, let onPinch else { return false }
+            onPinch()
+            return true
+        }]
     }
 
     // A UIKit container can keep publishing virtual elements even when

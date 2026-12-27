@@ -9,6 +9,7 @@ private let width = 1440, height = 3132, frames = 144
 private let rgb = CGColorSpace(name: CGColorSpace.sRGB)!
 private let resources = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 private let output = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+private let tilesOnly = CommandLine.arguments.last == "tiles"
 
 private enum Failure: Error { case source(String), invalidImage, texture, video(String), frame(Int) }
 
@@ -56,7 +57,7 @@ private func portrait(_ name: String, _ image: CGImage, moving: Bool) throws {
     let page = try canvas(width, height)
     page.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
     guard let still = page.makeImage() else { throw Failure.invalidImage }
-    try jpeg(still, name)
+    if !tilesOnly { try jpeg(still, name) }
 
     let card = try canvas(480, 332)
     card.translateBy(x: 240, y: 166)
@@ -71,6 +72,16 @@ private func portrait(_ name: String, _ image: CGImage, moving: Bool) throws {
 }
 
 private func movie(_ name: String, rate: Int, paint: (Int, UnsafeMutableRawPointer, Int) throws -> Void) async throws {
+    // Desktop uses the live renderer. Only its thumbnail needs frame zero.
+    if tilesOnly {
+        let format = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+        guard let page = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                   bytesPerRow: width * 4, space: rgb, bitmapInfo: format),
+              let pixels = page.data else { throw Failure.invalidImage }
+        try paint(0, pixels, page.bytesPerRow)
+        guard let image = page.makeImage() else { throw Failure.invalidImage }
+        return try portrait(name, image, moving: true)
+    }
     let url = output.appendingPathComponent("Arc" + name + ".mp4")
     let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
     let input = AVAssetWriterInput(mediaType: .video, outputSettings: [

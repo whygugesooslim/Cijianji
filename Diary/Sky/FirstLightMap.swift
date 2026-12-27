@@ -3,6 +3,7 @@ import Foundation
 /// The phone sky and the offline renderer share their sampling dimensions.
 enum SkyCanvas {
     static let aspect: CGFloat = 2.0625
+    static let wideAspect: CGFloat = 0.80
     static let period: CGFloat = 2.555
     static let coverage: CGFloat = 1.2
 
@@ -15,9 +16,9 @@ enum FirstLightMap {
     static let bankLength: CGFloat = 1.2
     private static let sourceHeight = SkyCanvas.period * 13 / 6
 
-    static func opening(at y: CGFloat) -> SkyDayRow {
+    static func opening(at y: CGFloat, aspect: CGFloat = SkyCanvas.aspect) -> SkyDayRow {
         let scale: CGFloat = 0.934
-        let v = 1719.0 / 2856 + (y - 0.5) * scale * SkyCanvas.aspect / sourceHeight
+        let v = 1719.0 / 2856 + (y - 0.5) * scale * aspect / sourceHeight
         return SkyDayRow(x: 0.503, y: Float(v), scale: Float(scale))
     }
 

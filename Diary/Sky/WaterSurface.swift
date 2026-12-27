@@ -73,13 +73,11 @@ final class WaterSurface {
 
     func draw(_ f: SkyFrame, art: SkyArt) {
         guard f.home > 0, let bed = art.field.gpu?.texture else { layer.isHidden = true; return }
-        let width = min(f.constrained ? 576 : 768, Int(ceil(2*f.width)))
-        let height = Int(ceil(CGFloat(width)*f.height/f.width))
         layer.frame = CGRect(origin: .zero, size: f.size)
         layer.opacity = Float(f.home * (1 - f.lift * 0.86))
-        let outputSize = CGSize(width: width, height: height)
+        let outputSize = f.surfaceSize(phoneWidth: 768)
         if layer.drawableSize != outputSize { layer.drawableSize = outputSize }
-        let resolution = f.constrained ? 256 : 336
+        let resolution = f.projection.expanded ? (f.constrained ? 368 : 600) : (f.constrained ? 256 : 336)
         let aspect = f.projection.expanded ? min(4, max(0.25, f.height / f.width)) : 13.0 / 6
         let w = f.projection.expanded ? Int((CGFloat(resolution) * sqrt((13.0 / 6) / aspect)).rounded()) : resolution
         let h = Int((CGFloat(w) * aspect).rounded())

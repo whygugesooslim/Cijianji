@@ -10,6 +10,8 @@ actor MemoryFolder: SyncRepository {
     private var media = [String: SyncAsset]()
     private var failOne = false
     private var delayed = false
+    private var missing: Int?
+    private var waiting: Int?
     private var pauseAt: Int?
     private var afterSave: (@Sendable () async throws -> Void)?
     private(set) var puts = 0
@@ -27,16 +29,21 @@ actor MemoryFolder: SyncRepository {
     func failFirstItem() { failOne = true }
     func interrupt(after count: Int) { pauseAt = count }
     func delayNewestPageOnce() { delayed = true }
+    func setPages(missing: Int? = nil, waiting: Int? = nil) {
+        self.missing = missing
+        self.waiting = waiting
+    }
     private func name(_ index: Int) -> String { String(format: "%08d", index) }
     func inventory() -> SyncInventory {
         defer { delayed = false }
         let visible = batches.indices.dropLast(delayed ? 1 : 0)
-        return SyncInventory(pages: Set(visible.map(name)), originals: Set(media.keys))
+        return SyncInventory(pages: Set(visible.filter { $0 != missing }.map(name)), originals: Set(media.keys))
     }
 
     func readPage(_ id: String) throws -> [String: Data] {
         guard let index = Int(id), batches.indices.contains(index) else { throw FolderFailure.invalidObject }
         offsets.append(index)
+        if index == waiting { throw FolderFailure.waiting }
         if index == pauseAt { pauseAt = nil; throw FolderFailure.unavailable }
         return batches[index]
     }
@@ -610,6 +617,8 @@ final class SynchronizationTests: XCTestCase {
         var old = JournalEntry(day: Day(t, zone: .gmt), passages: [p0])
         old.seal(at: t + 16)
         old.late = [p16] // Before fixedLateAt, this page had no per-passage proof.
+        let replay = old.merging(JournalEntry(day: old.day, passages: [p16]))
+        XCTAssertNil(replay.unsealedLate, "相同的普通稿不能解除旧版封存保护")
         try await store.enableTestFolder()
         try await folder.seed(old, id: "entry-old")
         try await store.synchronize(with: folder)
@@ -627,6 +636,10 @@ final class SynchronizationTests: XCTestCase {
         let resolved = try await store.entry(old.day)
         XCTAssertEqual(resolved?.late, [p16])
         XCTAssertEqual(resolved?.fixedLateAt?[p16.id], t + 60)
+        var invalid = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(resolved)) as? [String: Any])
+        invalid["unsealedLate"] = [p16.id.uuidString]
+        let mixed = try JSONDecoder().decode(JournalEntry.self, from: JSONSerialization.data(withJSONObject: invalid))
+        XCTAssertThrowsError(try mixed.validate())
     }
 
     func testMoveBackKeepsBothOfflineVersionsAndOriginalsInEitherOrder() async throws {

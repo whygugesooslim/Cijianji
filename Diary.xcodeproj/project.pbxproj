@@ -54,6 +54,13 @@
 		DA7A00000000000000003015 /* ArcWater.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002015 /* ArcWater.mp4 */; };
 		DA7A00000000000000003016 /* ArcWaterTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002016 /* ArcWaterTile.jpg */; };
 		DA7A00000000000000003900 /* Diary.icns in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002900 /* Diary.icns */; };
+		DA7A00000000000000004001 /* ArcCloudTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002001 /* ArcCloudTile.jpg */; };
+		DA7A00000000000000004004 /* ArcCrystalTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002004 /* ArcCrystalTile.jpg */; };
+		DA7A00000000000000004007 /* ArcFragmentsTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002007 /* ArcFragmentsTile.jpg */; };
+		DA7A00000000000000004009 /* ArcGalaxyTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002009 /* ArcGalaxyTile.jpg */; };
+		DA7A00000000000000004011 /* ArcNebulaTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002011 /* ArcNebulaTile.jpg */; };
+		DA7A00000000000000004013 /* ArcStarlightTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002013 /* ArcStarlightTile.jpg */; };
+		DA7A00000000000000004016 /* ArcWaterTile.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA7A00000000000000002016 /* ArcWaterTile.jpg */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -143,6 +150,7 @@
 				Privacy/PrivacyGate.swift,
 				Resources/Assets.xcassets,
 				Resources/Launch.storyboard,
+				Resources/LaunchPad.storyboard,
 				Sky/DiarySky.swift,
 				Sky/SkyControls.swift,
 				Sky/SkyGestureGuide.swift,
@@ -158,7 +166,6 @@
 				UI/SyncKeyPanel.swift,
 				UI/ThemeArc.swift,
 				UI/ThemeSelector.swift,
-				UI/ThemeTitle.swift,
 				UI/TransferPanels.swift,
 			);
 			target = DA7A00000000000000000014 /* DiaryMac */;
@@ -476,7 +483,16 @@
 		DA7A00000000000000000064 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (DA7A00000000000000003900 /* Diary.icns in Resources */, );
+			files = (
+				DA7A00000000000000003900 /* Diary.icns in Resources */,
+				DA7A00000000000000004001 /* ArcCloudTile.jpg in Resources */,
+				DA7A00000000000000004004 /* ArcCrystalTile.jpg in Resources */,
+				DA7A00000000000000004007 /* ArcFragmentsTile.jpg in Resources */,
+				DA7A00000000000000004009 /* ArcGalaxyTile.jpg in Resources */,
+				DA7A00000000000000004011 /* ArcNebulaTile.jpg in Resources */,
+				DA7A00000000000000004013 /* ArcStarlightTile.jpg in Resources */,
+				DA7A00000000000000004016 /* ArcWaterTile.jpg in Resources */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
