@@ -1,12 +1,13 @@
+import DiaryDomain
 import Foundation
 import SQLCipher
 
 extension JournalStore {
-    func skyHistory(today: Day) throws -> (Set<Day>, Day?) {
+    func skyHistory(today: Day) async throws -> (Set<Day>, Day?) {
         guard writing == nil else { return ([], nil) }
         let live = URL.applicationSupportDirectory.appending(path: "Notebook", directoryHint: .isDirectory)
         let defaults: UserDefaults? = folder.standardizedFileURL == live.standardizedFileURL ? .standard : nil
-        return try db.skyHistory(today: today, defaults: defaults)
+        return try await readDuringRestore { try db.skyHistory(today: today, defaults: defaults) }
     }
 
     func remember(lights: [Day] = [], visit: Day? = nil, access: UUID) throws {

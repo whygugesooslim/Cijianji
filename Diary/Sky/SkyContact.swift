@@ -11,6 +11,7 @@ struct SkyContact {
     private(set) var previous: TimeInterval
     private(set) var mode = Mode.tap
     private(set) var offset: CGFloat = 0
+    private var movesAcross = false
     private(set) var target: Int?
     private var acquired = false
     let holdsEmptySpace: Bool
@@ -25,7 +26,7 @@ struct SkyContact {
         self.scroll = scroll
     }
 
-    mutating func move(to next: CGPoint, time: TimeInterval, home: Bool) {
+    mutating func move(to next: CGPoint, time: TimeInterval, home: Bool, wide: Bool = false) {
         let dx = next.x - origin.x, dy = next.y - origin.y
         let distance = hypot(dx, dy)
         let step = next.y - point.y
@@ -43,17 +44,19 @@ struct SkyContact {
                 mode = .seek
             } else {
                 mode = .pan
-                offset = dy * max(0, 1 - 9 / distance)
+                movesAcross = wide && abs(dx) > abs(dy)
+                offset = (movesAcross ? dx : dy) * max(0, 1 - 9 / distance)
             }
         case .seek:
             // A flick after exploring should still turn the page, never open an entry.
             let sideways = abs(next.x - point.x)
             if abs(step) > max(6, 480 * dt, sideways * 1.3) || sideways > max(9, 690 * dt) {
                 mode = .pan
-                offset = step
+                movesAcross = wide && sideways > abs(step)
+                offset = movesAcross ? next.x - point.x : step
             }
         case .pan:
-            offset += step
+            offset += movesAcross ? next.x - point.x : step
         }
     }
 

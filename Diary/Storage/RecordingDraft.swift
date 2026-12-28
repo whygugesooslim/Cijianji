@@ -1,4 +1,5 @@
 import AVFAudio
+import DiaryDomain
 import Foundation
 
 /// A recorder owns one protected staging directory. The tiny receipt is
@@ -6,6 +7,7 @@ import Foundation
 struct RecordingDraft: Sendable {
     private static let prefix = ".record-"
     let folder: URL
+    private let capture: DirectoryLease?
     private let initial: Receipt
     private let audio: FileFrames.MediaWriter
     private let info: FileFrames.MediaWriter
@@ -28,13 +30,7 @@ struct RecordingDraft: Sendable {
             guard !entry.media.contains(where: { $0.id == file.id }) else { return false }
             let part = Passage(id: passage, beganAt: began, modifiedAt: began, offsetSeconds: offset,
                                blocks: [DiaryBlock(kind: .audio, assets: [file])])
-            if entry.sealedAt == nil {
-                entry.passages.append(part)
-                entry.passages.sort(by: Passage.chronological)
-            } else {
-                entry.late.append(part)
-                entry.late.sort(by: Passage.chronological)
-            }
+            entry.appendUnsealed([part])
             try entry.validate()
             return true
         }
@@ -60,6 +56,8 @@ struct RecordingDraft: Sendable {
             flags.isExcludedFromBackup = true
             try directory.setResourceValues(flags)
             folder = directory
+            // A locked visit already reserves all of its contents until handoff.
+            capture = try store.writing == nil ? DirectoryLease(directory) : nil
             encrypted = key != nil
             initial = Receipt(day: day, began: began, offset: zone.secondsFromGMT(for: began),
                               passage: UUID(), file: file)
@@ -80,46 +78,57 @@ struct RecordingDraft: Sendable {
         return file
     }
 
-    func discard() { try? FileManager.default.removeItem(at: folder) }
+    func discard() {
+        try? FileManager.default.removeItem(at: folder)
+        capture?.release()
+    }
 
     @concurrent func commit(_ file: MediaFile, to vault: MediaVault) async throws {
         try Task.checkCancellation()
         guard file.id == initial.file.id, file.name == initial.file.name, file.duration >= 0.1,
               vault.directory.deletingLastPathComponent().standardizedFileURL.path ==
                 folder.deletingLastPathComponent().standardizedFileURL.path else { throw JournalFailure.invalid }
+        let recording = try DirectoryLease(folder)
+        defer { withExtendedLifetime(recording) {} }
         vault.beginWriteActivity()
         defer { vault.endWriteActivity() }
         let fm = FileManager.default
+        let proof: AttachmentProof
         if !fm.fileExists(atPath: audio.target.path) {
             var receipt = initial
             receipt.file = file
             try receipt.save(using: info, replacing: true)
-            try Self.stage(input, using: audio, encrypted: encrypted)
+            proof = try Self.stage(input, using: audio, encrypted: encrypted)
+        } else {
+            proof = try MediaVault(directory: folder, session: vault.session).proof(file.fileName)
         }
         // No live access is needed above. A locked diary leaves the sealed
         // frames here until the next unlock. Authenticate with the live key
         // before moving anything to Media, including on an in-process retry.
         _ = try Self.read(folder, id: file.id, session: vault.session)
         try Self.publish(audio.target, file: file, to: vault)
+        vault.rememberWrite(proof)
     }
 
-    private static func stage(_ raw: URL, using writer: FileFrames.MediaWriter, encrypted: Bool) throws {
+    private static func stage(_ raw: URL, using writer: FileFrames.MediaWriter, encrypted: Bool) throws -> AttachmentProof {
         let fm = FileManager.default
         guard try FileFrames.regularSize(raw) > 0 else { throw JournalFailure.invalid }
+        let source = MediaVault(directory: raw.deletingLastPathComponent())
+        let name = writer.target.lastPathComponent
         if encrypted {
-            try MediaVault(directory: raw.deletingLastPathComponent()).withInput(raw) { size, read in
-                try writer.write(size: size) { count in
-                    try Task.checkCancellation()
-                    return try read(count)
-                }
+            let proof = try source.withOriginal(raw.lastPathComponent) { size, read in
+                try writer.write(size: size, read: read)
             }
             try fm.removeItem(at: raw)
+            return AttachmentProof(fileName: name, size: proof.size, digest: proof.digest)
         } else {
             try fm.moveItem(at: raw, to: writer.target)
+            return try source.proof(name)
         }
     }
 
-    private static func publish(_ staged: URL, file: MediaFile, to vault: MediaVault) throws {
+    private static func publish(_ staged: URL, file: MediaFile, to vault: MediaVault,
+                                replacingEmpty: Bool = false) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: vault.directory, withIntermediateDirectories: true,
                                attributes: [.protectionKey: FileProtectionType.complete])
@@ -127,7 +136,13 @@ struct RecordingDraft: Sendable {
               try FileFrames.regularSize(staged) > 0 else { throw JournalFailure.invalid }
         try Task.checkCancellation()
         _ = try vault.session.read()
-        try fm.moveItem(at: staged, to: vault.url(for: file))
+        let target = vault.url(for: file)
+        if replacingEmpty {
+            guard try isEmpty(target, in: vault) else { throw JournalFailure.invalid }
+            _ = try fm.replaceItemAt(target, withItemAt: staged, options: .usingNewMetadataOnly)
+        } else {
+            try fm.moveItem(at: staged, to: target)
+        }
     }
 
     static func pending(in library: URL) throws -> [URL] {
@@ -185,8 +200,26 @@ struct RecordingDraft: Sendable {
         guard try vault.digest(destination) == source.digest(file) else { throw JournalFailure.invalid }
     }
 
+    private static func isEmpty(_ file: URL, in media: MediaVault? = nil) throws -> Bool {
+        let bytes = try FileFrames.regularSize(file)
+        if bytes == 0 {
+            // Metadata alone doesn't establish read access to a protected file.
+            let input = try FileHandle(forReadingFrom: file)
+            defer { try? input.close() }
+            guard try FileFrames.atEnd(input) else { throw JournalFailure.invalid }
+            return true
+        }
+        // A header-sized ciphertext may also be a damaged recording.
+        guard let media, bytes == FileFrames.headerLength, try media.session.read() != nil else { return false }
+        try media.withInput(file) { size, _ in
+            guard size == 0 else { throw JournalFailure.invalid }
+        }
+        return true
+    }
+
     static func recover(_ folder: URL, to media: MediaVault, keepingFragmentsIn vault: MediaVault,
-                        interrupted: inout Bool) throws -> Receipt? {
+                        interrupted: inout Bool,
+                        canPublish: (MediaFile, AttachmentProof?) throws -> Bool) throws -> Receipt? {
         let fm = FileManager.default
         guard let id = id(of: folder),
               try fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType == .typeDirectory
@@ -201,10 +234,25 @@ struct RecordingDraft: Sendable {
             name.hasPrefix(".") && name.hasSuffix(".partial") &&
                 UUID(uuidString: String(name.dropFirst().dropLast(".partial".count))) != nil
         }) else { throw JournalFailure.invalid }
-        let hasRaw = names.contains(raw.lastPathComponent)
-        let hasStage = names.contains(staged.lastPathComponent)
-        let published = try !media.isMissing(staged.lastPathComponent)
-        if !hasRaw && !hasStage && !published && !names.contains(id.uuidString + ".info") { return nil }
+        try media.checkDirectory()
+        let source = MediaVault(directory: folder, session: media.session)
+        let hasRaw = try names.contains(raw.lastPathComponent) && !isEmpty(raw)
+        let stagedExists = names.contains(staged.lastPathComponent)
+        let hasStage = try stagedExists && !isEmpty(staged, in: source)
+        let targetExists = try !media.isMissing(staged.lastPathComponent)
+        let emptyTarget = try targetExists && isEmpty(target, in: media)
+        let published = targetExists && !emptyTarget
+        if !hasRaw && !hasStage && !targetExists && !names.contains(id.uuidString + ".info") { return nil }
+        func finishWithoutAudio() throws -> Receipt? {
+            if emptyTarget {
+                let file = MediaFile(id: id, name: "录音.m4a")
+                guard try canPublish(file, nil), try isEmpty(target, in: media) else { throw JournalFailure.invalid }
+                try Task.checkCancellation()
+                _ = try media.session.read()
+                try media.removeOriginal(at: target)
+            }
+            return nil
+        }
         let info = folder.appending(path: id.uuidString + ".info")
         var receipt: Receipt
         do {
@@ -218,14 +266,11 @@ struct RecordingDraft: Sendable {
             if names.contains(info.lastPathComponent) {
                 try keepFragment(info, id: id, in: vault, suffix: ".info")
             }
-            if hasStage {
-                let source = MediaVault(directory: folder, session: media.session)
-                try keepFragment(staged, id: id, in: vault, from: source)
-            }
+            if hasStage { try keepFragment(staged, id: id, in: vault, from: source) }
             if published { try keepFragment(target, id: id, in: vault, from: media) }
             if hasRaw { try keepFragment(raw, id: id, in: vault) }
             interrupted = true
-            return nil
+            return try finishWithoutAudio()
         }
         // Do not hold a half-written encrypted copy alongside the source
         // while retrying a large recording on a nearly full device.
@@ -239,7 +284,7 @@ struct RecordingDraft: Sendable {
         if receipt.file.duration == 0 {
             // A kill between AVAudioRecorder.stop() and the final receipt
             // can leave a valid container. Never guess a broken file's length.
-            guard hasRaw, try FileFrames.regularSize(raw) > 0 else { return nil }
+            guard hasRaw else { return try finishWithoutAudio() }
             let duration: TimeInterval
             do {
                 let sound = try AVAudioFile(forReading: raw)
@@ -248,36 +293,32 @@ struct RecordingDraft: Sendable {
             } catch {
                 try keepFragment(raw, id: id, in: vault)
                 interrupted = true
-                return nil
+                return try finishWithoutAudio()
             }
-            guard duration >= 0.1 else { return nil }
+            guard duration >= 0.1 else { return try finishWithoutAudio() }
             receipt.file.duration = duration
             try receipt.save(using: FileFrames.MediaWriter(target: info, key: media.session.read()), replacing: true)
         }
+        if !published && !hasStage {
+            // The final receipt is durable before staging begins. A recorder
+            // which never produced any bytes cannot be retried on launch.
+            guard hasRaw else {
+                try keepFragment(info, id: id, in: vault, from: source, suffix: ".info")
+                interrupted = true
+                return try finishWithoutAudio()
+            }
+            let key = try media.session.read()
+            if stagedExists { try fm.removeItem(at: staged) }
+            _ = try stage(raw, using: FileFrames.MediaWriter(target: staged, key: key), encrypted: key != nil)
+        }
+        // Verify a staged copy before moving it, especially if the original
+        // already has a digest from an earlier save.
+        let proof = try (published ? media : source).proof(receipt.file.fileName)
         if !published {
-            if !hasStage {
-                // The final receipt is durable before staging begins. A recorder
-                // which never produced any bytes cannot be retried on launch.
-                guard hasRaw, try FileFrames.regularSize(raw) > 0 else {
-                    let source = MediaVault(directory: folder, session: media.session)
-                    try keepFragment(info, id: id, in: vault, from: source, suffix: ".info")
-                    interrupted = true
-                    return nil
-                }
-                let key = try media.session.read()
-                try stage(raw, using: FileFrames.MediaWriter(target: staged, key: key), encrypted: key != nil)
-            }
-            try publish(staged, file: receipt.file, to: media)
+            guard try canPublish(receipt.file, proof) else { throw JournalFailure.invalid }
+            try publish(staged, file: receipt.file, to: media, replacingEmpty: emptyTarget)
         }
-        // Only recovery needs a verification pass. A crash may have happened
-        // just after publication, before the database or its receipt committed.
-        try media.withInput(target) { size, read in
-            guard size > 0 else { throw JournalFailure.invalid }
-            try FileFrames.chunks(size) { count in
-                try Task.checkCancellation()
-                _ = try read(count)
-            }
-        }
+        media.rememberWrite(proof)
         return receipt
     }
 }

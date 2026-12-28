@@ -1,3 +1,4 @@
+import DiaryDomain
 import SwiftUI
 
 /// A few years align to the right of the search label or to the centre of
@@ -27,10 +28,10 @@ struct RevisitYears: View {
                     }
                     .scrollTargetLayout()
                 }
-                .scrollIndicators(.hidden)
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
-                .defaultScrollAnchor(selected == nil ? .trailing : .center, for: .alignment)
+                .defaultScrollAnchor(selected != nil ? .center : (SkyPlatform.largeScreen ? .leading : .trailing),
+                                     for: .alignment)
                 .onChange(of: selected ?? returningTo, initial: true) { old, day in
                     guard days.count > count, let day, let index = days.firstIndex(of: day) else { return }
                     let first = min(max(0, index - count / 2), days.count - count)
@@ -75,6 +76,36 @@ private struct PaperTravel: ViewModifier {
     }
 }
 
+extension PaperMeasure {
+    struct Header {
+        let room: CGFloat
+        let top: CGFloat
+        let bottom: CGFloat
+        let overlap: CGFloat
+
+        init(width: CGFloat, height: CGFloat, paired: Bool, late: Bool, pad: Bool, canOverlap: Bool) {
+            // Keep the date still above a docked keyboard when its suggestion row changes.
+            room = pad ? min(1, max(0, (height - 264) / 80)) : min(1, max(0, (height - 330) / 96))
+            let extra = pad ? min(9, max(0, width - 830) * 0.04) : 0
+            top = pad && width < 420 && !paired ? 48 : 1 + (10 + extra) * room
+            bottom = 7 * room
+            overlap = pad && canOverlap ? PaperMeasure.headerOverlap(width: width, late: late, room: room) : 0
+        }
+    }
+
+    // Use the controls' minimum height. Larger date type can reduce the visible
+    // area, but must never expose a row we did not prepare.
+    @MainActor static func contentViewport(_ available: CGSize, paired: Bool, late: Bool,
+                                          reference: Bool = false, pad: Bool = SkyPlatform.largeScreen) -> CGSize {
+        let paper = viewport(available, paired: paired)
+        let header = Header(width: paper.width, height: available.height, paired: paired,
+                            late: late, pad: pad, canOverlap: !reference)
+        let reserved = switchInset(in: available, paired: paired)
+            + max(0, header.top + 44 + header.bottom - header.overlap)
+        return CGSize(width: paper.width, height: max(1, paper.height - reserved))
+    }
+}
+
 struct JournalPage: View {
     let book: Notebook
     let day: Day
@@ -85,7 +116,7 @@ struct JournalPage: View {
     @State private var selected: Passage?
     @State private var deleting = false
     @State private var sealedDay: Day?
-    @State private var turn = ReaderTurn()
+    @State private(set) var turn = ReaderTurn()
     @GestureState private var dragging = false
     @State private var horizontal: Bool?
     @Environment(\.scenePhase) private var phase
@@ -113,52 +144,22 @@ struct JournalPage: View {
 
     var body: some View {
         GeometryReader { bounds in
-            let room = min(1, max(0, (bounds.size.height - 330) / 96))
-            let width = bounds.size.width
-            ZStack {
-                ForEach(papers) { paper in
-                    VStack(spacing: 0) {
-                        header(paper, room: room)
-                            .padding(.leading, min(72, max(20, width * 0.107)))
-                            .padding(.trailing, max(20, width * 0.075))
-                            .padding(.top, 1 + 10 * room)
-                            .disabled(importing || (writing && book.busy))
-                            .allowsHitTesting(!book.busy && (!turn.engaged || turn.waiting))
-                        composition(paper)
-                            .environment(\.firstScreenImages, paper.images)
-                            .id("\(paper.id)-\(writing)-\(paper.late)")
-                            .transition(.identity)
-                            .disabled(book.busy)
-                            .allowsHitTesting(!turn.engaged)
-                    }
-                    .allowsHitTesting(paper.id == day)
-                    .accessibilityHidden(paper.id != day)
-                    .offset(x: -PageGlide.displacement(from: day, to: paper.id, width: width))
-                    .transition(.identity)
+            if SkyPlatform.largeScreen {
+                let other = book.reference.flatMap { $0.day == day ? nil : $0 }
+                @Bindable var book = book
+                PadSpread(size: bounds.size, day: day, other: other?.day, turned: $book.showingReference) { width in
+                    primary(width: width, height: bounds.size.height)
+                } reference: { width in
+                    if let other { reference(other, width: width, height: bounds.size.height) }
                 }
-            }
-            .modifier(PaperTravel(turn: turn))
-            .frame(width: width)
-            .contentShape(Rectangle())
-            .simultaneousGesture(pageSwipe(width: width), isEnabled: !writing && !importing)
-            .onChange(of: width) { resetTurn() }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if years.count > 1 {
-                    RevisitYears(days: years, selected: day) { target in
-                        guard !book.busy, !book.returning, !importing, let revisit = book.revisit else { return }
-                        if reduceMotion { book.requestRead(target, revisit: revisit) }
-                        else { turn.select(target, in: book, from: day, width: width) }
-                    }
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 4)
-                }
+            } else {
+                primary(width: bounds.size.width, height: bounds.size.height)
             }
         }
         .onChange(of: dragging) { _, down in
             if !down, horizontal != nil { horizontal = nil; turn.end(velocity: 0, cancelled: true) }
         }
         .onChange(of: phase != .active || lock?.covered == true) { _, covered in if covered { resetTurn() } }
-        .onChange(of: book.libraryRevision) { resetTurn() }
         .onChange(of: writing || book.returning) { resetTurn() }
         .onChange(of: reduceMotion) { resetTurn() }
         .onDisappear { resetTurn() }
@@ -182,6 +183,89 @@ struct JournalPage: View {
         }
     }
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private func primary(width: CGFloat, height: CGFloat) -> some View {
+        return ZStack {
+            ForEach(papers) { paper in
+                let date = PaperMeasure.Header(width: width, height: height, paired: book.reference != nil,
+                                               late: paper.late, pad: SkyPlatform.largeScreen, canOverlap: typeSize <= .large)
+                VStack(spacing: -date.overlap) {
+                    header(paper, room: date.room, width: width)
+                        .padding(.leading, leading(width: width))
+                        .padding(.trailing, max(20, width * 0.075))
+                        .padding(.top, date.top)
+                        .padding(.bottom, date.bottom)
+                        .disabled(importing || (writing && book.busy))
+                        .allowsHitTesting(!book.busy && (!turn.engaged || turn.waiting))
+                        .modifier(PaperControls())
+                        .zIndex(1)
+                    composition(paper)
+                        .environment(\.writingImageFailures, writing ? book.session?.imageFailures : nil)
+                        .environment(\.firstScreenImages, paper.images)
+                        .id("\(paper.id)-\(writing)-\(paper.late)-\(isTextOnly(paper))")
+                        .transition(.identity)
+                        .disabled(book.busy)
+                        .allowsHitTesting(!turn.engaged)
+                }
+                .allowsHitTesting(paper.id == day)
+                .accessibilityHidden(true, isEnabled: paper.id != day)
+                .offset(x: -PageGlide.displacement(from: day, to: paper.id, width: width))
+                .transition(.identity)
+            }
+        }
+        .modifier(PaperTravel(turn: turn))
+        .frame(width: width)
+        .contentShape(Rectangle())
+        .simultaneousGesture(pageSwipe(width: width), isEnabled: !writing && !importing)
+        .onChange(of: width) { resetTurn() }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if years.count > 1 {
+                RevisitYears(days: years, selected: day) { target in
+                    guard !book.busy, !book.returning, !importing, let revisit = book.revisit else { return }
+                    if reduceMotion { book.requestRead(target, revisit: revisit) }
+                    else { turn.select(target, in: book, from: day, width: width) }
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 4)
+            }
+        }
+    }
+
+    private func leading(width: CGFloat) -> CGFloat {
+        // The window controls float above a custom header, even when both
+        // pages are visible. Keep the date clear of their touch target.
+        if SkyPlatform.largeScreen && width >= 420 { return PaperMeasure.dateInset(width) }
+        return min(72, max(20, width * 0.107))
+    }
+
+    private func reference(_ other: Notebook.Reference, width: CGFloat, height: CGFloat) -> some View {
+        let paper = Paper(id: other.day, entry: nil, text: other.passages, late: other.late, images: book.referenceImages)
+        let date = PaperMeasure.Header(width: width, height: height, paired: true, late: other.late,
+                                       pad: true, canOverlap: false)
+        return VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                calendar(paper, room: date.room)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("参照 \(other.day.description)")
+                    .accessibilityIdentifier("reference.date")
+                PagePin(pinned: true, action: book.dropReference)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, leading(width: width))
+            .padding(.top, date.top)
+            .padding(.bottom, date.bottom)
+            .modifier(PaperControls())
+            DiaryComposer(passages: .constant(other.passages), editing: false, book: book, isReference: true) { id in
+                guard let part = other.passages.first(where: { $0.id == id }) else { return AnyView(EmptyView()) }
+                return AnyView(Stamp(part: part, editing: false) {})
+            }
+            .environment(\.firstScreenImages, paper.images)
+        }
+    }
+
+    private func isTextOnly(_ paper: Paper) -> Bool { paper.id == day && book.textReading != nil }
+
     private func composition(_ paper: Paper) -> some View {
         let ticket = book.session?.id
         let visible = paper.text ?? book.visible
@@ -194,7 +278,7 @@ struct JournalPage: View {
             }
     }
 
-    private func header(_ paper: Paper, room: CGFloat) -> some View {
+    private func header(_ paper: Paper, room: CGFloat, width: CGFloat) -> some View {
         let day = paper.id
         let sealed = sealedDay == day
         return HStack(alignment: .center, spacing: 6) {
@@ -222,14 +306,25 @@ struct JournalPage: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("书写日期 \(day.description)")
                 .accessibilityIdentifier("entry.date")
+            } else if SkyPlatform.largeScreen && (width < 359 || (paper.late && width < 476)) {
+                Menu {
+                    Button("留作参照", systemImage: "pin", action: book.keepReference)
+                        .accessibilityIdentifier("reader.pin")
+                } label: { calendar(paper, room: room) }
+                .buttonStyle(.plain)
+                .accessibilityLabel("日记 \(day.description)")
+                .accessibilityIdentifier("reader.date")
             } else {
                 calendar(paper, room: room)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("日记 \(day.description)")
                     .accessibilityIdentifier("reader.date")
+                if SkyPlatform.largeScreen {
+                    PagePin(pinned: false, action: book.keepReference)
+                }
             }
             Spacer(minLength: 0)
-            if !writing, paper.entry?.late.isEmpty == false {
+            if !writing, paper.entry?.late.isEmpty == false, paper.entry?.passages.isEmpty == false {
                 Button { book.requestRead(day, late: !paper.late, revisit: book.revisit) } label: {
                     (paper.late ? JournalGlyph.book : JournalGlyph.history).scaleEffect(0.88)
                 }
@@ -237,7 +332,14 @@ struct JournalPage: View {
                 .accessibilityLabel(paper.late ? "回到封存原文" : "查看另存的落笔")
                 .accessibilityIdentifier("reader.late")
             }
-            if writing || paper.entry?.editable(in: book.window) == true {
+            if isTextOnly(paper) {
+                Button { book.requestRead(day, late: paper.late, revisit: book.revisit) } label: {
+                    Image(systemName: "arrow.clockwise").frame(width: 36, height: 44)
+                }
+                .buttonStyle(JournalButtonStyle())
+                .accessibilityLabel("重新载入原件")
+                .accessibilityIdentifier("reader.retry")
+            } else if writing || paper.entry?.editable(in: book.window) == true {
                 DiaryFinishButton(isWriting: writing, action: {
                     if writing { book.perform { try await book.finish() } }
                     else { book.perform { try await book.start(day) } }
@@ -276,7 +378,6 @@ struct JournalPage: View {
                 .allowsHitTesting(!book.returning)
             }
         }
-        .padding(.bottom, 7 * room)
     }
 
     private func calendar(_ paper: Paper, room: CGFloat) -> some View {
@@ -285,11 +386,11 @@ struct JournalPage: View {
             HStack(spacing: 8) {
                 Text(verbatim: String(format: "%04d · %02d", day.year, day.month))
                     .font(.custom("Georgia", size: 12)).tracking(2.8)
-                if writing && book.otherAvailable {
+                if writing && book.otherAvailable && day == self.day {
                     Image(systemName: "chevron.down").font(.system(size: 8)).opacity(0.54)
                 }
                 if paper.late {
-                    Text(paper.entry?.additionalTitle ?? "").font(.caption2)
+                    Text(paper.entry?.additionalTitle ?? "另存").font(.caption2)
                 }
             }
             .foregroundStyle(Self.ivory.opacity(0.71))
@@ -318,8 +419,8 @@ struct JournalPage: View {
                     horizontal = phase == .active && lock?.covered != true &&
                         abs(delta.width) > abs(delta.height) * 1.25 && !book.busy && !book.returning &&
                         (turn.engaged || !turn.seekBounds.contains { $0.contains(value.startLocation) })
-                    if horizontal == true, !reduceMotion, review == nil {
-                        turn.begin(book, day: day, width: width)
+                    if horizontal == true, review == nil {
+                        turn.begin(book, day: day, width: width, reduceMotion: reduceMotion)
                     }
                 }
                 if horizontal == true { turn.move(delta.width) }
@@ -329,12 +430,8 @@ struct JournalPage: View {
                 guard horizontal == true else { return }
                 let dx = value.translation.width
                 let speed = value.velocity.width
-                if reduceMotion || review != nil {
-                    guard PageGlide.advances(dx, velocity: speed, width: width) else { return }
-                    if let review { review() }
-                    else if let target = book.neighbor(of: day, older: dx < 0) {
-                        book.requestRead(target, revisit: book.revisit)
-                    }
+                if let review {
+                    if PageGlide.advances(dx, velocity: speed, width: width) { review() }
                 } else {
                     turn.move(dx)
                     turn.end(velocity: speed)
@@ -358,12 +455,12 @@ private struct Stamp: View {
             VStack(alignment: .trailing, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(JournalTypography.stamp(part.signature)).tracking(0.3).lineLimit(1).minimumScaleFactor(0.78)
-                    if part.place != nil {
+                    if part.displayPlace != nil {
                         Circle().fill(scheme == .light ? WritingInk.gold : Color(red: 1, green: 0.89, blue: 0.7))
                             .frame(width: 3.2, height: 3.2).shadow(color: .orange, radius: 3)
                     }
                 }
-                Text(JournalTypography.stamp(part.place ?? " ")).lineLimit(1).opacity(expanded ? 0.85 : 0)
+                Text(JournalTypography.stamp(part.displayPlace ?? " ")).lineLimit(1).opacity(expanded ? 0.85 : 0)
             }
             .font(.custom("Georgia", size: 11, relativeTo: .caption2))
             .foregroundStyle(scheme == .light ? Color(red: 0.42, green: 0.33, blue: 0.24)
@@ -372,9 +469,9 @@ private struct Stamp: View {
             .padding(.top, 5).contentShape(Rectangle())
         }
         .buttonStyle(PaperTapStyle())
-        .disabled(!editing && part.place == nil)
-        .accessibilityLabel(part.signature + (expanded ? " " + (part.place ?? "") : ""))
+        .disabled(!editing && part.displayPlace == nil)
+        .accessibilityLabel(expanded ? part.fullSignature : part.signature)
         .accessibilityIdentifier(editing ? "entry.stamp" : "reader.stamp")
-        .accessibilityHint(editing ? "修改地点或移动这次落笔" : part.place != nil ? "轻点展开或收起地点" : "")
+        .accessibilityHint(editing ? "修改地点或移动这次落笔" : part.displayPlace != nil ? "轻点展开或收起地点" : "")
     }
 }

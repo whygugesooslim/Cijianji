@@ -1,3 +1,4 @@
+import DiaryDomain
 import Foundation
 
 /// File lengths including encryption overhead. An attachment can occur in
@@ -82,6 +83,7 @@ struct LibraryCheck: Equatable, Sendable {
     var originals = 0
     var missing = 0
     var unreadable = 0
+    var withoutProof = 0
     var firstIssue: Day?
 
     mutating func noteIssue(on day: Day) { firstIssue = min(day, firstIssue ?? day) }
@@ -91,6 +93,7 @@ struct LibraryCheck: Equatable, Sendable {
         if unreadableDays > 0 { lines.append("\(unreadableDays) 天记录无法完整读取，附件统计可能不全。") }
         if missing > 0 { lines.append("缺少 \(missing) 份原件，可从备份补回。") }
         if unreadable > 0 { lines.append("\(unreadable) 份原件无法读完或校验未通过，已保留。") }
+        if withoutProof > 0 { lines.append("\(withoutProof) 份旧原件没有历史摘要，只确认了文件可读。") }
         if let firstIssue { lines.append("可先核对 \(firstIssue) 的日记。") }
         return lines.joined(separator: "\n")
     }
@@ -100,8 +103,11 @@ extension JournalStore {
     func checkLibrary(progress: Progress? = nil) async throws -> LibraryCheck {
         guard canMaintainLibrary, !synchronizing else { throw JournalFailure.busy }
         let source = db, version = db.contentVersion, transfer = transferRevision
+        guard let access = media.session.openID else { throw CancellationError() }
         func checkSnapshot() throws {
-            if Task.isCancelled || progress?.isCancelled == true { throw CancellationError() }
+            if Task.isCancelled || progress?.isCancelled == true || access != media.session.openID {
+                throw CancellationError()
+            }
             try db.checkAccess()
             guard db === source, db.contentVersion == version, transfer == transferRevision,
                   canMaintainLibrary, !synchronizing else { throw JournalFailure.busy }
@@ -127,8 +133,20 @@ extension JournalStore {
             }
         }
         report.originals = originals.count
+        for (index, id) in originals.keys.enumerated() {
+            if index.isMultiple(of: 64) { await Task.yield(); try checkSnapshot() }
+            guard let original = originals[id] else { continue }
+            do {
+                originals[id]?.expected = try db.originalProof(original.name)
+            } catch JournalFailure.invalid {
+                report.unreadable += 1
+                report.noteIssue(on: original.day)
+                originals[id] = nil
+            }
+        }
         progress?.totalUnitCount = Int64(originals.count + 1)
-        let result = try await media.checkOriginals(originals, report: report, progress: progress)
+        let reader = try media.borrowing(access)
+        let result = try await reader.checkOriginals(originals, report: report, progress: progress)
         try checkSnapshot()
         progress?.completedUnitCount += 1
         return result
@@ -136,22 +154,6 @@ extension JournalStore {
 }
 
 extension MediaVault {
-    // Only ENOENT means absent. Permission failures, links and malformed originals stay untouched.
-    func isMissing(_ name: String) throws -> Bool {
-        do {
-            _ = try FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent(name).path)
-            return false
-        } catch CocoaError.fileReadNoSuchFile { return true }
-        catch CocoaError.fileNoSuchFile { return true }
-    }
-
-    func checkDirectory() throws {
-        do {
-            let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
-            guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw JournalFailure.invalid }
-        } catch CocoaError.fileReadNoSuchFile { return }
-    }
-
     // Release the database actor during long reads. One original at a time, no decoding or cache fill.
     @concurrent fileprivate func checkOriginals(_ originals: [UUID: OriginalReference], report: LibraryCheck,
                                                progress: Progress?) async throws -> LibraryCheck {
@@ -171,15 +173,8 @@ extension MediaVault {
                     result.noteIssue(on: file.day)
                     continue
                 }
-                try withInput(directory.appendingPathComponent(name)) { size, read in
-                    guard size > 0 else { throw JournalFailure.invalid }
-                    part?.totalUnitCount = Int64(clamping: size)
-                    try FileFrames.chunks(size) { count in
-                        if progress?.isCancelled == true { throw CancellationError() }
-                        _ = try read(count)
-                        part?.completedUnitCount += Int64(count)
-                    }
-                }
+                _ = try proof(name, expected: file.expected, progress: part)
+                if file.expected == nil && key == nil { result.withoutProof += 1 }
             } catch is CancellationError { throw CancellationError() }
             catch {
                 guard try session.read() == key else { throw JournalFailure.busy }

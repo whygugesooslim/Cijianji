@@ -1,10 +1,143 @@
+import DiaryDomain
 import XCTest
 @testable import Diary
 
 @MainActor
 final class SearchTests: XCTestCase {
+    func testPreviewBoundariesMatchDraftsAndIndexesForWholeCharacters() throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try JournalDatabase(folder: root)
+        let endings = ["👩‍👩‍👧‍👦", "e\u{301}", "1️⃣", "🇨🇳", "𠀀\u{E0100}", "a" + String(repeating: "\u{301}", count: 220)]
+        let samples = endings.map { String(repeating: "字", count: 65) + $0 }
+        for (n, sample) in samples.enumerated() {
+            let time = Sample.midday - Double(n) * 86_400
+            let part = Sample.note(sample + "末尾", at: time)
+            var entry = JournalEntry(day: Day(time, zone: .gmt), passages: [part])
+            if n.isMultiple(of: 2) {
+                entry.passages = []
+                entry.seal(at: time)
+                entry.late = [part]
+            }
+            try db.put(entry, draft: true)
+        }
+        let dates = Day(Sample.midday - Double(samples.count) * 86_400, zone: .gmt)...Day(Sample.midday, zone: .gmt)
+        for indexed in [false, true] {
+            if indexed { while try db.indexBatch() {} }
+            for query in ["", "-没有这个词"] {
+                let results = try db.matches(query, dates: dates)
+                XCTAssertEqual(results.map(\.excerpt), samples)
+                XCTAssertEqual(results.map(\.late), samples.indices.map { $0.isMultiple(of: 2) })
+            }
+        }
+    }
+
     private func marked(_ hit: Match) -> String {
         String(hit.excerpt.enumerated().compactMap { hit.highlighted.contains($0.offset) ? $0.element : nil })
+    }
+
+    func testCaptionExcerptSkipsOnlyStrandedPunctuationBeforeALineBreak() throws {
+        func match(_ text: String, _ term: String = "长椅", media: MediaFilter = .all, simple: Bool = false) throws -> Match {
+            var day = SearchDay(key: "2026-12-26", query: JournalQuery(term), media: media,
+                                ordinary: MediaFilter.photo.rawValue, additional: 0)
+            try day.consider(text, part: 0, late: false, simple: simple)
+            return try XCTUnwrap(day.result())
+        }
+        for simple in [true, false] {
+            for media in [MediaFilter.all, .photo] {
+                let hit = try match("雨停了。\n公园门口那张长椅", media: media, simple: simple)
+                XCTAssertEqual(hit.excerpt, "公园门口那张长椅")
+                XCTAssertEqual(hit.highlighted, IndexSet([6, 7]))
+            }
+        }
+        let multi = try match("雨停了。\r\n那长椅在河边", "长椅 河边")
+        XCTAssertEqual(multi.excerpt, "那长椅在河边")
+        XCTAssertEqual(marked(multi), "长椅河边")
+        let quoted = try match("雨停了！”\n「公园门口的长椅」")
+        XCTAssertEqual(quoted.excerpt, "「公园门口的长椅」")
+        XCTAssertEqual(marked(quoted), "长椅")
+        XCTAssertEqual(try match("雨停了。\n公园门口那张长椅", "。").highlighted, IndexSet(integer: 3))
+        XCTAssertEqual(try match("收起伞🪶\n公园那张长椅").excerpt, "起伞🪶 公园那张长椅")
+    }
+
+    func testSearchLocatesTheMatchedPassageOnItsOwnPage() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try JournalDatabase(folder: root)
+        let day = try XCTUnwrap(Day("2026-12-26"))
+        let first = Sample.note("木桥"), last = Sample.note("朝北的小山")
+        var entry = JournalEntry(day: day, passages: [first, last])
+        entry.seal(at: Sample.midday)
+        var copy = last
+        copy.blocks = [DiaryBlock(text: "傍晚的渡船")]
+        copy.place = "旧码头"
+        entry.late = [Sample.note("最靠海的那张长椅"), copy]
+        for draft in [true, false] {
+            try db.put(entry, draft: draft)
+            let hit = try XCTUnwrap(db.matches("旧码头").first)
+            XCTAssertEqual(hit.passageIndex, 3)
+            XCTAssertEqual(hit.source?.part, 11)
+            XCTAssertTrue(hit.late)
+            XCTAssertEqual(hit.passage(in: entry), copy)
+            var shorter = entry
+            shorter.late.removeLast()
+            XCTAssertNil(hit.passage(in: shorter))
+            let multi = try XCTUnwrap(db.matches("渡船 小山").first)
+            XCTAssertFalse(multi.late)
+            XCTAssertEqual(multi.passage(in: entry), last)
+            XCTAssertEqual(multi.source?.part, 3)
+            XCTAssertNil(try db.matches("-下雪", dates: day...day).first?.passageIndex)
+        }
+
+        let session = VaultSession()
+        let store = try JournalStore(folder: root, access: session)
+        func request() -> SearchRequest? {
+            SearchRequest(term: "  旧码头\n", filter: .all, dates: day...day, revision: 1, access: session.openID)
+        }
+        let initial = try XCTUnwrap(request())
+        let hits = try await store.matches(initial.term, dates: initial.dates)
+        let hit = try XCTUnwrap(hits.first)
+        let preview = try await store.previewEntry(for: hit, request: initial)
+        XCTAssertEqual(hit.passage(in: try XCTUnwrap(preview)), copy)
+
+        session.lock()
+        XCTAssertNil(request())
+        session.activate(nil)
+        do {
+            _ = try await store.previewEntry(for: hit, request: initial)
+            XCTFail("重新解锁后不能接收上次的检索预览")
+        } catch is CancellationError {}
+        let reopened = try XCTUnwrap(request())
+        XCTAssertNotEqual(reopened, initial)
+        let fresh = try await store.matches(reopened.term, dates: reopened.dates)
+        let current = try await store.previewEntry(for: try XCTUnwrap(fresh.first), request: reopened)
+        XCTAssertEqual(current, preview)
+    }
+
+    func testExcerptFindsNearbySentenceStartAndKeepsItsOriginalOffset() throws {
+        let opening = "刚按下快门，等的那班车也进站了。"
+        let sentence = "就记得公共汽车开到坡顶，底下有一排浅黄色的房子。"
+        let samples = [
+            ("拍得下整座塔。\n", opening), ("", opening),
+            ("书里别的事我都记得不太清了。", sentence),
+            ("🌙 Café\u{301}，终于到了。\r\n", "「等末班车。」"),
+            ("今天不骑了。」", "「换一辆公共汽车。」")
+        ]
+        for simple in [true, false] {
+            for (prefix, body) in samples {
+                var day = SearchDay(key: "2026-05-07", query: JournalQuery("车"), media: .all,
+                                    ordinary: 0, additional: 0)
+                try day.consider(prefix + body, part: 6, late: false, simple: simple)
+                let hit = try XCTUnwrap(day.result())
+                XCTAssertEqual(hit.excerpt, body)
+                XCTAssertEqual(hit.source?.offset, prefix.utf8.count)
+                XCTAssertEqual(marked(hit), "车")
+                XCTAssertLessThanOrEqual(try XCTUnwrap(hit.highlighted.first), 10)
+            }
+        }
+        var day = SearchDay(key: "2026-05-07", query: JournalQuery("车"), media: .all, ordinary: 0, additional: 0)
+        try day.consider(sentence + "\n\n我读这本书那年刚上班。", part: 0, late: false, simple: true)
+        XCTAssertEqual(try day.result()?.excerpt, sentence)
     }
 
     func testHighlightsKeepCharacterOffsetsAcrossLineEndings() throws {
@@ -160,6 +293,42 @@ final class SearchTests: XCTestCase {
             }
         }
         do { _ = try await cancelled.value; XCTFail() } catch is CancellationError {}
+    }
+
+    func testLongMixedSearchKeepsOriginalCharacterRangesAndCancels() async throws {
+        let db = try JournalDatabase(folder: Sample.root(), memoryOnly: true)
+        let day = Day(Sample.midday, zone: .gmt)
+        let ascii = String(repeating: "a", count: 2_000) + "b"
+        let mixed = String(repeating: "啊", count: 1_000) + "，的"
+        let text = String(repeating: "A", count: 8_192) + String(repeating: "啊", count: 4_000)
+        try db.put(JournalEntry(day: day, passages: [Sample.note(text)]))
+        let plan = JournalQuery(ascii).statement(media: .all, dates: nil, missing: "0")
+        XCTAssertEqual(try db.query(plan.sql, parameters: plan.values), 0)
+        XCTAssertEqual(try db.matches("-b" + String(repeating: "a", count: 2_000)).map(\.id), [day])
+        for input in [ascii, mixed] {
+            XCTAssertTrue(try db.matches(input).isEmpty)
+            XCTAssertEqual(try db.matches("-" + input).map(\.id), [day])
+            let word = JournalQuery.Word(input, exact: true)
+            let end = text + input.uppercased()
+            for simple in [true, false] {
+                let range = try XCTUnwrap(word.range(in: end, simple: simple))
+                XCTAssertEqual(end[range], input.uppercased()[...])
+                let cancelled = Task.detached {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return try word.range(in: text, simple: simple)
+                }
+                do { _ = try await cancelled.value; XCTFail("取消后仍返回结果") } catch is CancellationError {}
+            }
+        }
+        let term = String(repeating: "CAFÉ京☀12ß👨‍👩‍👧", count: 3) + "\r\nＡＢＣ，𠀀甲"
+        let field = String(repeating: "Cafe\u{301}京\u{FE00}☀️1️⃣2SS👨‍👩‍👧", count: 3) + "\r\nａｂｃ，𠀀甲"
+        for draft in [true, false] {
+            try db.put(JournalEntry(day: day, passages: [Sample.note("在这🪶" + field + "！")]), draft: draft)
+            let hit = try XCTUnwrap(db.matches("“\(term)”").first)
+            let expected = field.replacingOccurrences(of: "\r\n", with: " ")
+            XCTAssertTrue(marked(hit).utf8.elementsEqual(expected.utf8))
+            XCTAssertTrue(try db.matches("-“\(term)”").isEmpty)
+        }
     }
 
     func testBlockedProximityAgreesWithScalarScanAcrossWindows() throws {

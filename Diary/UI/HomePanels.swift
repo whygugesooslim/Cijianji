@@ -1,9 +1,17 @@
+import DiaryDomain
 import SwiftUI
 
 enum HomePanel { case themes(ScenePortraits), settings, search(SkyBookmark?, returningTo: Day? = nil) }
 
 private enum Destination: Hashable {
     case settings, fonts, lock, folder, backup, repair, export, storage(LibraryUsage)
+
+    var needsAuthorization: Bool {
+        switch self {
+        case .lock, .folder, .backup, .repair: true
+        default: false
+        }
+    }
 }
 
 extension EnvironmentValues {
@@ -50,13 +58,13 @@ struct HomePanels: View {
                         ThemePanel(fingerGlow: $fingerGlow, book: book, portraits: nil, size: box.size, dismiss: dismiss)
                             .transition(entry)
                     case .search(let bookmark, let year):
-                        Color.black.opacity(0.32)
+                        Color.black.opacity(SkyPlatform.largeScreen ? 0.075 : 0.32)
                             .ignoresSafeArea()
                             .contentShape(Rectangle())
                             .onTapGesture { dismiss() }
                             .accessibilityHidden(true)
                             .transition(.opacity)
-                        SearchPanel(store: book.store, revision: book.libraryRevision, size: box.size,
+                        SearchPanel(store: book.store, revision: { book.libraryRevision }, size: box.size,
                                     days: book.days, pastYears: book.pastYears, returningTo: year,
                                     dismiss: dismiss, cancelOpen: cancelOpen,
                                     open: { openResult($0.id, late: $0.late) },
@@ -64,7 +72,7 @@ struct HomePanels: View {
                                         openResult(day, revisit: .init(source: .search, today: book.window.today,
                                                                        bookmark: bookmark))
                                     })
-                        .transition(entry)
+                        .transition(SkyPlatform.largeScreen ? .opacity : entry)
                     }
                 }
             }
@@ -80,7 +88,10 @@ struct HomePanels: View {
         .allowsHitTesting(panel != nil || closing)
         .onDisappear(perform: cancelOpen)
         .onChange(of: panel == nil) { _, hidden in
-            if hidden { cancelOpen() }
+            if hidden {
+                book.releaseSettings()
+                cancelOpen()
+            }
         }
         .onChange(of: readyTheme) { _, painted in
             if let pendingDismiss, pendingDismiss == painted, case .themes = panel { dismiss() }
@@ -96,15 +107,30 @@ struct HomePanels: View {
             do {
                 try await book.read(day, late: late, revisit: revisit)
                 guard !Task.isCancelled else { return }
-                dismiss()
+                resultOpened()
             } catch is CancellationError { }
-            catch { if !Task.isCancelled { book.notice = error.localizedDescription } }
+            catch {
+                guard !Task.isCancelled else { return }
+                book.reportReadFailure(error, day: day, late: late, revisit: revisit) {
+                    if book.page?.day == day { resultOpened() }
+                }
+            }
         }
     }
 
-    private func cancelOpen() {
-        openingResult?.cancel()
+    private func resultOpened() {
+        // The mounted page now owns any offer to read without images.
         openingResult = nil
+        dismiss()
+    }
+
+    private func cancelOpen() {
+        guard let task = openingResult else { return }
+        task.cancel()
+        openingResult = nil
+        // A text-only retry runs in Notebook. A shortcut replacing the
+        // drawer already cancelled it and may have started its own read.
+        if case .search = panel { book.cancelRead() }
     }
 
     private var slide: Animation { reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.36) }
@@ -117,7 +143,7 @@ struct HomePanels: View {
         }
         pendingDismiss = nil
         cancelOpen()
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        book.endEditing()
         closing = true
         withAnimation(slide, completionCriteria: .removed) {
             panel = nil
@@ -315,6 +341,7 @@ private struct ThemePanel: View {
             }
         }
         .onChange(of: path) { _, current in
+            if !current.contains(where: \.needsAuthorization) { book.releaseSettings() }
             keyboard = CredentialKeyboard()
             sizes = sizes.filter { $0.key == .settings || current.contains($0.key) }
         }
@@ -330,8 +357,15 @@ private struct ThemePanel: View {
         reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.36)
     }
 
+    private var navigation: Binding<[Destination]> {
+        Binding(get: { path }, set: { next in
+            guard next.last?.needsAuthorization != true || book.claimSettings() else { return }
+            path = next
+        })
+    }
+
     private var settings: some View {
-        NavigationStack(path: $path) {
+        NavigationStack(path: navigation) {
             page(.settings)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
@@ -340,7 +374,9 @@ private struct ThemePanel: View {
                             .accessibilityIdentifier("settings.back")
                     }
                 }
-                .navigationDestination(for: Destination.self) { screen in page(screen) }
+                .navigationDestination(for: Destination.self) { screen in
+                    if !screen.needsAuthorization || book.ownsSettings { page(screen) }
+                }
         }
     }
 
@@ -351,7 +387,7 @@ private struct ThemePanel: View {
 
     private func closeSettings() {
         guard inSettings else { return }
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        book.endEditing()
         guard portraits != nil else { dismiss(); return }
         withAnimation(slide, completionCriteria: .removed) {
             openedFromSelector = false
@@ -600,7 +636,7 @@ private struct StoragePanel: View {
                         .disabled(operation != nil)
                 }
             } footer: {
-                Text("检查日记库和原件是否可读。已加密的附件会逐块校验。")
+                Text("检查日记库和原件是否可读，核对已有的文件长度和摘要。加密附件会逐块校验。")
             }
         }
         .navigationTitle("本机储存空间")
@@ -686,16 +722,9 @@ private struct FontPanel: View {
 }
 
 private struct SearchPanel: View {
-    private struct Request: Equatable {
-        let term: String
-        let filter: MediaFilter
-        let dates: ClosedRange<Day>?
-        let revision: Int
-        var showsResults: Bool { !term.isEmpty || filter != .all || dates != nil }
-    }
-
     let store: JournalStore
-    let revision: Int
+    // After a suspension, check the library itself even before SwiftUI replaces this view.
+    let revision: () -> Int
     let size: CGSize
     let days: [Day]
     let pastYears: [Day]
@@ -707,6 +736,8 @@ private struct SearchPanel: View {
     @Environment(\.scenePhase) private var phase
     @Environment(PrivacyLock.self) private var lock
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 72
     @ScaledMetric(relativeTo: .body) private var inputHeight: CGFloat = 44
     @State private var query = ""
@@ -716,18 +747,18 @@ private struct SearchPanel: View {
     @State private var composing = false
     @State private var firstQuery = true
     @State private var shortReveal = false
-    @State private var resolved: Request?
-    @State private var searching: Request?
+    @State private var resolved: SearchRequest?
+    @State private var searching: SearchRequest?
     @State private var matches: [Match] = []
     @State private var error: String?
 
-    private var selection: Request {
-        Request(term: query.trimmingCharacters(in: .whitespacesAndNewlines), filter: filter, dates: dates, revision: revision)
+    private var selection: SearchRequest? {
+        SearchRequest(term: query, filter: filter, dates: dates, revision: revision(), access: store.media.session.openID)
     }
-    private var request: Request? {
+    private var request: SearchRequest? {
         phase == .active && !lock.covered && !composing ? selection : nil
     }
-    private var current: Bool { resolved?.showsResults == true && resolved == request }
+    private var current: Bool { resolved != nil && resolved == request }
     private var notice: String? {
         guard current else { return searching != nil && searching == request ? "正在检索…" : nil }
         return error ?? (matches.isEmpty ? "没有找到" : nil)
@@ -749,36 +780,77 @@ private struct SearchPanel: View {
         .accessibilityIdentifier("search.dates")
     }
 
+    @ViewBuilder private var actions: some View {
+        if !days.isEmpty || dates != nil || picker != nil { calendar }
+        Button(action: dismiss) { JournalGlyph.close }
+            .buttonStyle(JournalButtonStyle(resting: 0.75, disc: !SkyPlatform.largeScreen))
+            .accessibilityLabel("关闭检索")
+            .accessibilityIdentifier("search.close")
+    }
+
+    // Keep the field mounted when the keyboard, rotation or split view
+    // changes the available width. Results grow down from a stable top edge.
+    @ViewBuilder private func surface<Content: View>(height: CGFloat, @ViewBuilder content: @escaping () -> Content) -> some View {
+        if SkyPlatform.largeScreen {
+            let top = min(132, max(4, (size.height - 320) * 0.24))
+            let gap = min(32, max(0, (size.width - 420) / 4))
+            let shape = RoundedRectangle(cornerRadius: 32, style: .continuous)
+            VStack(spacing: 0) { content() }
+                .padding(.vertical, 10)
+                .frame(maxWidth: 804)
+                .frame(height: min(height + 20, max(0, size.height - top - 6)), alignment: .top)
+                .clipShape(shape)
+                .background {
+                    if !opaque { shape.fill(.ultraThinMaterial) }
+                    shape.fill(WritingInk.paper.opacity(opaque ? 1 : 0.37))
+                }
+                .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: height)
+                .padding(.horizontal, gap)
+                .padding(.top, top)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .accessibilityAddTraits(.isModal)
+                .accessibilityAction(.escape, dismiss)
+        } else {
+            BottomDrawer(size: size, preferredHeight: height + handleHeight, compactLimit: 490, handleTarget: 24,
+                         shortReveal: shortReveal, dismiss: dismiss, escape: dismiss, content: content)
+        }
+    }
+
     var body: some View {
+        let wide = SkyPlatform.largeScreen && size.width >= 760 && typeSize <= .xLarge
+        let horizontal = SkyPlatform.largeScreen && size.width >= 650 && typeSize <= .xxLarge
         let bar = max(44, inputHeight)
-        let showing = selection.showsResults
+        let showing = selection?.empty == false
         let dateHeight: CGFloat = picker == nil ? (dates == nil ? 0 : 44) : SearchDatePicker.height
         // Retain the last resolved height across edits, including an empty
         // search. Shrinking to the field and opening again hides the first hit.
         let rows = !showing || (resolved == nil && notice == nil) ? 0 : max(1, matches.count)
-        let first = !showing && picker == nil && !composing && !lock.covered ? pastYears.first : nil
-        let extra = first != nil ? max(48, bar) : rowHeight * CGFloat(rows)
+        let first = request?.empty == true && picker == nil ? pastYears.first : nil
+        let lines = SkyPlatform.largeScreen ? (size.width < 620 ? 3 : 2) : 1
+        let height = rowHeight * (horizontal ? 1 : 1 + 0.30 * CGFloat(lines - 1))
+        let extra = first != nil ? max(48, bar) : height * CGFloat(rows)
         let controlGap: CGFloat = 6
-        let natural = handleHeight + bar + 60 + dateHeight + extra
-        BottomDrawer(size: size, preferredHeight: natural, compactLimit: 490, handleTarget: 24, shortReveal: shortReveal,
-                     dismiss: dismiss, escape: dismiss) {
+        let natural = bar + (wide ? 10 : 60) + dateHeight + extra
+        let controls = wide ? AnyLayout(HStackLayout(spacing: 18)) : AnyLayout(VStackLayout(spacing: controlGap))
+        let row = horizontal ? AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 21))
+                             : AnyLayout(VStackLayout(alignment: .leading, spacing: 7))
+        surface(height: natural) {
             VStack(spacing: 0) {
                 // The drawer owns one continuous surface. An opaque backing on
                 // either row cuts the neighbouring glass shadow in a straight line.
-                VStack(spacing: controlGap) {
+                controls {
                     HStack(spacing: 6) {
                         SearchInput(text: $query, composing: $composing)
                             .frame(height: bar)
+                            .overlay(alignment: .bottom) { if SkyPlatform.largeScreen { SearchRule() } }
                             .accessibilityHint("空格分隔多个词，减号排除，双引号查原词")
-                        if !days.isEmpty || dates != nil || picker != nil { calendar }
-                        Button(action: dismiss) { JournalGlyph.close }
-                            .buttonStyle(JournalButtonStyle(resting: 0.75))
-                            .accessibilityLabel("关闭检索")
-                            .accessibilityIdentifier("search.close")
+                        if !wide { actions }
                     }
                     .frame(height: bar)
                     GlassSegments(name: "按媒体筛选", options: MediaFilter.allCases,
-                                  selected: filter, title: \.title) { filter = $0 }
+                                  selected: filter, underline: SkyPlatform.largeScreen, title: \.title) { filter = $0 }
+                        .frame(maxWidth: wide ? 262 : (SkyPlatform.largeScreen ? 408 : .infinity))
+                    if wide { HStack(spacing: 6) { actions } }
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 8)
@@ -829,14 +901,16 @@ private struct SearchPanel: View {
                             .frame(maxWidth: .infinity, minHeight: rowHeight)
                     } else if showing {
                         ForEach(matches) { match in
-                            Button { if current { open(match) } } label: {
-                                VStack(alignment: .leading, spacing: 7) {
+                            Button { if current, matches.contains(match) { open(match) } } label: {
+                                row {
                                     Text(match.id.description)
                                         .font(.custom("Georgia", size: 13, relativeTo: .footnote))
                                         .tracking(1.4).foregroundStyle(WritingInk.gold.opacity(0.87))
-                                    Text(match.markedExcerpt).font(.body).lineLimit(1).foregroundStyle(.primary)
+                                        .fixedSize(horizontal: horizontal, vertical: false)
+                                        .frame(minWidth: horizontal ? 108 : nil, alignment: .leading)
+                                    Text(match.markedExcerpt).font(.body).lineLimit(lines).foregroundStyle(.primary)
                                 }
-                                .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
+                                .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -865,15 +939,15 @@ private struct SearchPanel: View {
         .onChange(of: request) { cancelOpen() }
         .onChange(of: lock.covered) { if lock.covered { picker = nil } }
         .task(id: request) {
-            guard let target = request else { return }
-            guard target.showsResults else {
+            guard !Task.isCancelled else { return }
+            if (resolved != nil && resolved?.access != store.media.session.openID) || request?.empty == true {
                 matches = []
                 error = nil
                 resolved = nil
                 firstQuery = true
                 shortReveal = false
-                return
             }
+            guard let target = request, !target.empty else { return }
             // Keep the previous rows in place during typing, but never open stale results.
             do {
                 // An IME or paste can commit a whole word in one edit. Only
@@ -932,6 +1006,11 @@ private struct SearchInput: UIViewRepresentable {
 
     func makeUIView(context: Context) -> Field {
         let field = Field(frame: .zero)
+        if SkyPlatform.largeScreen {
+            field.focusEffect = nil
+            field.borderStyle = .none
+            field.backgroundColor = .clear
+        }
         field.placeholder = "搜索正文、图注或地点"
         field.accessibilityLabel = "搜索正文、图注或地点"
         field.accessibilityIdentifier = "search.field"

@@ -5,7 +5,7 @@
 #include <math.h>
 
 // Both strip painters and the landing sampler must agree with scratch storage.
-// Width includes the offscreen margins. The normal range is 528...816 px.
+// Width includes the offscreen margins, including the large-screen sky.
 enum { SkyStripMaxWidth = 2048, SkyStripMaxHeight = 12000 };
 typedef struct { uint8_t r, g, b, a; } Pixel;
 static const float tau = 6.28318530718f;
@@ -23,6 +23,15 @@ static inline float curve(float t) { return t*t*(3-2*t); }
 static inline float smooth(float a, float b, float u) { return curve(unit((u-a)/(b-a))); }
 static inline float square(float x) { return x*x; }
 static inline float bell(float x) { return expf(-x*x); }
+// Both sampled and procedural skies fold back at the margins. The wavy
+// join between banks stays in world coordinates while the view scrolls.
+static inline float daylightX(float center, float scale, float x) {
+    return 1 - fabsf(1 - fabsf(center + scale*x));
+}
+static inline Pixel daylightJoin(Pixel p, Pixel q, float x, float center, float t) {
+    float a = curve(t+.6f*t*(1-t)*sinf(x*9+center*29+t*.7f));
+    return (Pixel){byte(mix(q.r,p.r,a)),byte(mix(q.g,p.g,a)),byte(mix(q.b,p.b,a)),255};
+}
 static inline float glow(float x, float y) { return expf(-x*x-y*y); }
 static inline float random01(uint32_t *seed) {
     *seed = 1664525u * *seed + 1013904223u;

@@ -1,9 +1,227 @@
 import CryptoKit
+import DiaryDomain
 import XCTest
 @testable import Diary
 
 @MainActor
 final class ProtectedLibraryTests: XCTestCase {
+    func testConversionCannotReplaceAnotherWritersCommit() async throws {
+        let root = Sample.root(), key = SymmetricKey(size: .bits256)
+        let area = LibraryProtection.workArea(root)
+        defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: area) }
+        let main = try JournalStore(folder: root)
+        let page = try await Sample.write(main, [Sample.note("原稿")])
+        let edit = Sample.note("交换前另存")
+        let oldMedia: MediaVault
+        do {
+            let other = try JournalStore(folder: root)
+            oldMedia = other.media
+            do {
+                try await main.protect(with: key) {
+                    try await Sample.write(other, [edit])
+                }
+                XCTFail("旧副本不能替换独立连接仍在用的日记库")
+            } catch JournalFailure.busy {}
+            do {
+                try await other.protect(with: key) { XCTFail("第一次升级失败不能解除原连接的共享保护") }
+                XCTFail()
+            } catch JournalFailure.busy {}
+            try await Sample.write(other, [edit])
+            let current = try await main.entry(page.day)
+            XCTAssertEqual(current?.passages, [edit])
+        }
+        try await main.protect(with: key) {}
+        XCTAssertThrowsError(try oldMedia.save(Data([7]), as: MediaFile(name: "已关闭的导入.jpg")))
+        let photo = MediaFile(name: "新库.jpg")
+        try main.media.save(Data([8]), as: photo)
+        XCTAssertEqual(try main.media.load(photo), Data([8]))
+        let encrypted = try await main.entry(page.day)
+        XCTAssertEqual(encrypted?.passages, [edit])
+    }
+
+    func testOpeningDuringConversionCannotRecoverALiveSwap() async throws {
+        let root = Sample.root(), key = SymmetricKey(size: .bits256)
+        let area = LibraryProtection.workArea(root)
+        defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: area) }
+        let main = try JournalStore(folder: root)
+        let edit = Sample.note("保留")
+        let page = try await Sample.write(main, [edit])
+        let changed = JournalEntry(day: page.day, passages: [Sample.note("另一连接写下的字")])
+        let separate = Sample.root()
+        defer { try? FileManager.default.removeItem(at: separate) }
+        try await main.protect(with: key) {
+            XCTAssertThrowsError(try JournalDatabase(folder: root).put(changed)) {
+                guard case JournalFailure.busy = $0 else { return XCTFail() }
+            }
+            XCTAssertThrowsError(try JournalStore(folder: root))
+            try JournalDatabase(folder: separate).put(changed)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: area.appending(path: "Enabling").path))
+        }
+        XCTAssertEqual(try JournalDatabase(folder: separate).entry(page.day), changed)
+        let saved = try await main.entry(page.day)
+        XCTAssertEqual(saved, page)
+    }
+
+    func testReopeningDuringCredentialRemovalCannotRollbackALiveSwap() async throws {
+        let root = Sample.root(), key = SymmetricKey(size: .bits256)
+        let area = LibraryProtection.workArea(root)
+        defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: area) }
+        let main = try JournalStore(folder: root, access: VaultSession(key))
+        let edit = Sample.note("交换前")
+        let page = try await Sample.write(main, [edit])
+        try await main.removeProtection {
+            XCTAssertThrowsError(try JournalStore(folder: root, access: VaultSession(key)))
+            XCTAssertThrowsError(try JournalStore(folder: root))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: area.appending(path: "Disabling").path))
+        }
+        let saved = try await main.entry(page.day)
+        XCTAssertEqual(saved?.passages, [edit])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: area.path))
+    }
+
+    func testPruneCannotRemoveUnregisteredMediaHeldByAnotherWriter() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cleaner = try JournalStore(folder: root)
+        let file = MediaFile(name: "待入稿.jpg"), unused = MediaFile(name: "放弃.jpg")
+        let data = Data([1, 7, 3])
+        do {
+            let writer = try JournalStore(folder: root)
+            let ticket = try await writer.begin(at: Sample.midday, zone: .gmt)
+            try writer.media.save(data, as: file)
+            try writer.media.save(data, as: unused)
+            try await cleaner.pruneMedia()
+            XCTAssertEqual(try writer.media.load(file), data)
+            var note = Sample.note("和照片一起")
+            note.blocks.append(DiaryBlock(kind: .photo, assets: [file]))
+            _ = try await writer.save([note], in: ticket, revision: 1, mode: .finish, at: Sample.midday, zone: .gmt)
+            try await cleaner.pruneMedia()
+            XCTAssertTrue(try writer.media.isMissing(unused.fileName))
+            let next = try await writer.begin(at: Sample.midday, zone: .gmt)
+            try writer.media.save(data, as: unused)
+            try await writer.abandonOpening(next)
+            try await cleaner.pruneMedia()
+            XCTAssertTrue(try writer.media.isMissing(unused.fileName))
+            try writer.media.save(data, as: unused)
+            try await cleaner.pruneMedia()
+            XCTAssertEqual(try writer.media.load(unused), data)
+        }
+        try await cleaner.pruneMedia()
+        XCTAssertEqual(try cleaner.media.load(file), data)
+        XCTAssertTrue(try cleaner.media.isMissing(unused.fileName))
+    }
+
+    func testActiveVisitRemainsPrivateUntilWritingEnds() async throws {
+        let root = Sample.root(), key = SymmetricKey(size: .bits256)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "主库")
+        let main = try JournalStore(folder: url, access: VaultSession(key))
+        let visit = try WritingInbox.begin(beside: url, publicKey: WritingEnvelope.publicKey(key))
+        do { try await main.removeProtection { XCTFail("尚未落笔也不能撤走暂存凭据") }; XCTFail() }
+        catch JournalFailure.busy {}
+        let draft = try await Sample.write(visit, [Sample.note("未收尾")])
+        let warning = try await main.receiveWriting()
+        XCTAssertEqual(warning, JournalStore.pendingNotice)
+        let first = try await main.entry(draft.day)
+        XCTAssertNil(first)
+        XCTAssertEqual(try WritingInbox.pending(url).count, 1)
+        let final = try await Sample.write(visit, [Sample.note("收尾")])
+        await visit.retireWriting()
+        let done = try await main.receiveWriting()
+        XCTAssertNil(done)
+        let result = try await main.entry(draft.day)
+        XCTAssertEqual(result?.passages, final.passages)
+    }
+
+    func testRecordingWaitsForItsEditorAfterPublicationAndWhileRetrying() async throws {
+        let root = Sample.root(), bytes = Data(repeating: 9, count: 512)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for retry in [false, true] {
+            let url = root.appending(path: UUID().uuidString)
+            let writer = try JournalStore(folder: url), reader = try JournalStore(folder: url)
+            let ticket = try await writer.begin(at: Sample.midday, zone: .gmt)
+            let draft = try RecordingDraft(store: writer, day: ticket.day, began: Sample.midday, zone: .gmt)
+            let file = draft.file(duration: 1)
+            if retry {
+                do { try await draft.commit(file, to: writer.media); XCTFail() }
+                catch CocoaError.fileReadNoSuchFile {}
+            } else {
+                try bytes.write(to: draft.input)
+                try await draft.commit(file, to: writer.media)
+            }
+            let notice = try await reader.receiveWriting()
+            XCTAssertEqual(notice, JournalStore.pendingNotice)
+            let prior = try await reader.entry(ticket.day)
+            XCTAssertNil(prior)
+            guard FileManager.default.fileExists(atPath: draft.folder.path) else {
+                XCTFail("录音仍属于原编辑器")
+                continue
+            }
+            if retry {
+                try bytes.write(to: draft.input)
+                try await draft.commit(file, to: writer.media)
+            }
+            var note = Sample.note("原插入位置")
+            note.blocks.append(DiaryBlock(kind: .audio, assets: [file]))
+            let saved = try await writer.save([note], in: ticket, revision: 1, mode: .finish, at: Sample.midday, zone: .gmt)
+            draft.discard()
+            let current = try await reader.entry(ticket.day)
+            XCTAssertEqual(current, saved)
+            XCTAssertEqual(current?.passages, [note])
+            XCTAssertEqual(try reader.media.load(file), bytes)
+            try await reader.requireMergedWriting()
+        }
+    }
+
+    func testArrivalReadsTheSealCommittedWhilePublishingMedia() async throws {
+        let root = Sample.root(), fm = FileManager.default, key = SymmetricKey(size: .bits256)
+        defer { try? fm.removeItem(at: root) }
+        for visit in [true, false] {
+            let url = root.appending(path: UUID().uuidString)
+            let main = try JournalStore(folder: url, access: VaultSession(key))
+            let original = try await Sample.write(main, [Sample.note("原稿")])
+            let bytes = Data(repeating: 75, count: FileFrames.chunk + 97)
+            let file: MediaFile
+            if visit {
+                let writer = try WritingInbox.begin(beside: url, publicKey: WritingEnvelope.publicKey(key))
+                file = MediaFile(name: "随笔.jpg")
+                try writer.media.save(bytes, as: file)
+                var part = Sample.note("暂存稿")
+                part.blocks.append(DiaryBlock(kind: .photo, assets: [file]))
+                try await Sample.write(writer, [part])
+                await writer.retireWriting()
+            } else {
+                let draft = try RecordingDraft(store: main, day: original.day, began: Sample.midday, zone: .gmt)
+                file = draft.file(duration: 1)
+                try bytes.write(to: draft.input)
+                try await draft.commit(file, to: main.media)
+                try fm.moveItem(at: main.media.url(for: file), to: draft.folder.appending(path: file.fileName))
+            }
+            // Hold an uncommitted revision until the copy has actually appeared.
+            // The receiver can still read the old day, but cannot begin a write.
+            let other = try JournalDatabase(folder: url, key: key)
+            var edited = JournalEntry(day: original.day, passages: [Sample.note("改后封存")])
+            edited.seal(at: Sample.midday + 1)
+            try other.execute("BEGIN IMMEDIATE")
+            try other.put(edited)
+            let arrival = Task.detached { try await main.receiveWriting() }
+            let deadline = ContinuousClock.now + .seconds(3)
+            let target = main.media.url(for: file).path
+            while !fm.fileExists(atPath: target), ContinuousClock.now < deadline { await Task.yield() }
+            XCTAssertTrue(fm.fileExists(atPath: target))
+            try other.execute("COMMIT")
+            let notice = try await arrival.value
+            XCTAssertNil(notice)
+            let result = try await main.entry(original.day)
+            XCTAssertEqual(result?.passages, edited.passages)
+            XCTAssertEqual(result?.sealedAt, edited.sealedAt)
+            XCTAssertEqual(result?.late.count, 1)
+            XCTAssertEqual(result?.media, [file])
+            XCTAssertEqual(try main.media.load(file), bytes)
+            try await main.requireMergedWriting()
+        }
+    }
+
     func testBackupFirstOneCardAcrossDevicesDisableAndExplicitReplacement() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -43,6 +261,8 @@ final class ProtectedLibraryTests: XCTestCase {
         let oldPassword = try await next.backupKey(grouped)
         XCTAssertEqual(oldPassword.compact, key.compact)
         try await next.disable(password: "493216")
+        next.access.lock()
+        await library.closeIfLocked()
         let reboot = PrivacyLock(storage: credentials, verifyFace: { true })
         await reboot.start()
         let reopened = try JournalStore(folder: root.appending(path: "target"), access: reboot.access)
@@ -106,6 +326,7 @@ final class ProtectedLibraryTests: XCTestCase {
         note.blocks.append(DiaryBlock(kind: .photo, text: "半池波光", assets: [photo]))
         try store.media.save(bytes, as: photo)
         let page = try await Sample.write(store, [note], mode: .seal)
+        let proof = try store.media.proof(photo.fileName)
         try await store.chooseSync(folderID: "test-only", link: FolderLink(bookmark: Data([3]), name: "授权目录"))
         let sync = try await store.agreement()
         let file = root.appending(path: "Journal.sqlite")
@@ -164,6 +385,7 @@ final class ProtectedLibraryTests: XCTestCase {
         XCTAssertEqual(value, page)
         XCTAssertEqual(agreement, sync)
         XCTAssertEqual(try Data(contentsOf: restored.media.url(for: photo)), bytes)
+        XCTAssertEqual(try JournalDatabase(folder: root).originalProof(photo.fileName), proof)
         XCTAssertFalse(FileManager.default.fileExists(atPath: LibraryProtection.workArea(root).path))
     }
 
@@ -223,12 +445,13 @@ final class ProtectedLibraryTests: XCTestCase {
         let image = MediaFile(name: "照片.png"), sketch = MediaFile(name: "墨迹.png")
         let clip = MediaFile(name: "声音.m4a"), absent = MediaFile(name: "未收到.heic")
         let other = MediaFile(name: "旧附件.dat")
-        for (i, file) in [image, sketch, clip, other].enumerated() {
+        for (i, file) in [image, sketch, clip, other, absent].enumerated() {
             try store.media.save(Data(repeating: 7, count: i + 1), as: file)
         }
         var note = Sample.note("风景")
         note.blocks += [DiaryBlock(kind: .photo, assets: [image, absent]), DiaryBlock(kind: .audio, assets: [clip])]
         var entry = try await Sample.write(store, [note], mode: .seal)
+        try store.media.removeOriginal(at: store.media.url(for: absent))
         entry.late = [Passage(beganAt: Sample.midday + 1, blocks: [
             DiaryBlock(kind: .photo, assets: [image]), DiaryBlock(kind: .drawing, assets: [sketch])
         ])]
@@ -257,8 +480,10 @@ final class ProtectedLibraryTests: XCTestCase {
         XCTAssertThrowsError(try JournalStore(folder: root, access: access)) { error in
             guard case LibraryProtection.Failure.interruptedEnable = error else { return XCTFail() }
         }
-        let original = try JournalStore(folder: root)
-        try await original.protect(with: XCTUnwrap(access.read())) {}
+        do {
+            let original = try JournalStore(folder: root)
+            try await original.protect(with: XCTUnwrap(access.read())) {}
+        }
         let store = try JournalStore(folder: root, access: access)
         let result = try await store.entry(page.day)
         XCTAssertEqual(result, page)
@@ -407,6 +632,13 @@ final class ProtectedLibraryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), sealed)
         XCTAssertTrue(store.media.session.locked)
         XCTAssertThrowsError(try JournalStore(folder: root))
+
+        store.media.session.activate(key)
+        try await store.resume()
+        let reopened = try await store.entry(page.day)
+        XCTAssertEqual(reopened, page)
+        store.media.session.lock()
+        await store.closeIfLocked()
 
         // Terminated after the swap. Authentication of the retained copy is
         // required before it can replace anything in the active directory.

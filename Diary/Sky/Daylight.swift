@@ -6,14 +6,15 @@ import Metal
 /// Recompose the painted material in world space. A bank has five openings
 /// with a little untouched sky at either end for the transition to its neighbour.
 struct DaylightMap: Sendable {
-    static let period: CGFloat = 2.555
+    static let period = SkyCanvas.period
     static let length: CGFloat = 0.94
     static let first = 2
-    private let key: UInt64
-    private let theme: SkyTheme
+    fileprivate let key: UInt64
+    fileprivate let theme: SkyTheme
     let origin: CGFloat
+    let bankLength: CGFloat
 
-    init(_ theme: SkyTheme, seed: UInt64) {
+    init(_ theme: SkyTheme, seed: UInt64, largeScreen: Bool = false) {
         let salt: UInt64 = switch theme {
         case .mist, .glass: 0xa8bb943763a82107
         case .whiteNebula: 0xb15407c683e19daf
@@ -21,7 +22,11 @@ struct DaylightMap: Sendable {
         }
         key = SkyIdentity.mix(seed ^ salt)
         self.theme = theme
-        origin = theme == .cloudDream ? Self.bank(key, 0, theme).point(Self.first).y - SkyTimeline.horizon : 0
+        // Fit fewer openings across a landscape view. The painted material,
+        // the travelling light and each dated opening must all use this span.
+        bankLength = theme == .cloudDream && largeScreen ? 1.82 : Self.length
+        origin = theme == .cloudDream
+            ? Self.bank(key, 0, theme, bankLength).point(Self.first).y - SkyTimeline.horizon : 0
     }
 
     struct Bank {
@@ -43,7 +48,7 @@ struct DaylightMap: Sendable {
     }
 
     // Each run is cut through gaps in the material, never through a diary.
-    private static func bank(_ key: UInt64, _ index: Int, _ theme: SkyTheme) -> Bank {
+    private static func bank(_ key: UInt64, _ index: Int, _ theme: SkyTheme, _ length: CGFloat) -> Bank {
         let row = UInt64(bitPattern: Int64(index))
         let n = SkyIdentity.mix(key &+ row)
         func random(_ shift: Int) -> CGFloat { CGFloat((n >> shift) & 4095) / 4095 }
@@ -83,16 +88,75 @@ struct DaylightMap: Sendable {
         let starts = (key ^ UInt64(bitPattern: Int64(index))) & 1 == 0 ? [0, 9, 11] : [6, 7]
         let first = starts[Int(n >> 50) % starts.count] + (step < 0 ? 4 : 0)
         let y = CloudOpening.height(first)
-        let sy = (CloudOpening.height(first + step * 4) - y) / (length - 0.22)
-        return Bank(x: x, y: y - sy * 0.11, sx: sx, sy: sy, first: first, step: step)
+        let margin = 0.11 * (length / Self.length)
+        let sy = (CloudOpening.height(first + step * 4) - y) / (length - 2 * margin)
+        // Keep the reflected pullback margin outside the visible sky. The
+        // opening masks must use exactly this same crop, including its sign.
+        let span = length == Self.length ? sx : copysign(min(abs(sx), 0.99 - 2 * abs(x - 0.5)), sx)
+        return Bank(x: x, y: y - sy * margin, sx: span, sy: sy, first: first, step: step)
     }
 
-    func bank(_ index: Int) -> Bank { Self.bank(key, index, theme) }
+    func bank(_ index: Int) -> Bank { Self.bank(key, index, theme, bankLength) }
+
+    // Clear reaches of Riverbed, in normalised source coordinates. Use them at
+    // their own scale, independent of the small fans in the same painting.
+    private static let water: [(CGFloat, CGFloat)] = [
+        (0.002, 0.168), (0.192, 0.057), (0.301, 0.050),
+        (0.425, 0.050), (0.569, 0.075), (0.714, 0.070), (0.957, 0.104)
+    ]
+    private static let fans: [(CGFloat, CGFloat)] = [
+        (0.224, 0.132), (0.704, 0.486), (0.185, 0.645), (0.303, 0.862)
+    ]
+
+    func waterRow(_ index: Int, fraction: CGFloat) -> SkyDayRow {
+        let phase = key &+ UInt64(bitPattern: Int64(index)) &* 0x6a09e667f3bcc909
+        let (y, height) = Self.water[Int(phase.multipliedFullWidth(by: UInt64(Self.water.count)).high)]
+        let n = SkyIdentity.mix(phase)
+        let scale = min(0.96, height * 8)
+        let x = 0.5 + (CGFloat(n & 255) / 255 - 0.5) * (1 - scale)
+        let v = y + (fraction - 0.5) * (n & 256 == 0 ? height : -height)
+        return SkyDayRow(x: Float(x), y: Float(v - floor(v)), scale: Float(n & 512 == 0 ? scale : -scale))
+    }
+
+    // Each leaf belongs to the river, never to a page or a date. Scrolling,
+    // changing the water finish and generating partial rows use the same centre.
+    func ginkgo(at y: CGFloat) -> (row: SkyDayRow, x: Float, dy: Float)? {
+        let reach: CGFloat = 2.16
+        let index = floor(y / reach)
+        let n = SkyIdentity.mix(key ^ UInt64(bitPattern: Int64(index)))
+        let center = 0.27 + (CGFloat(n & 255) / 255 - 0.5) * 0.18
+        let dy = (y - (index + center) * reach) * SkyCanvas.wideAspect
+        let scale = 3.38 + CGFloat((n >> 8) & 255) / 255 * 0.78
+        guard abs(dy * scale) < 0.30 else { return nil }
+        let (u, v) = Self.fans[Int(n >> 32) % Self.fans.count]
+        let x = 0.311 + Float((n >> 16) & 255) / 255 * 0.072
+        let row = SkyDayRow(x: Float(u), y: Float(v),
+                            scale: Float(n & (1 << 24) == 0 ? scale : -scale))
+        return (row, n & (1 << 25) == 0 ? x : -x, Float(dy * scale))
+    }
 
     func opening(_ i: Int) -> CGPoint {
         var p = bank(i / 5).point(i % 5)
-        p.y += CGFloat(i / 5) * Self.length - origin
+        p.y += CGFloat(i / 5) * bankLength - origin
         return p
+    }
+
+    /// Include both neighbouring banks. An opening can be outside the
+    /// requested rows while its cloud still casts a shadow into the strip.
+    func cloudSites(rows: Range<Int>, density: CGFloat) -> [SkyCloudSite] {
+        let top = Int(floor((CGFloat(rows.lowerBound) / density + origin - 1) / bankLength))
+        let bottom = Int(floor((CGFloat(rows.upperBound) / density + origin + 1) / bankLength))
+        var sites = [SkyCloudSite]()
+        for i in top...bottom {
+            let patch = bank(i)
+            for k in 0..<5 {
+                let point = patch.point(k)
+                let row = (point.y + CGFloat(i) * bankLength - origin) * density
+                let seed = SkyIdentity.mix(key &+ UInt64(bitPattern: Int64(i * 5 + k)))
+                sites.append(SkyCloudSite(row: row, x: Float(point.x), seed: UInt32(truncatingIfNeeded: seed)))
+            }
+        }
+        return sites
     }
 }
 
@@ -136,65 +200,75 @@ final class DaylightBuffer: @unchecked Sendable {
     }
 }
 
-// Decoded once, then read-only on the background painter.
+// Cloud and river read immutable strips. First Light has no source bitmap.
 final class Daylight: @unchecked Sendable {
     let map: DaylightMap
-    private let material: CGContext
-    var cost: Int { material.height * material.bytesPerRow }
+    let hasCloudEdges: Bool
+    private let material: CGContext?
+    var cost: Int { material.map { $0.height * $0.bytesPerRow } ?? 0 }
 
-    init?(_ theme: SkyTheme, seed: UInt64) {
-        map = DaylightMap(theme, seed: seed)
-        guard let material = Self.strip(theme) else { return nil }
-        self.material = material
-    }
-
-    static func strip(_ theme: SkyTheme) -> CGContext? {
-        let name = theme == .cloudDream ? "Cloud.jpg" : theme == .whiteNebula ? "Starlight.jpg" : "Riverbed.jpg"
-        guard let image = Self.image(name), let material = Self.decode(image) else { return nil }
-        if theme == .whiteNebula { Self.removeLensSpots(from: material) }
-        return material
-    }
-
-    // Five translucent lens spots are baked into the original Starlight strip.
-    // Undo the white overlay once, before mirroring, tiling or scaling. Inverting
-    // the screen blend leaves pure white star cores intact and retains the grain.
-    private static func removeLensSpots(from strip: CGContext) {
-        guard strip.width == 516, strip.height == 2856, let data = strip.data else { return }
-        let spots: [(x: CGFloat, y: CGFloat, radius: CGFloat, gain: CGFloat)] = [
-            (270.9, 13.9, 9.45, 0.18), (321.8, 766.6, 19.3, 0.36),
-            (166.6, 2406.1, 21.4, 0.237), (441.7, 2703.5, 15.1, 0.232), (317.2, 2801.8, 17.6, 0.331)
-        ]
-        let pixels = data.assumingMemoryBound(to: UInt8.self)
-        let feather: CGFloat = 1.8 // Half the antialiased rim, in source pixels.
-        for spot in spots {
-            let outer = spot.radius + feather
-            for y in Int(spot.y - outer)...Int(spot.y + outer) {
-                for x in Int(spot.x - outer)...Int(spot.x + outer) {
-                    let distance = hypot(CGFloat(x) - spot.x, CGFloat(y) - spot.y)
-                    guard distance < outer else { continue }
-                    let factor = spot.gain * smooth((outer - distance) / (2 * feather))
-                    let p = pixels.advanced(by: y * strip.bytesPerRow + 4 * x)
-                    for i in 0..<3 {
-                        p[i] = UInt8(clamping: Int(p[i]) - Int((factor * CGFloat(255 - p[i])).rounded()))
-                    }
-                }
-            }
+    init?(_ theme: SkyTheme, seed: UInt64, largeScreen: Bool = false) {
+        map = DaylightMap(theme, seed: seed, largeScreen: largeScreen)
+        hasCloudEdges = largeScreen && theme == .cloudDream
+        if theme == .whiteNebula {
+            material = nil
+        } else {
+            let name = theme == .cloudDream ? "Cloud.jpg" : "Riverbed.jpg"
+            guard let image = Self.image(name), let strip = Self.decode(image) else { return nil }
+            material = strip
         }
     }
 
     func paint(_ raw: UnsafeMutablePointer<UInt8>, rows: Range<Int>, width: Int, density: CGFloat,
-               progress: Progress?) -> Bool {
+               aspect: CGFloat = SkyCanvas.aspect, progress: Progress?) -> Bool {
+        guard progress?.isCancelled != true, !Task.isCancelled else { return false }
+        // The opening covers an entire portrait. Keep both joins outside it,
+        // even when the neighbouring banks vary from one installation to another.
+        let length = material == nil ? FirstLightMap.bankLength : map.bankLength
+        let inset = material == nil ? (length - 1) / 2 : 0
+        let reach: CGFloat = 0.067 * (map.bankLength / DaylightMap.length)
+        let broadRiver = aspect == SkyCanvas.wideAspect && map.theme.isRiver
+        func line(_ row: Int) -> SkyLightRow {
+            let y = (CGFloat(row) + 0.5) / density + map.origin
+            let bank = Int(floor((y + inset + reach) / length))
+            let v = y + inset - CGFloat(bank) * length
+            func sample(_ index: Int, _ local: CGFloat) -> SkyDayRow {
+                if material == nil, index == 0 { return FirstLightMap.opening(at: y, aspect: aspect) }
+                if broadRiver { return map.waterRow(index, fraction: (local + reach) / (length + 2 * reach)) }
+                let patch = map.bank(index)
+                if aspect == SkyCanvas.wideAspect, map.theme != .cloudDream {
+                    let mid = length / 2
+                    return patch.row(mid + (local - mid) * aspect / SkyCanvas.aspect)
+                }
+                return patch.row(local)
+            }
+            let a = sample(bank, v)
+            let b = v < reach ? sample(bank - 1, v + length) : a
+            return SkyLightRow(current: a, previous: b, transition: Float((v + reach) / (2 * reach)))
+        }
+        guard let material else {
+            return FirstLightMap.paint(raw, width: width, rows: rows.map(line),
+                                       firstRow: rows.lowerBound, progress: progress)
+        }
         guard let src = material.data?.assumingMemoryBound(to: UInt8.self) else { return false }
-        let reach: CGFloat = 0.067
+        if hasCloudEdges {
+            let sites = map.cloudSites(rows: rows, density: density)
+            return sky_cloud_strip(raw, Int32(width), Int32(rows.count), src, Int32(material.width), Int32(material.height),
+                                   rows.map(line), sites, Int32(sites.count),
+                                   UInt32(truncatingIfNeeded: map.key), Int64(rows.lowerBound)) {
+                progress?.isCancelled == true ? 1 : 0
+            } != 0 && !Task.isCancelled
+        }
         for row in rows {
             if row % 32 == 0, progress?.isCancelled == true || Task.isCancelled { return false }
-            let y = (CGFloat(row) + 0.5) / density + map.origin
-            let bank = Int(floor((y + reach) / DaylightMap.length))
-            let v = y - CGFloat(bank) * DaylightMap.length
-            let a = map.bank(bank).row(v)
-            let b = v < reach ? map.bank(bank - 1).row(v + DaylightMap.length) : a
-            sky_daylight_row(raw.advanced(by: (row - rows.lowerBound) * width * 4), Int32(width),
-                             src, Int32(material.width), Int32(material.height), a, b, Float((v + reach) / (2 * reach)))
+            let r = line(row)
+            let lineStart = raw.advanced(by: (row - rows.lowerBound) * width * 4)
+            sky_daylight_row(lineStart, Int32(width), src, Int32(material.width), Int32(material.height),
+                             r.current, r.previous, r.transition, 0)
+            if broadRiver, let leaf = map.ginkgo(at: (CGFloat(row) + 0.5) / density) {
+                sky_ginkgo_row(lineStart, Int32(width), src, Int32(material.width), Int32(material.height),
+                               leaf.row, leaf.x, leaf.dy)
+            }
         }
         return true
     }

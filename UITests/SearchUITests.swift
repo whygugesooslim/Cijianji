@@ -39,7 +39,18 @@ final class SearchUITests: XCTestCase {
         launch()
         let field = see("field")
         let all = app.buttons["全部"]
-        let gap = all.frame.midY - field.frame.midY
+        // XCTest reads these frames separately while the drawer enters.
+        // Wait for stationary controls, without assuming their relative spacing.
+        let deadline = Date.now + 3
+        var positions = [all.frame.midY, field.frame.midY]
+        while true {
+            let current = [all.frame.midY, field.frame.midY]
+            if current == positions { break }
+            print("检索抽屉入场，筛选与输入框中心纵坐标 \(positions) → \(current)")
+            guard Date.now < deadline else { return XCTFail("检索抽屉未停稳") }
+            positions = current
+        }
+        let gap = positions[0] - positions[1]
         for (name, index) in [("照片", 0), ("录音", 6), ("手绘", 7)] {
             let button = app.buttons[name]
             button.tap()

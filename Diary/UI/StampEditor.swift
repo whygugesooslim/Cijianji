@@ -1,10 +1,10 @@
+import DiaryDomain
 import SwiftUI
 
 struct StampEditor: View {
     let book: Notebook
     let passage: Passage
-    @State private var city: String
-    @State private var place: String
+    @State private var location: PassageStamp.LocationEdit
     @State private var looking = false
     @State private var nearby: [NearbyPlace]?
     @Environment(\.dismiss) private var dismiss
@@ -13,17 +13,16 @@ struct StampEditor: View {
     init(book: Notebook, passage: Passage) {
         self.book = book
         self.passage = passage
-        _city = State(initialValue: passage.city ?? "")
-        _place = State(initialValue: passage.place ?? "")
+        _location = State(initialValue: .init(passage))
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("城市", text: $city)
+                    TextField("城市", text: $location.city)
                         .accessibilityIdentifier("stamp.city")
-                    TextField("具体地点（可选）", text: $place)
+                    TextField("具体地点（可选）", text: $location.place)
                         .accessibilityIdentifier("stamp.place")
                     Button { looking = true } label: {
                         HStack {
@@ -41,8 +40,8 @@ struct StampEditor: View {
                         }
                         ForEach(nearby) { result in
                             Button(result.name) {
-                                place = result.name
-                                city = result.city ?? city
+                                location.place = result.name
+                                location.city = result.city ?? location.city
                                 self.nearby = nil
                             }
                         }
@@ -58,10 +57,10 @@ struct StampEditor: View {
                     .disabled(invalidPlace)
                     .accessibilityIdentifier("stamp.move")
                 }
-                if !city.isEmpty || !place.isEmpty {
+                if !location.city.isEmpty || !location.place.isEmpty {
                     Button("移除地点", role: .destructive) {
-                        city = ""
-                        place = ""
+                        location.city = ""
+                        location.place = ""
                         save()
                     }
                 }
@@ -70,6 +69,9 @@ struct StampEditor: View {
             .background { if scheme == .light { WritingInk.paper.ignoresSafeArea() } }
             .navigationTitle("落款")
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: book.passages.first { $0.id == passage.id }, initial: true) { _, part in
+                location.refresh(part)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消", systemImage: "xmark") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -93,11 +95,12 @@ struct StampEditor: View {
     }
 
     private var invalidPlace: Bool {
-        city.trimmingCharacters(in: .whitespaces).isEmpty && !place.trimmingCharacters(in: .whitespaces).isEmpty
+        location.city.trimmingCharacters(in: .whitespaces).isEmpty &&
+            !location.place.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
     private func save() {
-        book.specify(passage.id, city: city, place: place)
+        location.save(book.specify)
         dismiss()
     }
 }

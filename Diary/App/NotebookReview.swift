@@ -1,3 +1,4 @@
+import DiaryDomain
 import Foundation
 
 extension PrivacyLock.Review {
@@ -25,8 +26,8 @@ extension Notebook: LockPresentation {
         let generation = libraryRevision
         // A failed preferences migration is retried on the next refresh.
         // It must never prevent the journal itself from opening.
-        guard let saved = try? await store.skyHistory(today: window.today),
-              generation == libraryRevision else { return }
+        guard let saved = try? await store.skyHistory(today: Day(.now)),
+              generation == libraryRevision, skyHistory.access != access else { return }
         skyHistory.restore(saved, from: store, access: access)
     }
 

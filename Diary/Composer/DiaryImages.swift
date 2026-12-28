@@ -1,3 +1,4 @@
+import DiaryDomain
 import SwiftUI
 import ImageIO
 import Synchronization
@@ -19,29 +20,38 @@ private struct BitmapKey: Hashable, Sendable {
 
 // References to just the incoming screen, independent of the prefetch LRU.
 // A thumbnail takes ownership on appearance. There is no second pixel copy.
-@MainActor final class FirstScreenImages {
+@MainActor final class FirstScreenImages: WritingPreview {
     private var images = [BitmapKey: CGImage]()
+    private(set) var unavailable = Set<UUID>()
 
     static func prepare(_ targets: [DiaryComposer.MediaTarget], in vault: MediaVault,
-                        priority: Int, pin: Bool = true) async throws -> FirstScreenImages? {
+                        priority: Int, pin: Bool = true, recorded: [Passage]? = nil) async throws -> FirstScreenImages? {
         try Task.checkCancellation()
         guard let access = vault.session.openID else { throw CancellationError() }
         if priority == 3 && pin { DiaryImages.trim(keeping: Set(targets.map(\.file.id))) }
         guard !targets.isEmpty else { return nil }
         let prepared = priority == 3 ? FirstScreenImages() : nil
-        try await withThrowingTaskGroup(of: (Int, CGImage).self) { group in
+        try await withThrowingTaskGroup(of: (Int, CGImage?).self) { group in
             for (index, item) in targets.enumerated() {
                 if let image = DiaryImages.cached(item.file, in: vault, pixels: item.pixels) {
                     prepared?.add(image, for: item.file, in: vault, pixels: item.pixels)
                     continue
                 }
                 group.addTask {
-                    (index, try await DiaryImages.load(item.file, in: vault, pixels: item.pixels, priority: priority))
+                    do {
+                        return (index, try await DiaryImages.load(item.file, in: vault, pixels: item.pixels,
+                                                                  priority: priority))
+                    } catch {
+                        guard await DiaryImages.canKeepReference(item.file, recorded: recorded, in: vault,
+                                                                  after: error) else { throw error }
+                        return (index, nil)
+                    }
                 }
             }
             for try await (index, image) in group {
                 let item = targets[index]
-                prepared?.add(image, for: item.file, in: vault, pixels: item.pixels)
+                if let image { prepared?.add(image, for: item.file, in: vault, pixels: item.pixels) }
+                else { prepared?.unavailable.insert(item.file.id) }
             }
         }
         try Task.checkCancellation()
@@ -59,7 +69,10 @@ private struct BitmapKey: Hashable, Sendable {
         return take ? images.removeValue(forKey: key) : images[key]
     }
 
-    func clear() { images.removeAll() }
+    func clear() {
+        images.removeAll()
+        unavailable.removeAll()
+    }
 }
 
 extension EnvironmentValues {
@@ -165,17 +178,11 @@ private final class BitmapCache: @unchecked Sendable {
 
     init() {
         let center = NotificationCenter.default
-        observers.append(center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
-                                            object: nil, queue: nil) { [weak self] _ in
-            self?.setConstrained(true)
-        })
-        // DiaryApp combines power, thermal and memory pressure. A later
-        // power notification must not lift a still-active memory warning.
         observers.append(center.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
                                             object: nil, queue: nil) { [weak self] _ in
             self?.purgeAll()
         })
-        setConstrained(DiaryImages.powerLimited)
+        setConstrained(ResourceLimits.current.limited)
     }
 
     deinit {
@@ -361,11 +368,6 @@ enum DiaryImages {
         return cache.cached(key)
     }
 
-    static var powerLimited: Bool {
-        let info = ProcessInfo.processInfo
-        return info.isLowPowerModeEnabled || info.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
-    }
-
     static var cachedBytes: Int { cache.cachedBytes }
     static var constrained: Bool { cache.constrained }
 
@@ -446,20 +448,7 @@ enum DiaryImages {
         // request. Reuse its exact bitmap even if the shared task has retired.
         if cacheResult, let hit = cache.cached(key) { return hit }
         let started = ContinuousClock.now
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: pixels,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        let image: CGImage = try vault.withImageSource(file) { source in
-            try Task.checkCancellation()
-            guard let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            try Task.checkCancellation()
-            return decoded
-        }
+        let image = try vault.thumbnail(file, pixels: pixels)
         try Task.checkCancellation()
         guard key.access == vault.session.openID, startEpoch == cache.currentEpoch else { throw CancellationError() }
         let elapsed = started.duration(to: .now)
@@ -482,21 +471,6 @@ enum DiaryImages {
         }
     }
 
-    // A floating-point extended space cannot back our 8-bit tile. Keep
-    // the source primaries and transfer curve (including linear P3) while
-    // converting only the requested pixels into a standard-range surface.
-    static func regionContext(width: Int, height: Int, source: CGColorSpace?) -> CGContext? {
-        func context(_ space: CGColorSpace) -> CGContext? {
-            CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        }
-        if let source, source.model == .rgb {
-            let output = CGColorSpaceUsesExtendedRange(source) ? CGColorSpaceCreateCopyWithStandardRange(source) : source
-            if let tile = context(output) { return tile }
-        }
-        return CGColorSpace(name: CGColorSpace.sRGB).flatMap(context)
-    }
-
     @concurrent static func loadRegion(_ file: MediaFile, in vault: MediaVault,
                            normalizedRect: CGRect, maxPixels: Int,
                            reader: ImageRegionReader = ImageRegionReader()) async throws -> CGImage {
@@ -511,123 +485,10 @@ enum DiaryImages {
         try Task.checkCancellation()
         guard startEpoch == cache.currentEpoch else { throw CancellationError() }
         let result = try await reader.read(file, in: vault, chunks: constrained ? 1 : 2) { source in
-            try Task.checkCancellation()
-            guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                  let full = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCache: false] as CFDictionary)
-            else { throw CocoaError(.fileReadCorruptFile) }
-            let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
-            let rawW = CGFloat(full.width), rawH = CGFloat(full.height)
-            let corners = [
-                CGPoint(x: clamped.minX, y: clamped.minY), CGPoint(x: clamped.maxX, y: clamped.minY),
-                CGPoint(x: clamped.minX, y: clamped.maxY), CGPoint(x: clamped.maxX, y: clamped.maxY)
-            ].map { rawPoint($0, orientation: orientation) }
-            let xs = corners.map(\.x), ys = corners.map(\.y)
-            let bounds = CGRect(x: 0, y: 0, width: rawW, height: rawH)
-            let rawRect = CGRect(
-                x: (xs.min() ?? 0) * rawW, y: (ys.min() ?? 0) * rawH,
-                width: ((xs.max() ?? 1) - (xs.min() ?? 0)) * rawW,
-                height: ((ys.max() ?? 1) - (ys.min() ?? 0)) * rawH
-            ).intersection(bounds)
-            guard !rawRect.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-            // Decode enclosing pixels, then draw the exact fractional viewport.
-            // Rounding position and size separately loses the far edge on a pan.
-            let crop = rawRect.integral.intersection(bounds)
-            let rendered: CGImage? = try autoreleasepool {
-                try Task.checkCancellation()
-                guard let slice = full.cropping(to: crop) else { return nil }
-                let orientedW = orientation >= 5 ? rawRect.height : rawRect.width
-                let orientedH = orientation >= 5 ? rawRect.width : rawRect.height
-                let scale = min(1, CGFloat(max(1, maxPixels)) / max(orientedW, orientedH))
-                let outW = max(1, Int((orientedW * scale).rounded()))
-                let outH = max(1, Int((orientedH * scale).rounded()))
-                guard let ctx = regionContext(width: outW, height: outH, source: slice.colorSpace) else { return nil }
-                ctx.interpolationQuality = .high
-                applyOrientationTransform(orientation, width: CGFloat(outW), height: CGFloat(outH), in: ctx)
-                let sx = CGFloat(orientation >= 5 ? outH : outW) / rawRect.width
-                let sy = CGFloat(orientation >= 5 ? outW : outH) / rawRect.height
-                try Task.checkCancellation()
-                ctx.draw(slice, in: CGRect(x: (crop.minX - rawRect.minX) * sx,
-                                           y: (rawRect.maxY - crop.maxY) * sy,
-                                           width: crop.width * sx, height: crop.height * sy))
-                return ctx.makeImage()
-            }
-            guard let rendered else { throw CocoaError(.fileReadCorruptFile) }
-            try Task.checkCancellation()
-            return rendered
+            try region(source, rect: clamped, maxPixels: maxPixels)
         }
         guard !vault.session.locked, startEpoch == cache.currentEpoch else { throw CancellationError() }
         return result
-    }
-
-    private static func rawPoint(_ p: CGPoint, orientation: Int) -> CGPoint {
-        switch orientation {
-        case 2: CGPoint(x: 1 - p.x, y: p.y)
-        case 3: CGPoint(x: 1 - p.x, y: 1 - p.y)
-        case 4: CGPoint(x: p.x, y: 1 - p.y)
-        case 5: CGPoint(x: p.y, y: p.x)
-        case 6: CGPoint(x: p.y, y: 1 - p.x)
-        case 7: CGPoint(x: 1 - p.y, y: 1 - p.x)
-        case 8: CGPoint(x: 1 - p.y, y: p.x)
-        default: p
-        }
-    }
-
-    private static func applyOrientationTransform(_ orientation: Int, width w: CGFloat, height h: CGFloat, in ctx: CGContext) {
-        switch orientation {
-        case 2: ctx.translateBy(x: w, y: 0); ctx.scaleBy(x: -1, y: 1)
-        case 3: ctx.translateBy(x: w, y: h); ctx.rotate(by: .pi)
-        case 4: ctx.translateBy(x: 0, y: h); ctx.scaleBy(x: 1, y: -1)
-        case 5: ctx.translateBy(x: w, y: h); ctx.rotate(by: .pi / 2); ctx.scaleBy(x: -1, y: 1)
-        case 6: ctx.translateBy(x: 0, y: h); ctx.rotate(by: -.pi / 2)
-        case 7: ctx.scaleBy(x: -1, y: 1); ctx.rotate(by: .pi / 2)
-        case 8: ctx.translateBy(x: w, y: 0); ctx.rotate(by: .pi / 2)
-        default: break
-        }
-    }
-
-    static func ratio(_ file: MediaFile) -> CGFloat {
-        guard file.width > 0 && file.height > 0 else { return 1 }
-        return CGFloat(file.width) / CGFloat(file.height)
-    }
-
-    struct Row {
-        let photos: [MediaFile]
-        let height: CGFloat
-    }
-
-    static let gap: CGFloat = 5
-
-    /// Keep the original order and fit every row to the same two edges.
-    static func rows(_ files: [MediaFile], width: CGFloat) -> [Row] {
-        let maxHeight = width * 1.55
-        let narrow: CGFloat = 1 / 1.55
-        var rows: [[MediaFile]] = [], current: [MediaFile] = []
-        var sum: CGFloat = 0
-        for file in files {
-            let aspect = ratio(file)
-            if current.count == 3 || (sum >= narrow && (sum + aspect > 3.4 || aspect > 2 || sum > 2)) {
-                rows.append(current)
-                current = []
-                sum = 0
-            }
-            current.append(file)
-            sum += aspect
-        }
-        guard !current.isEmpty else { return [] }
-        // Avoid stranding a tall phone photo by itself after a landscape row.
-        if sum < narrow, current.count < 3, var previous = rows.popLast() {
-            current.insert(previous.removeLast(), at: 0)
-            if !previous.isEmpty { rows.append(previous) }
-        }
-        rows.append(current)
-        // Extremely tall sets may need a narrower rectangle. Limit the whole set
-        // together rather than pinching just one row.
-        let aspects = rows.map { $0.reduce(CGFloat.zero) { $0 + ratio($1) } }
-        let gaps = rows.map { CGFloat($0.count - 1) * gap }
-        let fitted = rows.indices.reduce(width) { min($0, maxHeight * aspects[$1] + gaps[$1]) }
-        return rows.indices.map { i in
-            Row(photos: rows[i], height: max(0, fitted - gaps[i]) / aspects[i])
-        }
     }
 }
 
@@ -641,6 +502,7 @@ struct DiaryThumbnail: View {
     @Environment(\.scenePhase) private var phase
     @Environment(PrivacyLock.self) private var lock: PrivacyLock?
     @Environment(\.firstScreenImages) private var firstScreen
+    @Environment(\.writingImageFailures) private var imageFailures
     @State private var loaded: (key: BitmapKey, image: CGImage)?
     @State private var failed = false
     @State private var registration = UUID()
@@ -658,7 +520,7 @@ struct DiaryThumbnail: View {
         let ready = available && nearby ? firstScreen?.image(file, in: vault, pixels: pixels) : nil
         let held = nearby && loaded?.key == key ? loaded?.image : nil
         let activeImage = ready ?? held ?? (available && nearby ? DiaryImages.cached(file, in: vault, pixels: pixels) : nil)
-        let radius = min(17, min(size.width, size.height) * 0.12)
+        let radius = min(SkyPlatform.largeScreen ? 10 : 17, min(size.width, size.height) * 0.12)
         let outline = RoundedRectangle(cornerRadius: drawing ? 0 : radius, style: .continuous)
         Group {
             if let activeImage {
@@ -667,7 +529,7 @@ struct DiaryThumbnail: View {
                     .aspectRatio(contentMode: .fit)
                     .colorMultiply(drawing ? WritingInk.strokes : .white)
                     .clipShape(outline)
-            } else if failed {
+            } else if failed || (available && firstScreen?.unavailable.contains(file.id) == true) {
                 Label("图片不可用", systemImage: "photo.badge.exclamationmark")
                     .font(.footnote).foregroundStyle(.secondary)
             } else {
@@ -718,7 +580,10 @@ struct DiaryThumbnail: View {
             failed = false
         } catch is CancellationError {
         } catch {
-            if !Task.isCancelled && key.access == vault.session.openID { failed = true }
+            if !Task.isCancelled && key.access == vault.session.openID {
+                imageFailures?.record(file.id)
+                failed = true
+            }
         }
     }
 }

@@ -1,3 +1,4 @@
+import DiaryDomain
 import Foundation
 
 struct RestoreReport: Equatable, Sendable {
@@ -72,39 +73,40 @@ extension JournalStore {
 
     func backup(password: String, progress: Progress? = nil) async throws -> TransferFile {
         try requireMergedWriting()
-        return try await makeDocument { try $0.backup(password: password, progress: progress) }
+        return try await makeDocument(progress: progress) { try $0.backup(password: password, progress: progress) }
     }
 
     func export(_ kind: ExportKind, days: Set<Day>, progress: Progress? = nil) async throws -> TransferFile {
-        try await makeDocument { try $0.export(kind, days: days, progress: progress) }
+        try await makeDocument(progress: progress) { try $0.export(kind, days: days, progress: progress) }
     }
 
-    private func makeDocument(_ write: @Sendable (TransferLibrary) throws -> TransferFile) async throws -> TransferFile {
+    private func makeDocument(progress: Progress?,
+                              _ write: @Sendable (TransferLibrary) throws -> TransferFile) async throws -> TransferFile {
         try db.checkAccess()
         guard session == nil, writing == nil, !db.writesReserved, !media.hasActiveWrites,
               let access = media.session.openID else { throw JournalFailure.busy }
-        let source = db, version = db.contentVersion
+        let version = try db.version
         beginTransfer()
         defer { endTransfer() }
-        let file: TransferFile
+        var cancelled: Bool { Task.isCancelled || progress?.isCancelled == true || media.session.openID != access }
+        var pending: TransferFile?
         do {
-            file = try await transferIO.run { [folder, media] in
+            let file = try await transferIO.run { [folder, media] in
                 let library = try TransferLibrary(folder: folder, media: media, access: access, writing: false)
                 defer { library.db.close() }
                 return try write(library)
             }
+            // Each day releases its cursor. A move between two reads can duplicate
+            // or omit a passage even when the writer used a different connection.
+            pending = file
+            guard try db.version == version else { throw JournalFailure.busy }
+            if cancelled { throw CancellationError() }
+            return file
         } catch {
-            guard media.session.openID == access else { throw CancellationError() }
+            pending?.discardInBackground()
+            if cancelled { throw CancellationError() }
             throw error
         }
-        // A foreground edit always wins. Never deliver days from two versions.
-        guard !Task.isCancelled, media.session.openID == access, source === db,
-              db.contentVersion == version else {
-            file.discardInBackground()
-            if Task.isCancelled || media.session.openID != access { throw CancellationError() }
-            throw JournalFailure.busy
-        }
-        return file
     }
 
     func restore(_ file: URL, password: String, progress: Progress? = nil,
@@ -116,9 +118,15 @@ extension JournalStore {
         let source = db
         beginTransfer()
         source.writesReserved = true
-        defer { source.writesReserved = false; endTransfer() }
+        restoreReaders = [:]
+        defer {
+            source.writesReserved = false
+            endTransfer()
+            restoreReaders?.values.forEach { $0.finish() }
+            restoreReaders = nil
+        }
         let report = try await transferIO.readArchive(file, restoring: true) { [folder, media] url in
-            let library = try TransferLibrary(folder: folder, media: media, access: access, writing: !repairOnly)
+            let library = try TransferLibrary(folder: folder, media: media, access: access, writing: true)
             defer { library.db.close() }
             let stage = try TransferFile(name: "Records", directory: true)
             defer { stage.discard() }
@@ -144,7 +152,7 @@ private extension TransferLibrary {
             let result = try TransferFile(name: "日记-\(Day(.now)).diary")
             do {
                 try DiaryBackup.write(count: days.count, media: media, password: password, to: result.file,
-                                       progress: progress) { index in
+                                       progress: progress, expected: db.originalProof) { index in
                     let day = days[index]
                     do { return try transferEntry(day) }
                     catch JournalFailure.invalid, is DecodingError { throw BackupSourceIssue.entry(day) }
@@ -158,46 +166,63 @@ private extension TransferLibrary {
     }
 
     func restoreContents(of source: URL, password: String, staging: MediaVault,
-                                 progress: Progress?, repairOnly: Bool) throws -> RestoreReport {
+                         progress: Progress?, repairOnly: Bool) throws -> RestoreReport {
         var report = RestoreReport()
         var created = [URL]()
         try media.checkDirectory()
-        // If a digest is already available locally, require it too. Never create an index
-        // or contact a service just to check or repair a backup.
-        let checkDigests = try repairOnly && db.query(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='folder_files'") == 1
-        var expected = [String: Data]()
+        var matching = Set<String>()
+        var references: Set<String>?
+        var independent = [String: AttachmentProof]()
+        var measured = [String: AttachmentProof]()
+        var verified = [String: LocalMediaStamp]()
         func check() throws {
             if Task.isCancelled || progress?.isCancelled == true { throw CancellationError() }
             try db.checkAccess()
         }
+        func restore(_ entry: JournalEntry) throws {
+            try check()
+            var restored = entry
+            restored.reinstating(over: try db.entry(entry.day), at: .now)
+            try db.put(restored)
+            report.added += 1
+        }
         func perform() throws {
-            let vault = media
-            let select: ((String) throws -> Bool)? = repairOnly ? { try vault.isMissing($0) } : nil
+            let vault = media, database = db
+            let select: ((String) throws -> Bool)? = repairOnly ? { name in
+                try check()
+                if matching.contains(name) { return try vault.isMissing(name) }
+                // A move or a new caption can change every page in the
+                // backup. In that case only a live reference AND a prior
+                // local proof can identify a missing original independently.
+                if references == nil { references = try database.mediaReferences(readUnindexed: true) }
+                guard references?.contains(name) == true, try vault.isMissing(name),
+                      let known = try database.originalProof(name) else { return false }
+                independent[name] = known
+                return true
+            } : nil
             let files = try DiaryBackup.read(from: source, password: password, staging: staging,
-                                             progress: progress, select: select, onVerified: {
+                                             progress: progress, select: select, onStaged: {
+                let name = $0.fileName
+                measured[name] = $0
+                if !repairOnly, try !vault.isMissing(name) {
+                    let url = vault.directory.appendingPathComponent(name)
+                    verified[name] = try LocalMediaStamp(url)
+                    _ = try vault.proof(name, expected: $0, checking: check)
+                }
+            }, onVerified: {
                 report.recoveryFingerprint = $0.recoveryFingerprint
-            }) { entry in
+            }, restore: repairOnly ? nil : restore) { entry in
                 guard !entry.isEmpty else { return false }
                 let current = try db.entry(entry.day)
                 if let current, !current.isEmpty {
-                    guard current.matchesBackup(entry) else {
+                    if current.matchesBackup(entry) || (repairOnly && current.matchesOriginals(in: entry)) {
+                        report.unchanged += 1
+                        if repairOnly { matching.formUnion(current.media.map(\.fileName)) }
+                    } else {
                         report.conflicts.append(entry.day)
-                        return false
-                    }
-                    report.unchanged += 1
-                    if checkDigests {
-                        for file in current.media where try vault.isMissing(file.fileName) {
-                            expected[file.fileName] = try db.verified(file)?.proof.digest
-                        }
                     }
                     return repairOnly
                 }
-                guard !repairOnly else { return false }
-                var restored = entry
-                restored.reinstating(over: current, at: .now)
-                try db.put(restored)
-                report.added += 1
                 return true
             }
 
@@ -207,13 +232,16 @@ private extension TransferLibrary {
                 try check()
                 let name = from.lastPathComponent
                 let to = media.directory.appendingPathComponent(name)
-                if try !media.isMissing(name) {
-                    if repairOnly { continue }
-                    guard try staging.digest(from) == media.digest(to) else { throw JournalFailure.invalid }
+                let missing = try media.isMissing(name)
+                if !missing && repairOnly { continue }
+                guard let proof = measured[name] else { throw JournalFailure.invalid }
+                // Differing pages may only contribute exact byte matches.
+                // On matching pages a mismatch is damage and aborts the import.
+                if let known = independent[name], known != proof { continue }
+                try db.rememberOriginal(proof)
+                if !missing {
+                    guard try verified[name] == LocalMediaStamp(to) else { throw JournalFailure.invalid }
                 } else {
-                    if let digest = expected[name], try Data(staging.digest(from)) != digest {
-                        throw JournalFailure.invalid
-                    }
                     try fm.createDirectory(at: media.directory, withIntermediateDirectories: true,
                                            attributes: [.protectionKey: FileProtectionType.complete])
                     try media.checkDirectory()
@@ -225,9 +253,9 @@ private extension TransferLibrary {
             try check()
         }
         do {
-            // Repair only replaces missing files. It uses a read-only connection.
-            if repairOnly { try perform() }
-            else { try db.transaction(perform) }
+            // Repair may record a missing original's proof, never a day or
+            // a sync acknowledgement. Both paths roll back as a unit.
+            try db.transaction(perform)
         } catch {
             for item in created { try? FileManager.default.removeItem(at: item) }
             throw error
@@ -254,8 +282,7 @@ private extension TransferLibrary {
                 // An original name never selects the output directory.
                 let suffix = (asset.fileName as NSString).pathExtension
                 let target = folder.appending(path: String(format: "%03d.", index + 1) + suffix)
-                try media.withInput(media.url(for: asset)) { size, read in
-                    guard size > 0 else { throw JournalFailure.unavailableMedia }
+                try media.withOriginal(asset.fileName, expected: db.originalProof(asset.fileName)) { size, read in
                     try output.write(target, size: size, durable: false, progress: part?.transferPart(Int64(clamping: size))) { count in
                         if progress?.isCancelled == true { throw CancellationError() }
                         return try read(count)
@@ -341,13 +368,12 @@ private extension JournalEntry {
                         for asset in block.assets {
                             number += 1
                             let suffix = (asset.fileName as NSString).pathExtension
-                            let label = block.kind == .audio ? "录音" : block.kind == .drawing ? "手绘" : "照片"
-                            lines.append("〔\(label) \(String(format: "%03d.", number))\(suffix)〕")
+                            lines.append("〔\(block.mediaLabel) \(String(format: "%03d.", number))\(suffix)〕")
                         }
                         if !block.caption.isEmpty { lines.append(block.caption) }
                     }
                 }
-                lines.append([p.signature, p.place].compactMap { $0 }.joined(separator: "　"))
+                lines.append(p.fullSignature)
                 fragments.append(lines.joined(separator: "\n"))
             }
         }

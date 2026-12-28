@@ -1,4 +1,5 @@
 import CryptoKit
+import DiaryDomain
 import Foundation
 
 struct BackupSummary: Equatable, Sendable {
@@ -17,7 +18,8 @@ enum DiaryBackup {
     private static let invalid = BackupCipher.Failure.invalidData
 
     static func write(count: Int, media: MediaVault, password: String, to url: URL,
-                      progress: Progress? = nil, entryAt: (Int) throws -> JournalEntry) throws {
+                      progress: Progress? = nil, expected: (String) throws -> AttachmentProof? = { _ in nil },
+                      entryAt: (Int) throws -> JournalEntry) throws {
         guard url.isFileURL, count >= 0 else { throw invalid }
         try check(progress, media.session)
         var days = Set<Day>()
@@ -57,8 +59,7 @@ enum DiaryBackup {
         progress?.completedUnitCount = Int64(count)
         for file in files.values.sorted(by: { $0.name < $1.name }) {
             do {
-                try media.withInput(media.directory.appendingPathComponent(file.name)) { size, read in
-                    guard size > 0 else { throw JournalFailure.unavailableMedia }
+                try media.withOriginal(file.name, expected: expected(file.name)) { size, read in
                     try frames.write(FileFrames.word(size))
                     let part = progress?.transferPart(Int64(clamping: size))
                     try FileFrames.chunks(size) { bytes in
@@ -67,7 +68,7 @@ enum DiaryBackup {
                         part?.completedUnitCount += Int64(bytes)
                     }
                 }
-            } catch JournalFailure.invalid, JournalFailure.unavailableMedia, CocoaError.fileReadNoSuchFile {
+            } catch JournalFailure.invalid, JournalFailure.unavailableMedia, CocoaError.fileReadNoSuchFile, is DecodingError {
                 throw BackupSourceIssue.original(file.day)
             }
         }
@@ -98,15 +99,20 @@ enum DiaryBackup {
     // Skipping a day or filtering individual files never skips frame authentication.
     static func read(from url: URL, password: String, staging: MediaVault, progress: Progress? = nil,
                      select: ((String) throws -> Bool)? = nil,
+                     onStaged: (AttachmentProof) throws -> Void = { _ in },
                      onVerified: (BackupSummary) -> Void = { _ in },
+                     restore: ((JournalEntry) throws -> Void)? = nil,
                      stageEntry: (JournalEntry) throws -> Bool) throws -> [URL] {
-        let result = try scan(url, password, staging.session, progress, staging: staging, select: select, stageEntry)
+        let result = try scan(url, password, staging.session, progress, staging: staging, select: select,
+                              onStaged: onStaged, restore: restore, stageEntry)
         onVerified(result.summary)
         return result.created
     }
 
     private static func scan(_ url: URL, _ password: String, _ session: VaultSession?, _ progress: Progress?,
                              staging: MediaVault?, select: ((String) throws -> Bool)?,
+                             onStaged: (AttachmentProof) throws -> Void = { _ in },
+                             restore: ((JournalEntry) throws -> Void)? = nil,
                              _ stageEntry: (JournalEntry) throws -> Bool) throws
         -> (summary: BackupSummary, created: [URL]) {
         try check(progress, session)
@@ -132,7 +138,9 @@ enum DiaryBackup {
         }
         defer { key.resetBytes(in: key.indices) }
         guard key.count == 32 else { throw invalid }
-        let frames = FileFrames(file: input, key: SymmetricKey(data: key), header: magic + FileFrames.word(length) + wrapped)
+        let start = try input.offset()
+        let header = magic + FileFrames.word(length) + wrapped
+        let frames = FileFrames(file: input, key: SymmetricKey(data: key), header: header)
         let count = try FileFrames.number(frames.read(8))
         guard count <= size / 36 else { throw invalid }
 
@@ -140,21 +148,35 @@ enum DiaryBackup {
         var needed = Set<String>()
         var days = Set<Day>()
         let decoder = JSONDecoder()
-        for _ in 0..<count {
-            let bytes = try FileFrames.number(frames.read(8))
+        func readEntry(_ stream: FileFrames) throws -> Data {
+            let bytes = try FileFrames.number(stream.read(8))
             guard bytes <= size else { throw invalid }
+            var data = Data()
+            try FileFrames.chunks(bytes) {
+                try check(progress, session)
+                data.append(try stream.read($0))
+            }
+            return data
+        }
+        var accepted = [UInt64: SHA256.Digest]()
+        // Count half of each selected text payload when it is published.
+        // A text-heavy restore should not sit at 100% while indexing.
+        var pending: UInt64 = 0
+        for index in 0..<count {
             try autoreleasepool {
-                var data = Data()
-                try FileFrames.chunks(bytes) {
-                    try check(progress, session)
-                    data.append(try frames.read($0))
-                }
+                let data = try readEntry(frames)
                 let entry = try decoder.decode(JournalEntry.self, from: data)
                 guard days.insert(entry.day).inserted else { throw invalid }
                 try OriginalReference.collect(entry, in: &files)
-                if try stageEntry(entry) { needed.formUnion(entry.media.map(\.fileName)) }
+                if try stageEntry(entry) {
+                    needed.formUnion(entry.media.map(\.fileName))
+                    if restore != nil {
+                        accepted[index] = SHA256.hash(data: data)
+                        pending += UInt64(data.count / 2)
+                    }
+                }
             }
-            progress?.completedUnitCount = Int64(clamping: try input.offset())
+            progress?.completedUnitCount = Int64(clamping: try input.offset() - pending)
         }
 
         let fm = FileManager.default
@@ -172,20 +194,41 @@ enum DiaryBackup {
             func next(_ count: Int) throws -> Data {
                 try check(progress, session)
                 let data = try frames.read(count)
-                progress?.completedUnitCount = Int64(clamping: try input.offset())
+                progress?.completedUnitCount = Int64(clamping: try input.offset() - pending)
                 return data
             }
             if let staging, needed.contains(name), try select?(name) ?? true {
                 let target = staging.directory.appendingPathComponent(name)
-                try staging.write(target, size: bytes, read: next)
+                let measurement = AttachmentProof.Measurement()
+                try staging.write(target, size: bytes) { try measurement.add(next($0)) }
                 created.append(target)
+                try onStaged(measurement.proof(name))
             } else {
                 try FileFrames.chunks(bytes) { _ = try next($0) }
             }
         }
-        guard try frames.read(end.count) == end, try FileFrames.atEnd(input) else { throw invalid }
+        guard try frames.read(end.count) == end, try FileFrames.atEnd(input),
+              try input.offset() == size else { throw invalid }
         try check(progress, session)
-        progress?.completedUnitCount = Int64(clamping: size)
+        progress?.completedUnitCount = Int64(clamping: size - pending)
+        // Nothing dirties the live database while the file provider or large
+        // attachments are still in flight. Reopen just the authenticated entry
+        // stream on this coordinated descriptor; retain no second text copy.
+        if let restore, let last = accepted.keys.max() {
+            try input.seek(toOffset: start)
+            let entries = FileFrames(file: input, key: SymmetricKey(data: key), header: header)
+            guard try FileFrames.number(entries.read(8)) == count else { throw invalid }
+            for index in 0...last {
+                try autoreleasepool {
+                    let data = try readEntry(entries)
+                    guard let digest = accepted[index] else { return }
+                    guard SHA256.hash(data: data) == digest else { throw invalid }
+                    try restore(decoder.decode(JournalEntry.self, from: data))
+                    pending -= UInt64(data.count / 2)
+                    progress?.completedUnitCount = Int64(clamping: size - pending)
+                }
+            }
+        }
         complete = true
         return (BackupSummary(days: days.count, attachments: files.count, recoveryFingerprint: fingerprint), created)
     }
@@ -196,6 +239,7 @@ enum DiaryBackup {
 struct OriginalReference: Sendable {
     let name: String
     let day: Day
+    var expected: AttachmentProof?
 
     static func collect(_ entry: JournalEntry, in files: inout [UUID: Self]) throws {
         try entry.validate()

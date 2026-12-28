@@ -1,4 +1,5 @@
 import CryptoKit
+import DiaryDomain
 import Foundation
 import LocalAuthentication
 import Observation
@@ -7,12 +8,12 @@ import Security
 extension LockIssue: LocalizedError {
     var errorDescription: String? {
         switch self {
-        case .unavailable: "暂时无法读取钥匙串，请解锁 iPhone 后重试。"
-        case .faceUnavailable: "请先在 iPhone 设置中启用面容 ID，并允许「\(DiaryApp.displayName)」使用。"
-        case .faceChanged: "请先用日记密码解锁，再到应用锁设置中重新授权面容 ID。"
-        case .ownerFailed: "请通过 iPhone 的设备验证后再试。"
-        case .faceLocked: "面容 ID 暂时锁定，请用设备密码解锁 iPhone 后重试。"
-        case .faceFailed: "面容 ID 验证未通过，请重试。"
+        case .unavailable: "暂时无法读取钥匙串，请解锁设备后重试。"
+        case .faceUnavailable: "请先在系统设置中启用\(DiaryBiometry.name)，并允许「\(DiaryApp.displayName)」使用。"
+        case .faceChanged: "请先用日记密码解锁，再到应用锁设置中重新授权\(DiaryBiometry.name)。"
+        case .ownerFailed: "请通过设备验证后再试。"
+        case .faceLocked: "\(DiaryBiometry.name) 暂时锁定，请用设备密码解锁设备后重试。"
+        case .faceFailed: "\(DiaryBiometry.name) 验证未通过，请重试。"
         case .invalidPassword: "日记密码有误。"
         case .invalidKey: "恢复密钥有误。"
         case .wrongGroup: "请核对这一组字符。"
@@ -27,6 +28,15 @@ protocol CredentialStorage: Actor {
     func set(_ credential: LockCredential?) throws
 }
 
+private extension CredentialStorage {
+    // Authentication can suspend while another instance changes this record.
+    // Read and replace on the same actor, with no suspension between them.
+    func replace(_ prior: LockCredential?, with value: LockCredential?) throws {
+        guard try load() == prior else { throw LockIssue.expired }
+        try set(value)
+    }
+}
+
 actor DeviceCredentials: CredentialStorage {
     static func checkDeletion(_ status: OSStatus) throws {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw LockIssue.unavailable }
@@ -35,8 +45,7 @@ actor DeviceCredentials: CredentialStorage {
     private var query: [String: Any] {
         var account = "local-v1"
         #if DEBUG && targetEnvironment(simulator)
-        if ProcessInfo.processInfo.arguments.contains("-DiaryUI"),
-           let name = UserDefaults.standard.string(forKey: "DiaryLibrary"), let id = UUID(uuidString: name) {
+        if case let .interface(id) = DiaryMain.launch {
             account = id.uuidString
         }
         #endif
@@ -82,6 +91,32 @@ struct RecoveryCard {
     init(_ code: RecoveryCode) {
         groups = code.groups
         challenge = Int.random(in: groups.indices)
+    }
+}
+
+// The system save panel can outlive the authorization and the key entry fields.
+// Only a newly confirmed key has a verifier to register after delivery.
+struct BackupDelivery {
+    let accessID: UUID
+    let fingerprint: Data?
+    let replacing: Bool
+
+    @MainActor
+    func isCurrent(for lock: PrivacyLock, revision: Int) -> Bool {
+        lock.revision == revision && lock.status == .open && !lock.inBackground && lock.access.openID == accessID
+    }
+
+    @MainActor
+    func saved(using lock: PrivacyLock, revision: Int) async -> String? {
+        guard isCurrent(for: lock, revision: revision) else { return nil }
+        if let fingerprint {
+            do { try await lock.registerBackupKey(fingerprint, replacing: replacing) }
+            catch {
+                guard isCurrent(for: lock, revision: revision) else { return nil }
+                return "备份已保存，本机未能登记新密钥。请保管好这份备份所用的新密钥。"
+            }
+        }
+        return isCurrent(for: lock, revision: revision) ? "加密备份已保存。" : nil
     }
 }
 
@@ -134,7 +169,7 @@ final class PrivacyLock {
     static var suggestedMethod: UnlockMethod {
         let face = LAContext()
         return face.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-            && face.biometryType == .faceID ? .face : .password
+            && face.hasDiaryBiometry ? .face : .password
     }
     private(set) var concealed = false
     private(set) var busy = false
@@ -159,9 +194,14 @@ final class PrivacyLock {
     private var awaySince: ContinuousClock.Instant?
     var inBackground: Bool { awaySince != nil }
     @ObservationIgnored let access = VaultSession()
+    @ObservationIgnored var libraryURL: URL?
     @ObservationIgnored weak var store: JournalStore? {
-        didSet { registered = store?.hadRecoveryKey == true }
+        didSet {
+            if oldValue !== store { backupRegistration?.cancel() }
+            registered = store?.hadRecoveryKey == true
+        }
     }
+    @ObservationIgnored private var backupRegistration: Task<Void, Error>?
     private var registered = false
     var hasRecoveryKey: Bool { enabled || registered }
     @ObservationIgnored private var pending: (credential: LockCredential, answer: String, master: SymmetricKey)?
@@ -205,11 +245,11 @@ final class PrivacyLock {
         face.localizedFallbackTitle = ""
         let policy = LAPolicy.deviceOwnerAuthenticationWithBiometrics
         var reason: NSError?
-        guard face.canEvaluatePolicy(policy, error: &reason), face.biometryType == .faceID else {
+        guard face.canEvaluatePolicy(policy, error: &reason), face.hasDiaryBiometry else {
             throw faceError(reason, fallback: .faceUnavailable)
         }
         do {
-            return try await face.evaluatePolicy(policy, localizedReason: "验证面容以保护日记")
+            return try await face.evaluatePolicy(policy, localizedReason: "验证\(DiaryBiometry.short)以保护日记")
         } catch {
             throw faceError(error, fallback: .faceFailed)
         }
@@ -224,11 +264,51 @@ final class PrivacyLock {
         }
     }
 
+    // A different process can change the lock while this one is at the
+    // password prompt. Hold the directory from this check through recovery.
+    private func checkCredential() async throws {
+        guard try await storage.load() == credential else {
+            lockNow()
+            status = .unavailable
+            throw LockIssue.expired
+        }
+    }
+
+    func openLibrary(at folder: URL) async throws -> JournalStore {
+        let session = access
+        let lease = try await Task.detached { try LibraryProtection.claim(folder) }.value
+        try await checkCredential()
+        return try await Task.detached {
+            try JournalStore(folder: folder, access: session, lease: lease)
+        }.value
+    }
+
+    func beginWriting(at folder: URL, key: Data) async throws -> JournalStore {
+        let visit = try await Task.detached { try WritingInbox.begin(beside: folder, publicKey: key) }.value
+        do {
+            try await checkCredential()
+            guard writingKey == key else { throw LockIssue.expired }
+            return visit
+        } catch {
+            await visit.retireWriting()
+            throw error
+        }
+    }
+
+    private func existingLibrary() throws -> DirectoryLease? {
+        guard let url = store?.folder ?? libraryURL else { return nil }
+        do { return try DirectoryLease(url) }
+        catch POSIXError.ENOENT { return nil }
+    }
+
     func start() async {
         guard status == .starting || status == .unavailable, !busy else { return }
         busy = true
         defer { busy = false }
         do {
+            let lease = try existingLibrary()
+            defer { withExtendedLifetime(lease) {} }
+            let wasEnabled = enabled
             credential = try await restoredCredential()
             guard options.valid else { throw LockIssue.unavailable }
             if enabled {
@@ -236,7 +316,8 @@ final class PrivacyLock {
             } else {
                 // A committed removal may still be waiting for file protection
                 // to lift. The existing store must reopen before presenting it.
-                try await store?.resume()
+                if wasEnabled { access.activate(nil) }
+                try await store?.resume(lease: lease)
                 open()
             }
         } catch {
@@ -305,7 +386,9 @@ final class PrivacyLock {
             status = .locked
             access.lock()
             notebook?.concealForLock()
+            #if os(iOS)
             DiaryImages.purgeAll()
+            #endif
             for view in visibleMedia.values { view.clear() }
             if let store { Task { await store.closeIfLocked() } }
         }
@@ -313,6 +396,7 @@ final class PrivacyLock {
 
     private func invalidate() {
         cancelConversion()
+        backupRegistration?.cancel()
         revision += 1
         for task in restoring.values { task.cancel() }
         restoring.removeAll()
@@ -325,16 +409,25 @@ final class PrivacyLock {
         mounted = true
     }
 
-    private func resume(_ master: SymmetricKey, ticket: Int) async throws {
+    private func resume(_ master: SymmetricKey, ticket: Int, lease: DirectoryLease? = nil) async throws {
         try validate(ticket)
         let entering = status == .locked
         // No private session exists yet. A full disk must leave the current
         // editor and its unsaved changes available when the user cancels.
-        if entering { try await capture?.commitBeforeReview() }
-        try validate(ticket)
+        if entering, let capture {
+            let cycle = lockCycle
+            try await capture.commitBeforeReview()
+            do { try validate(ticket) }
+            catch {
+                // The writing store is closed. A brief absence may have
+                // invalidated the ticket without replacing the page.
+                if lockCycle == cycle { lockNow() }
+                throw error
+            }
+        }
         do {
             access.activate(master)
-            try await store?.resume()
+            try await store?.resume(lease: lease)
             let replacingPage = entering && review != nil && notebook != nil && store != nil
             if replacingPage, let notebook, let target = review {
                 let consumed = try await notebook.prepareReview(target) { try self.validate(ticket) }
@@ -368,7 +461,8 @@ final class PrivacyLock {
     // Keep it in the local credential only. An older record has a wall date
     // alone, so translate its remaining wait once, bounded by that retry level.
     private func restoredCredential() async throws -> LockCredential? {
-        guard var restored = try await storage.load() else { return nil }
+        guard let original = try await storage.load() else { return nil }
+        var restored = original
         guard let attempts = restored.attempts, let until = attempts.until else { return restored }
         let limit = LockCredential.Attempts.delay(after: attempts.failures)
         let ticks = elapsed()
@@ -384,7 +478,7 @@ final class PrivacyLock {
         restored.attempts = .init(failures: attempts.failures,
                                   until: remaining > 0 ? now().addingTimeInterval(remaining) : nil,
                                   deadline: remaining > 0 ? ticks + remaining : nil)
-        try await storage.set(restored)
+        try await storage.replace(original, with: restored)
         return restored
     }
 
@@ -403,8 +497,8 @@ final class PrivacyLock {
         let delay = LockCredential.Attempts.delay(after: count)
         next.attempts = .init(failures: count, until: delay > 0 ? now().addingTimeInterval(delay) : nil,
                               deadline: delay > 0 ? elapsed() + delay : nil)
+        try await storage.replace(current, with: next)
         credential = next
-        try await storage.set(next)
     }
 
     // No previously successful factor can be reused in a different operation.
@@ -437,7 +531,7 @@ final class PrivacyLock {
             if credential.attempts != nil {
                 var next = credential
                 next.attempts = nil
-                try await storage.set(next)
+                try await storage.replace(credential, with: next)
                 self.credential = next
                 try validate(ticket)
             }
@@ -461,6 +555,9 @@ final class PrivacyLock {
         busy = true
         defer { busy = false }
         let ticket = revision
+        let lease = try existingLibrary()
+        try await checkCredential()
+        try validate(ticket)
         let master: SymmetricKey
         if let proof {
             master = try await require(proof)
@@ -474,10 +571,10 @@ final class PrivacyLock {
             if next.needsUpgrade { next = try next.upgraded(master: master) }
             next.writingKey = try WritingEnvelope.publicKey(master)
             next.attempts = nil
-            try await storage.set(next)
+            try await storage.replace(credential, with: next)
             credential = next
         }
-        try await resume(master, ticket: ticket)
+        try await resume(master, ticket: ticket, lease: lease)
         if case .recovery = proof { recovered = true }
     }
 
@@ -507,7 +604,7 @@ final class PrivacyLock {
         }
         do {
             try validate(ticket)
-            try await storage.set(next)
+            try await storage.replace(credential, with: next)
             credential = next
         } catch {
             if let id = next.faceGrant?.id, id != old { await faceKeys.remove(id) }
@@ -524,6 +621,11 @@ final class PrivacyLock {
         defer { busy = false }
         pending = nil
         let ticket = revision
+        let lease = try status == .locked ? existingLibrary() : nil
+        if enabled {
+            try await checkCredential()
+            try validate(ticket)
+        }
         let master = try await require(proof, setup: settings.method)
         try validate(ticket)
         if let current = credential, !replacing {
@@ -531,7 +633,7 @@ final class PrivacyLock {
                 try current.changingPassword(to: password, kind: kind, master: master)
             }.value
             try validate(ticket)
-            try await install(next, master: master, ticket: ticket)
+            try await install(next, master: master, ticket: ticket, lease: lease)
             if case .recovery = proof { recovered = true }
             return nil
         }
@@ -568,12 +670,20 @@ final class PrivacyLock {
     func registerBackupKey(_ fingerprint: Data, replacing: Bool = false) async throws {
         guard !busy, !enabled, status == .open, let store, !registered || replacing else { throw LockIssue.expired }
         busy = true
-        defer { busy = false }
+        defer { busy = false; backupRegistration = nil }
         let ticket = revision
         try validate(ticket)
-        try await store.registerRecovery(fingerprint, replacing: replacing)
+        // The store can be busy. Revoke a queued write immediately on lock,
+        // before the next SwiftUI update dismisses the originating panel.
+        let registration = Task { try await store.registerRecovery(fingerprint, replacing: replacing) }
+        backupRegistration = registration
+        try await withTaskCancellationHandler {
+            try await registration.value
+        } onCancel: { registration.cancel() }
+        guard self.store === store else { throw LockIssue.expired }
+        // A cancellation after the write cannot undo a committed verifier.
         registered = true
-        try validate(ticket)
+        guard ticket == revision else { throw LockIssue.expired }
     }
 
     func backupKey(_ input: String) async throws -> RecoveryCode {
@@ -616,7 +726,8 @@ final class PrivacyLock {
         try await install(pending.credential, master: pending.master, ticket: revision)
     }
 
-    private func install(_ next: LockCredential, master: SymmetricKey, ticket: Int) async throws {
+    private func install(_ next: LockCredential, master: SymmetricKey, ticket: Int,
+                         lease: DirectoryLease? = nil) async throws {
         let enabling = !enabled
         defer { conversion = nil }
         if enabling, let store {
@@ -635,7 +746,7 @@ final class PrivacyLock {
                 // rollback. Never delete a credential after the directory swap.
                 if enabled {
                     do {
-                        try await storage.set(nil)
+                        try await storage.replace(credential, with: nil)
                         try await finishRemoval()
                     } catch {
                         lockNow(notice: "请重新解锁以检查应用锁状态。")
@@ -654,7 +765,7 @@ final class PrivacyLock {
         // A rolled-back first setup may retry the same card until this view
         // closes or the app is interrupted. Both paths discard the challenge.
         self.pending = nil
-        try await resume(master, ticket: ticket)
+        try await resume(master, ticket: ticket, lease: lease)
     }
 
     // Recovery is offered only after authenticating an interrupted enable.
@@ -669,9 +780,12 @@ final class PrivacyLock {
         let progress = Progress(totalUnitCount: -1)
         conversion = progress
         let source = VaultSession(authorizedBy: access)
+        let lease = try DirectoryLease(folder)
+        try await checkCredential()
+        try validate(ticket)
         let original = try await Task.detached(priority: .userInitiated) {
             try LibraryProtection.checkInterruptedEnable(folder)
-            return try JournalStore(folder: folder, access: source)
+            return try JournalStore(folder: folder, access: source, lease: lease)
         }.value
         defer { source.lock() }
         try validate(ticket)
@@ -679,10 +793,16 @@ final class PrivacyLock {
         try validate(ticket)
         if progress.isCancelled { throw CancellationError() }
         if encrypt {
-            try await original.protect(with: master, progress: progress, continuing: true) {}
+            try await original.protect(with: master, progress: progress, continuing: true) {
+                try await self.checkCredential()
+                try await self.validate(ticket)
+            }
         } else {
             // A malformed recording receipt in the original can remain there,
             // but no encrypted visit may lose its only key.
+            try lease.reserve()
+            defer { withExtendedLifetime(lease) {} }
+            try await checkCredential()
             guard try WritingInbox.pending(folder).isEmpty else { throw JournalFailure.storage(JournalStore.pendingNotice) }
             if let fingerprint = credential?.recoveryFingerprint {
                 try await original.registerRecovery(fingerprint, replacing: true)
@@ -691,7 +811,7 @@ final class PrivacyLock {
             try LibraryProtection.checkInterruptedEnable(folder)
             progress.isCancellable = false
             if progress.isCancelled { throw CancellationError() }
-            try await storage.set(nil)
+            try await storage.replace(credential, with: nil)
             try await finishRemoval()
         }
         return notice
@@ -702,21 +822,21 @@ final class PrivacyLock {
         busy = true
         defer { busy = false }
         let ticket = revision
+        try await checkCredential()
         _ = try await require(.password(password))
         try validate(ticket)
         do {
             if let store {
-                if let fingerprint = credential?.recoveryFingerprint {
-                    try await store.registerRecovery(fingerprint, replacing: true)
-                    registered = true
-                    try validate(ticket)
-                }
+                let fingerprint = credential?.recoveryFingerprint
                 let progress = Progress(totalUnitCount: -1)
                 conversion = progress
                 defer { conversion = nil }
-                try await store.removeProtection(progress: progress) { [storage] in try await storage.set(nil) }
+                try await store.removeProtection(progress: progress, recovery: fingerprint) { [storage, credential] in
+                    try await storage.replace(credential, with: nil)
+                }
+                if fingerprint != nil { registered = true }
             } else {
-                try await storage.set(nil)
+                try await storage.replace(credential, with: nil)
             }
         } catch LibraryProtection.Failure.committed {
             lockNow(notice: LibraryProtection.Failure.committed.localizedDescription)

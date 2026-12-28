@@ -1,4 +1,5 @@
 import CryptoKit
+import DiaryDomain
 import SQLCipher
 import XCTest
 @testable import Diary
@@ -25,17 +26,6 @@ enum Sample {
 
 @MainActor
 final class JournalTests: XCTestCase {
-    func testRevisitUsesLocalCalendarEvenBeforeTheWritingCutoff() throws {
-        let midnight = Sample.time("2028-02-29T00:01:00+08:00")
-        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
-        let window = WritingWindow(now: midnight, zone: zone)
-        let history = ["2032-02-29", "2028-02-29", "2027-03-01", "2027-02-28", "2024-02-29",
-                       "2024-02-28", "2020-02-29"].compactMap(Day.init)
-        XCTAssertEqual(window.preferred.description, "2028-02-28")
-        XCTAssertEqual(window.today.pastYears(in: history).map(\.description), ["2024-02-29", "2020-02-29"])
-        XCTAssertEqual(Day(midnight, zone: .gmt).pastYears(in: history).map(\.description), ["2027-02-28", "2024-02-28"])
-    }
-
     func testRevisitLimitsReadingAndPreloadingAndRestoresOrdinaryOrder() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -82,42 +72,6 @@ final class JournalTests: XCTestCase {
         XCTAssertEqual(stored, book.days)
     }
 
-    func testCivilDateAndMorningBoundary() throws {
-        let shanghai = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
-        let midnight = Sample.time("2026-12-14T00:00:00+08:00")
-        for (second, expected) in [(0, "2026-12-13"), (17_999, "2026-12-13"), (18_000, "2026-12-14")] {
-            let window = WritingWindow(now: midnight.addingTimeInterval(Double(second)), zone: shanghai)
-            XCTAssertEqual(window.preferred.description, expected)
-            XCTAssertEqual(window.today.description, "2026-12-14")
-            XCTAssertEqual(window.yesterday.description, "2026-12-13")
-        }
-        let newYork = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
-        let spring = WritingWindow(now: Sample.time("2026-03-09T00:10:00-04:00"), zone: newYork)
-        XCTAssertEqual(spring.yesterday.description, "2026-03-08")
-        let autumn = WritingWindow(now: Sample.time("2026-11-01T23:50:00-05:00"), zone: newYork)
-        XCTAssertEqual(autumn.yesterday.description, "2026-10-31")
-        for key in ["2026-02-29", "1900-02-29", "2026-04-31", "2026-4-03", "2026-11-1A", "0000-01-01"] {
-            XCTAssertNil(Day(key), key)
-        }
-        XCTAssertNil(Day("../2028-12-02"))
-        XCTAssertNotNil(Day("2028-02-29"))
-    }
-
-    func testDateOnlyImportKeepsLocalDayAndLeavesRealNoonVisible() throws {
-        let noon = Sample.note("正午")
-        let legacy = try JSONEncoder().encode(noon)
-        XCTAssertFalse(String(decoding: legacy, as: UTF8.self).contains("dateOnly"))
-        XCTAssertEqual(try JSONDecoder().decode(Passage.self, from: legacy).signature, "6 月 16 日　12:00")
-
-        var imported = Sample.note("旧页", at: Sample.time("2026-06-16T18:00:00Z"))
-        imported.offsetSeconds = 8 * 3600
-        imported.dateOnly = true
-        let saved = try JSONDecoder().decode(Passage.self, from: JSONEncoder().encode(imported))
-        XCTAssertEqual(saved.signature, "6 月 17 日")
-        XCTAssertEqual(saved.beganAt, imported.beganAt)
-        XCTAssertEqual(saved.modifiedAt, imported.modifiedAt)
-    }
-
     func testActualTimeSurvivesEditingTravelAndRestart() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -152,6 +106,23 @@ final class JournalTests: XCTestCase {
         XCTAssertEqual(hits.map(\.id), [ticket.day])
         XCTAssertEqual(hits.first?.excerpt, "晚风吹过")
         XCTAssertEqual(hits.first?.late, false)
+    }
+
+    func testSaveKeepsAnExistingPageWithDuplicatePassageIDsIntact() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try JournalDatabase(folder: root)
+        let part = Sample.note("旧页")
+        let old = JournalEntry(day: Day(Sample.midday, zone: .gmt), passages: [part, part])
+        try db.put(old)
+        db.close()
+        let store = try JournalStore(folder: root)
+        do {
+            try await Sample.write(store, [part])
+            XCTFail("旧页的段号重复时不能覆盖原文")
+        } catch JournalFailure.invalid {}
+        let saved = try await store.entry(old.day)
+        XCTAssertEqual(saved, old)
     }
 
     func testSearchPreservesShortWordsOriginalExcerptsAndPassageOrder() async throws {
@@ -275,6 +246,37 @@ final class JournalTests: XCTestCase {
         XCTAssertTrue(try db.matches("杭州").isEmpty)
         XCTAssertTrue(try db.matches("改写", media: .photo).isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appending(path: "Media").path))
+    }
+
+    func testDeferredIndexAndPruningResumeAfterTheLastOwnerLeaves() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let day = try await Sample.write(store, [Sample.note("没有索引的旧稿")]).day
+        let probe = try JournalDatabase(folder: root)
+        let vault = MediaVault(directory: store.media.directory)
+        for writing in [true, false] {
+            let orphan = MediaFile(name: "旧文件.png")
+            try vault.save(Data([1]), as: orphan)
+            vault.endEditing()
+            let ticket = writing ? try await store.begin(at: Sample.midday + 86400, zone: .gmt) : nil
+            if !writing { await store.beginTransfer() }
+            try probe.execute("DELETE FROM search_media; DELETE FROM day_info")
+            let indexed = try await store.prepareIndex()
+            let pruned = try await store.pruneMedia()
+            XCTAssertFalse(indexed || pruned)
+            let pass = Task { try await store.maintainLibrary() }
+            try await Task.sleep(for: .milliseconds(25))
+            XCTAssertNil(try probe.mediaReferences())
+            XCTAssertEqual(try vault.load(orphan), Data([1]))
+            if let ticket { try await store.abandonOpening(ticket) }
+            else { await store.endTransfer() }
+            let completed = try await pass.value
+            XCTAssertTrue(completed)
+            XCTAssertEqual(try probe.query("SELECT 1 FROM search_media WHERE day=?", key: day.description), 1)
+            XCTAssertNotNil(try probe.mediaReferences())
+            XCTAssertTrue(try vault.isMissing(orphan.fileName))
+        }
     }
 
     func testDraftRetainsReferencesAndFinishOnlyBuildsMissingIndex() async throws {
@@ -540,6 +542,103 @@ final class JournalTests: XCTestCase {
         try await book.finish()
     }
 
+    func testSecondWriterCannotReplaceDraftOrIndexStaleText() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = SymmetricKey(size: .bits256)
+        let a = try JournalStore(folder: root, access: VaultSession(key))
+        let b = try JournalStore(folder: root, access: VaultSession(key))
+        let now = Sample.midday, day = Day(now, zone: .gmt)
+        let first = try await a.begin(day, at: now, zone: .gmt)
+        let stale = try await b.begin(day, at: now, zone: .gmt)
+        let note = Sample.note("松林")
+        let draft = try await a.save([note], in: first, revision: 1, mode: .draft, at: now, zone: .gmt)
+        let read = try await b.entry(day)
+        XCTAssertEqual(read, draft) // A separate read must not refresh the active edit ticket.
+        do {
+            _ = try await b.save([Sample.note("海风")], in: stale, revision: 1, mode: .finish, at: now, zone: .gmt)
+            XCTFail("旧窗口覆盖了刚存的草稿")
+        } catch is EditConflict {}
+        let retained = await b.session
+        XCTAssertEqual(retained?.id, stale.id)
+        try await b.discardConflictedEdit(stale)
+        let fresh = try await b.begin(day, at: now, zone: .gmt)
+        XCTAssertEqual(fresh.entry, draft)
+        var changed = note
+        changed.blocks[0].text = "海风"
+        let newest = try await b.save([changed], in: fresh, revision: 1, mode: .draft, at: now, zone: .gmt)
+        do {
+            _ = try await a.save([note], in: first, revision: 2, mode: .finish, at: now, zone: .gmt)
+            XCTFail("旧稿不能替新稿完成索引")
+        } catch is EditConflict {}
+        let reopened = try JournalDatabase(folder: root, key: key)
+        XCTAssertEqual(try reopened.entry(day), newest)
+        XCTAssertEqual(try reopened.query("SELECT 1 FROM draft_info"), 1)
+        XCTAssertEqual(try reopened.query("SELECT 1 FROM search_text"), 0)
+        XCTAssertEqual(try reopened.matches("海风").map(\.id), [day])
+        XCTAssertTrue(try reopened.matches("松林").isEmpty)
+    }
+
+    func testStaleMoveDeleteAndResumedSavePreserveNewerEditsAndRemoval() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let access = VaultSession(), writer = try JournalStore(folder: root)
+        let deleting = try JournalStore(folder: root, access: access)
+        let moving = try JournalStore(folder: root)
+        let now = Sample.midday, window = WritingWindow(now: now, zone: .gmt)
+        var note = Sample.note("一棵树")
+        let old = try await Sample.write(writer, [note])
+        let deletion = try await deleting.begin(old.day, at: now, zone: .gmt)
+        let move = try await moving.begin(old.day, at: now, zone: .gmt)
+        note.blocks[0].text = "一片林"
+        let latest = try await Sample.write(writer, [note])
+        let probe = try JournalDatabase(folder: root)
+        try probe.acknowledge(latest)
+        do { try await deleting.remove(deletion, at: now, zone: .gmt); XCTFail() } catch is EditConflict {}
+        do { _ = try await moving.move(note.id, in: move, at: now, zone: .gmt); XCTFail() } catch is EditConflict {}
+        XCTAssertEqual(try probe.entry(old.day), latest)
+        XCTAssertNil(try probe.entry(window.yesterday))
+        XCTAssertTrue(try probe.days(changedOnly: true).isEmpty)
+
+        try await deleting.discardConflictedEdit(deletion)
+        let resume = try await deleting.begin(old.day, at: now, zone: .gmt)
+        _ = try await deleting.save([note], in: resume, revision: 1, mode: .draft, at: now, zone: .gmt)
+        access.lock()
+        await deleting.closeIfLocked()
+        let current = try await writer.begin(old.day, at: now, zone: .gmt)
+        try await writer.remove(current, at: now, zone: .gmt)
+        let removed = try XCTUnwrap(probe.entry(old.day))
+        XCTAssertNotNil(removed.removals[note.id])
+        access.activate(nil)
+        try await deleting.resume()
+        do {
+            _ = try await deleting.save([note], in: resume, revision: 2, mode: .finish, at: now + 172800, zone: .gmt)
+            XCTFail("解锁后用旧稿复活了已删除的日记")
+        } catch is EditConflict {}
+        XCTAssertEqual(try probe.entry(old.day), removed)
+        XCTAssertEqual(try probe.query("SELECT 1 FROM meta WHERE key='closing'"), 0)
+    }
+
+    func testChangeDayChecksDestinationWithoutLosingCurrentTicket() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = try JournalStore(folder: root), other = try JournalStore(folder: root)
+        let now = Sample.midday, window = WritingWindow(now: now, zone: .gmt)
+        let current = try await writer.begin(window.today, at: now, zone: .gmt)
+        let target = JournalEntry(day: window.yesterday)
+        let latest = try await Sample.write(other, [Sample.note("昨天")], at: now - 86400)
+        let parts = [Sample.note("今天")]
+        do {
+            _ = try await writer.changeDay(to: target, from: current, parts: parts, revision: 1, at: now, zone: .gmt)
+            XCTFail("换日不能沿用旧预览")
+        } catch JournalFailure.busy {}
+        let untouched = try await other.entry(window.today)
+        XCTAssertNil(untouched)
+        let change = try await writer.changeDay(to: latest, from: current, parts: parts, revision: 1, at: now, zone: .gmt)
+        XCTAssertEqual(change.previous.passages, parts)
+        XCTAssertEqual(change.next.entry, latest)
+    }
+
     func testMoveRejectsReplayAndDeleteAllowsNewEntry() async throws {
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -769,34 +868,47 @@ final class JournalTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try JournalStore(folder: root, access: VaultSession(SymmetricKey(size: .bits256)))
         let day = Day(Sample.midday, zone: .gmt)
-        let staged = try RecordingDraft(store: store, day: day)
-        let audio = staged.file(duration: 2)
         let bytes = Data(repeating: 76, count: 700)
-        try bytes.write(to: staged.input)
-        try await staged.commit(audio, to: store.media)
+        let audio: MediaFile, published: URL
+        do {
+            let staged = try RecordingDraft(store: store, day: day)
+            audio = staged.file(duration: 2)
+            published = staged.folder
+            try bytes.write(to: staged.input)
+            try await staged.commit(audio, to: store.media)
+        }
         var note = Sample.note("原处")
         note.blocks.append(DiaryBlock(kind: .audio, assets: [audio]))
         let saved = try await Sample.write(store, [note], mode: .seal)
 
-        let other = try RecordingDraft(store: store, day: day)
-        try bytes.write(to: other.input)
-        let info = other.folder.appending(path: other.file(duration: 2).id.uuidString + ".info")
-        try Data([0]).write(to: info)
+        let input: URL, stem: String
+        do {
+            let other = try RecordingDraft(store: store, day: day)
+            input = other.input
+            let id = other.file(duration: 2).id.uuidString
+            stem = "Interrupted-" + id
+            try bytes.write(to: input)
+            try Data([0]).write(to: other.folder.appending(path: id + ".info"))
+            let reader = try JournalStore(folder: root, access: VaultSession(store.media.session.read()))
+            let waiting = try await reader.receiveWriting()
+            XCTAssertEqual(waiting, JournalStore.pendingNotice)
+            XCTAssertEqual(try Data(contentsOf: input), bytes)
+            withExtendedLifetime(other) {}
+        }
         // A full disk can interrupt isolation after preserving the tiny receipt.
         let received = try await FileFrames.$writeLimit.withValue(150) { try await store.receiveWriting() }
         XCTAssertEqual(received, JournalStore.pendingNotice)
         let actual = try await store.entry(day)
         XCTAssertEqual(actual, saved)
         XCTAssertEqual(try store.media.load(audio), bytes)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.folder.path))
-        XCTAssertEqual(try Data(contentsOf: other.input), bytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: published.path))
+        XCTAssertEqual(try Data(contentsOf: input), bytes)
         do { try await store.removeProtection { XCTFail() }; XCTFail() } catch {}
         let recovered = try await store.receiveWriting()
         XCTAssertEqual(recovered, JournalStore.interruptedNotice)
         let repeated = try await store.receiveWriting()
         XCTAssertNil(repeated)
         XCTAssertTrue(try RecordingDraft.pending(in: root).isEmpty)
-        let stem = "Interrupted-" + other.file(duration: 2).id.uuidString
         let clip = store.media.directory.appending(path: stem + ".m4a")
         let receipt = store.media.directory.appending(path: stem + ".info")
         XCTAssertNotEqual(try Data(contentsOf: clip), bytes)
@@ -834,5 +946,51 @@ final class JournalTests: XCTestCase {
         XCTAssertEqual(record.signature, "12 月 13 日　09:36")
         XCTAssertEqual(record.offsetSeconds, 7200)
         XCTAssertEqual(record.beganAt, start)
+    }
+
+    func testCityBelongsToOneStrokeAndManualClearingWins() throws {
+        var stamp = PassageStamp()
+        let ticket = UUID(), time = Sample.midday
+        let blank = Passage()
+        let cancelled = try XCTUnwrap(stamp.begin(blank.id, in: ticket, at: time, zone: .gmt))
+        XCTAssertNil(stamp.receive("青岛", for: cancelled, in: ticket, passages: [blank]))
+        XCTAssertTrue(stamp.discard())
+
+        let start = try XCTUnwrap(stamp.begin(blank.id, in: ticket, at: time, zone: .gmt))
+        XCTAssertNil(stamp.receive("厦门", for: cancelled, in: ticket, passages: [blank]))
+        var part = blank
+        part.blocks[0].text = "雨"
+        part.beganAt = time
+        XCTAssertNil(stamp.apply(to: &part, previous: blank, in: ticket, at: time + 600))
+        XCTAssertNil(part.city)
+        XCTAssertFalse(stamp.discard())
+        XCTAssertNil(stamp.receive("青岛", for: start, in: UUID(), passages: [part]))
+        XCTAssertNil(stamp.receive("青岛", for: start, in: ticket, passages: [Sample.note("另一段")]))
+        var changed = part
+        changed.beganAt = time + 1
+        XCTAssertNil(stamp.receive("青岛", for: start, in: ticket, passages: [changed]))
+        var sheet = PassageStamp.LocationEdit(part)
+        XCTAssertEqual(stamp.receive("青岛", for: start, in: ticket, passages: [part]), 0)
+        part.city = "青岛"
+        sheet.save { _, city, place in stamp.specify(&part, city: city, place: place) }
+        XCTAssertEqual(part.city, "青岛")
+        var refreshed = sheet
+        refreshed.refresh(part)
+        XCTAssertEqual(refreshed.city, "青岛")
+        refreshed.save { _, _, _ in XCTFail("定位更新不算手动修改") }
+        sheet.city = "海口"
+        sheet.city = ""
+        sheet.refresh(part)
+        sheet.save { _, city, place in stamp.specify(&part, city: city, place: place) }
+        XCTAssertNil(part.city)
+        XCTAssertNil(part.place)
+        XCTAssertNil(stamp.receive("青岛", for: start, in: ticket, passages: [part]))
+
+        let next = try XCTUnwrap(stamp.begin(blank.id, in: ticket, at: time + 1, zone: .gmt))
+        XCTAssertNil(stamp.receive("厦门", for: next, in: ticket, passages: [blank]))
+        XCTAssertNil(stamp.apply(to: &changed, previous: blank, in: ticket, at: time + 600))
+        XCTAssertEqual(changed.city, "厦门")
+        stamp.specify(&changed, city: " ", place: "码头")
+        XCTAssertNil(changed.place)
     }
 }

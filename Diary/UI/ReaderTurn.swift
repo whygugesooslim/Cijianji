@@ -1,3 +1,4 @@
+import DiaryDomain
 import SwiftUI
 import UIKit
 
@@ -86,12 +87,14 @@ final class ReaderTurn {
     @ObservationIgnored var seekBounds: [CGRect] = []
     private var origin: Day?
     private var target: Day?
+    private var followsNeighbor = false
+    private var reduceMotion = false
     private var width: CGFloat = 1
     private var base: CGFloat?
     private var travel: CGFloat = 0
     private var released: CGFloat?
     private var queuedYear: Day?
-    private var failure: String?
+    private var failure: Error?
     private weak var book: Notebook?
     private var access: UUID?
     private var loading: Task<Void, Never>?
@@ -100,14 +103,16 @@ final class ReaderTurn {
     private var catchUp: CGFloat?
     @ObservationIgnored private var elapsed: TimeInterval = 0
 
-    func begin(_ book: Notebook, day: Day, width: CGFloat) {
+    func begin(_ book: Notebook, day: Day, width: CGFloat, reduceMotion: Bool = false) {
         guard let access = book.store.media.session.openID, width > 0 else { reset(); return }
-        if self.book !== book || origin != day || width != self.width || self.access != access { reset() }
-        // Retaking a moving page also retains its completed or pending read.
+        // Only a moving page can be taken over by a new contact.
+        if reduceMotion || self.reduceMotion || self.book !== book || origin != day ||
+            width != self.width || self.access != access { reset() }
         guard book.beginTurn(self, from: day) else { reset(); return }
         self.access = access
         self.book = book
         self.width = width
+        self.reduceMotion = reduceMotion
         origin = day
         engaged = true
         queuedYear = nil
@@ -125,9 +130,14 @@ final class ReaderTurn {
         // Look up the neighbour only when crossing the origin, not on every
         // touch sample in a multi-year library.
         if travel == 0 || previous == 0 || travel.sign != previous.sign {
+            followsNeighbor = true
             let destination = travel == 0 ? nil : book.neighbor(of: origin, older: travel < 0)
-            if destination != target { prepare(destination) }
+            // Reduced motion tracks the same target, but waits for release
+            // before opening it and never moves the current sheet.
+            if reduceMotion { target = destination }
+            else if destination != target { prepare(destination) }
         }
+        guard !reduceMotion else { return }
         if incoming != nil {
             follow()
         } else {
@@ -146,13 +156,15 @@ final class ReaderTurn {
             return
         }
         released = velocity
-        continueTurn()
+        if reduceMotion { prepare(target) }
+        else { continueTurn() }
     }
 
     func select(_ day: Day, in book: Notebook, from current: Day, width: CGFloat) {
         guard book.readingDays.contains(day) else { return }
         begin(book, day: current, width: width)
         guard engaged else { return }
+        followsNeighbor = false
         base = nil
         if current == day { settle(to: 0, velocity: 0); return }
         // A new year must not replace a different, partly visible sheet.
@@ -165,6 +177,14 @@ final class ReaderTurn {
         if target != day { prepare(day) }
         released = 0
         continueTurn()
+    }
+
+    func receiveChange(_ day: Day, orderChanged: Bool) {
+        if day == target || day == queuedYear { reset(); return }
+        // An explicit year can skip dates. A swipe must still lead to the
+        // same adjacent page, even while its first image is being prepared.
+        guard orderChanged, followsNeighbor, let origin, travel != 0, let book else { return }
+        if book.neighbor(of: origin, older: travel < 0) != target { reset() }
     }
 
     private func prepare(_ destination: Day?) {
@@ -195,7 +215,7 @@ final class ReaderTurn {
             } catch {
                 guard let self, !Task.isCancelled, target == destination else { return }
                 if error is CancellationError || access != book.store.media.session.openID { reset(); return }
-                failure = error.localizedDescription
+                failure = error
                 if released != nil { continueTurn() }
             }
         }
@@ -203,8 +223,8 @@ final class ReaderTurn {
 
     private func continueTurn() {
         guard let released else { return }
-        if let failure {
-            book?.notice = failure
+        if let failure, let target, let book {
+            book.reportReadFailure(failure, day: target, revisit: book.revisit)
             settle(to: 0, velocity: 0)
         } else if let target, let origin, incoming != nil {
             settle(to: PageGlide.displacement(from: origin, to: target, width: width), velocity: released)
@@ -225,7 +245,7 @@ final class ReaderTurn {
             loading?.cancel()
             if incoming == nil { target = nil }
         }
-        if abs(offset - end) < 0.5 { finish(at: end); return }
+        if reduceMotion || abs(offset - end) < 0.5 { finish(at: end); return }
         glide = PageGlide(from: offset, to: end, velocity: velocity, width: width)
         startClock()
     }
@@ -236,7 +256,7 @@ final class ReaderTurn {
         let target = Clock()
         target.owner = self
         let link = CADisplayLink(target: target, selector: #selector(Clock.refresh(_:)))
-        if !DiaryImages.constrained && !DiaryImages.powerLimited {
+        if !DiaryImages.constrained {
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         }
         link.add(to: .main, forMode: .common)
@@ -288,6 +308,8 @@ final class ReaderTurn {
         released = nil
         queuedYear = nil
         target = nil
+        followsNeighbor = false
+        reduceMotion = false
         incoming = nil
         origin = nil
         failure = nil

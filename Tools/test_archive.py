@@ -6,15 +6,15 @@ import subprocess
 import tempfile
 import unittest
 
+from domain import ARCHIVE_SOURCES, compile_domain
 from unpack_diary import InvalidTag, block_text, extension as media_extension, literal, render, styled_text, unpack
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ("Domain/Journal", "Domain/Content", "Privacy/DiaryBackup", "Privacy/DiaryCipher",
-           "Storage/MediaVault", "Storage/MediaCipher", "Storage/VaultSession", "Transfer/TransferFile")
 
 WRITER = r"""
 import Foundation
 import CryptoKit
+import DiaryDomain
 @main struct CompatibilityFixture {
     static func main() throws {
         let folder=URL(fileURLWithPath:CommandLine.arguments[1],isDirectory:true)
@@ -36,13 +36,16 @@ import CryptoKit
         later.seal(at:t.addingTimeInterval(400))
         a=a.merging(later)
         precondition(a.fixedLateAt?[audio.id] == later.sealedAt)
+        let draft=Passage(beganAt:t.addingTimeInterval(500),blocks:[DiaryBlock(text:"稍后写的草稿")])
+        a=a.merging(JournalEntry(day:a.day,passages:[draft]))
+        precondition(a.unsealedLate == [draft.id])
         let rich=DiaryBlock(text:"窗外",legacyRTF:Data(#"{\rtf1\ansi\pard\fs38\b\uc0\u31383 \u22806 }"#.utf8))
         let styled=DiaryBlock(text:"晨光\n🌙雨 e\u{301} 晚风",styles:[
             TextRun(start:0,length:3,paragraph:.title,size:20,bold:true),
             TextRun(start:5,length:1,size:18,tone:.gold,underline:true),
             TextRun(start:7,length:2,italic:true),
             TextRun(start:10,length:2,strike:true,flush:true)])
-        let b=JournalEntry(day:Day("2026-12-02")!,passages:[Passage(beganAt:t.addingTimeInterval(86400),dateOnly:true,blocks:[photoBlock,rich,styled])])
+        let b=JournalEntry(day:Day("2026-12-02")!,passages:[Passage(beganAt:t.addingTimeInterval(86400),dateOnly:true,city:"样本城市",place:"书桌",blocks:[photoBlock,rich,styled])])
         let rows=[a,b]
         try vault.save(Data(repeating:0xF3,count:2*1024*1024+17),as:photo)
         try vault.save(Data([137,80,78,71]),as:sketch)
@@ -65,10 +68,13 @@ class Interop(unittest.TestCase):
         writer = cls.root / "Writer.swift"
         writer.write_text(WRITER, encoding="utf-8")
         exe = cls.root / "write"
-        files = [ROOT / "Diary" / (name + ".swift") for name in SOURCES]
-        sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
-        subprocess.run(["xcrun", "swiftc", "-sdk", sdk, "-swift-version", "6", "-module-cache-path", cls.root / "modules",
-                        *files, writer, "-o", exe], check=True)
+        files = [ROOT / name for name in ARCHIVE_SOURCES]
+        cmd = ["xcrun", "--sdk", "macosx"]
+        sdk = subprocess.check_output(cmd + ["--show-sdk-path"], text=True).strip()
+        swiftc = cmd + ["swiftc", "-sdk", sdk, "-swift-version", "6", "-parse-as-library",
+                        "-module-cache-path", cls.root / "modules"]
+        domain = compile_domain(ROOT, cls.root, swiftc)
+        subprocess.run([*swiftc, "-I", cls.root, *files, writer, domain, "-o", exe], check=True)
         subprocess.run([exe, cls.root], check=True)
         cls.sample = cls.root / "sample.diary"
         cls.password = "归档样本-Café"
@@ -80,14 +86,19 @@ class Interop(unittest.TestCase):
         p = a["passages"][0]
         self.assertEqual(p["localTime"], "2026-12-01T21:00:00.250000+08:00")
         self.assertEqual(b["passages"][0]["localTime"], "2026-12-02")
+        self.assertEqual(b["passages"][0]["city"], "样本城市")
+        self.assertEqual(b["passages"][0]["place"], "书桌")
         self.assertTrue(a["manualSeal"])
         self.assertFalse(b["manualSeal"])
-        self.assertTrue({"fixedIDs", "fixedAt", "fixedLateAt", "removals", "restored"}.isdisjoint(a))
+        self.assertTrue({"fixedIDs", "fixedAt", "fixedLateAt", "unsealedLate", "removals", "restored"}.isdisjoint(a))
+        self.assertEqual(a["late"][1]["blocks"][0]["text"], "稍后写的草稿")
         self.assertEqual(a["late"][0]["blocks"][0]["kind"], "audio")
         self.assertEqual(base64.b64decode(p["blocks"][0]["rtf"]), b"=" * 820000)
         self.assertEqual(p["blocks"][1], b["passages"][0]["blocks"][0])
         md = (out / "2026-12-01.md").read_text(encoding="utf-8")
         second = (out / "2026-12-02.md").read_text(encoding="utf-8")
+        self.assertNotIn("样本城市", second)
+        self.assertNotIn("书桌", second)
         self.assertIn("### **窗外**", second)
         self.assertIn('## <span style="font-size:20pt">**晨光**</span>\n'
                       '🌙<span style="color:#825620;font-size:18pt"><u>雨</u></span> *e\u0301* ~~晚风~~', second)
@@ -181,6 +192,7 @@ class Interop(unittest.TestCase):
                        dict(restored=["invalid", 1]), dict(fixedIDs=["bad"]), dict(fixedAt=[1]),
                        dict(fixedIDs=[item]), dict(fixedAt=[], sealedAt=10), dict(late=[{}]),
                        dict(fixedIDs=[], fixedAt=[item, 20], sealedAt=10),
+                       dict(fixedIDs=[], unsealedLate=[item], sealedAt=10), dict(unsealedLate=[]),
                        dict(fixedIDs=[], fixedLateAt=[item, 20], sealedAt=10), dict(fixedLateAt=[item]),
                        dict(fixedIDs=[item], fixedAt=[item, 9], sealedAt=10)]:
             with self.assertRaises(ValueError):

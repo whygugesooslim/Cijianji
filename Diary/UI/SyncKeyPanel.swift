@@ -6,15 +6,16 @@ struct FolderSyncPanel: View {
     @Environment(\.measuringDrawer) private var measuring
     private var saved: Set<String> { sync.savedFolders }
     @State private var confirmingForget = false
+    @State private var reviewing = false
     private var sync: FolderSync { book.sync }
 
     var body: some View {
         Form {
-            if let request = sync.pairing, !measuring {
+            if let request = sync.pairing, !measuring, book.ownsSettings {
                 SyncKeyPanel(book: book, request: request).id(request.id)
-            } else if let link = sync.link {
+            } else if let destination = sync.destination {
                 Section {
-                    LabeledContent("同步文件夹", value: link.name).lineLimit(1)
+                    FolderAddress(label: "同步文件夹", destination: destination)
                     Button { Task { await book.syncFolder(manual: true) } } label: {
                         HStack {
                             Text("现在同步")
@@ -25,12 +26,17 @@ struct FolderSyncPanel: View {
                     .disabled(sync.running || sync.configuring)
                     .accessibilityIdentifier("folder.now")
                 } footer: {
-                    if let message = sync.message {
-                        Text(message)
-                    } else if let last = sync.lastCheck {
-                        Text("上次核对文件夹  \(last.formatted(date: .abbreviated, time: .shortened))")
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let message = sync.message { Text(message) }
+                        if let check = sync.checkSummary { Text(check) }
+                        if let changes = sync.changeSummary { Text(changes) }
+                        if sync.limited { Text("自动同步已暂停，仍可手动同步。") }
                     }
-                    if sync.limited { Text("自动同步已暂停，仍可手动同步。") }
+                }
+                if sync.hasConflicts {
+                    Button("核对异稿") { reviewing = true }
+                        .disabled(sync.running || sync.configuring || !book.ownsSettings)
+                        .accessibilityIdentifier("folder.review")
                 }
                 Section {
                     SyncFolderButton(book: book)
@@ -38,7 +44,7 @@ struct FolderSyncPanel: View {
                         .disabled(sync.configuring)
                         .accessibilityIdentifier("folder.stop")
                 } footer: {
-                    Text("跨设备传递由文件服务完成。关闭同步会保留本机和文件夹里的内容。要换文件夹，请先关闭同步。")
+                    Text(destination.guidance + "更换或关闭同步会保留本机和原文件夹里的内容。")
                 }
             } else {
                 Section {
@@ -62,8 +68,10 @@ struct FolderSyncPanel: View {
                             }
                     }
                 } footer: {
-                    if let message = sync.message { Text(message) }
-                    Text("在 iCloud 云盘新建一个专用空文件夹。其他设备选择同一文件夹，输入同步恢复密钥。选「我的 iPhone」只能在本机保存。")
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let message = sync.message { Text(message) }
+                        Text(FolderSync.setupGuide)
+                    }
                 }
                 Section {
                     Text("开启后，日记和附件在本机加密，再与文件夹中的记录合并。修改和删除也会同步。")
@@ -76,16 +84,40 @@ struct FolderSyncPanel: View {
         .privacySensitive()
         .navigationTitle("文件夹同步")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $reviewing) {
+            if book.ownsSettings, lock.status == .open, !lock.covered {
+                WritingReviewPanel(sync: sync) {
+                    do { try await book.refresh(afterLibraryChange: true) }
+                    catch { book.notice = error.localizedDescription }
+                    await book.syncFolder(manual: true)
+                }
+            }
+        }
         .onChange(of: sync.pairing?.id, initial: true) { _, id in
-            if !measuring { lock.settingUp = id != nil }
+            if !measuring, book.ownsSettings { lock.settingUp = id != nil }
         }
         .onChange(of: lock.status) { _, status in
-            if !measuring && status != .open { sync.cancelPairing() }
+            if status != .open { reviewing = false }
+            if !measuring, book.ownsSettings, status != .open { sync.cancelPairing() }
         }
         .onDisappear {
-            guard !measuring else { return }
+            guard !measuring, book.ownsSettings else { return }
             lock.settingUp = false
             if sync.pairing != nil || sync.configuring { sync.cancelPairing() }
+        }
+    }
+}
+
+private struct FolderAddress: View {
+    let label: String
+    let destination: FolderSync.Destination
+
+    var body: some View {
+        LabeledContent(label) {
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(destination.title).lineLimit(1).truncationMode(.middle)
+                Text("目录编号 \(destination.number)").font(.caption).monospacedDigit()
+            }
         }
     }
 }
@@ -100,9 +132,12 @@ private struct SyncKeyPanel: View {
 
     var body: some View {
         Section {
-            LabeledContent("同步文件夹", value: request.choice.link.name).lineLimit(1)
+            if let origin = request.origin {
+                FolderAddress(label: "原文件夹", destination: origin)
+            }
+            FolderAddress(label: request.changing ? "新文件夹" : "同步文件夹", destination: request.destination)
         } footer: {
-            Text("开启后会合并本机和文件夹里的所有日记与附件。")
+            Text(request.explanation)
         }
         if let secret = request.creating, !copied {
             Section {
@@ -133,7 +168,7 @@ private struct SyncKeyPanel: View {
                         .accessibilityIdentifier("folder.key")
                         .onChange(of: answer) { problem = nil }
                 }
-                Button(request.returning ? "继续同步" : "确认并开启同步") {
+                Button(request.action) {
                     confirming = true
                     Task {
                         defer { confirming = false }
@@ -145,10 +180,12 @@ private struct SyncKeyPanel: View {
                         } catch { problem = FolderSync.explanation(error) }
                     }
                 }
-                .disabled(confirming || (!request.returning && RecoveryCode.normalized(answer).count != (request.creating == nil ? 64 : 8)))
+                .disabled(confirming || book.sync.running ||
+                          (!request.returning && RecoveryCode.normalized(answer).count != (request.creating == nil ? 64 : 8)))
                 .accessibilityIdentifier("folder.confirm")
             } footer: {
-                if let problem { Text(problem) }
+                if book.sync.running { Text("正在完成原文件夹的同步。") }
+                else if let problem { Text(problem) }
             }
         }
         Section {

@@ -1,4 +1,5 @@
 import CoreGraphics
+import DiaryDomain
 import Foundation
 import ImageIO
 import PDFKit

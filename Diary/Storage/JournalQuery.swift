@@ -1,4 +1,42 @@
+import DiaryDomain
 import Foundation
+
+/// A visible result belongs to one query, library revision and unlocked session.
+struct SearchRequest: Hashable, Sendable {
+    let term: String
+    let filter: MediaFilter
+    let dates: ClosedRange<Day>?
+    let revision: Int
+    let access: UUID
+
+    init?(term: String, filter: MediaFilter, dates: ClosedRange<Day>?, revision: Int, access: UUID?) {
+        guard let access else { return nil }
+        self.term = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.filter = filter
+        self.dates = dates
+        self.revision = revision
+        self.access = access
+    }
+
+    var empty: Bool { term.isEmpty && filter == .all && dates == nil }
+}
+
+extension JournalStore {
+    // Revalidate and read in one actor turn. A reordered draft can still have
+    // the same passage ID or a valid field index on a different page.
+    func previewEntry(for hit: Match, request: SearchRequest) async throws -> JournalEntry? {
+        guard hit.passageIndex != nil, request.dates?.contains(hit.id) != false else { return nil }
+        return try await readDuringRestore {
+            try Task.checkCancellation()
+            guard request.access == media.session.openID else { throw CancellationError() }
+            let found = try db.matches(request.term, media: request.filter, dates: hit.id...hit.id).first
+            guard found == hit, let entry = try db.entry(hit.id), hit.passage(in: entry) != nil else { return nil }
+            try Task.checkCancellation()
+            guard request.access == media.session.openID else { throw CancellationError() }
+            return entry
+        }
+    }
+}
 
 /// A word must fit in a single field. Different words can occur anywhere on the same day.
 struct JournalQuery {
@@ -115,12 +153,11 @@ struct JournalQuery {
             // Iterate the small media masks before long paragraphs. A left join
             // keeps textless entries for date-only and exclusion-only searches.
             let join = included.isEmpty ? "LEFT JOIN" : "CROSS JOIN"
-            let body = empty ? "substr(t.body,1,66)" : "t.body"
             let condition = empty
                 ? "t.day=m.day AND t.part=(SELECT min(part) FROM search_text WHERE day=m.day)"
                 : "t.day=m.day"
             indexed = """
-                SELECT m.day AS day,t.late,\(body),\(spelling) AS spelling,NULL,t.part,\(fields)
+                SELECT m.day AS day,t.late,t.body,\(spelling) AS spelling,NULL,t.part,\(fields)
                 FROM \(source) \(join) search_text t ON \(condition)
                 WHERE 1\(bounds("m"))\(mask)\(predicates)
                 """
@@ -138,9 +175,12 @@ struct JournalQuery {
         let han: [Unicode.Scalar]
         let literalHan: Bool
         let needle: [UInt8]
+        private static let literalLimit = 96
+        private let prepared: LongSearchTerm?
 
         init(_ value: String, exact: Bool) {
             self.value = value
+            prepared = value.utf8.count > Self.literalLimit ? try? LongSearchTerm(value) : nil
             let letters = value.unicodeScalars.filter { $0.properties.generalCategory != .nonspacingMark }
             han = !exact && letters.count >= 2 && letters.allSatisfy(\.properties.isIdeographic) ? Array(letters) : []
             literalHan = value.unicodeScalars.allSatisfy(Self.commonHan)
@@ -151,12 +191,13 @@ struct JournalQuery {
             } else { needle = [] }
         }
 
-        private static func commonHan(_ scalar: Unicode.Scalar) -> Bool {
+        static func commonHan(_ scalar: Unicode.Scalar) -> Bool {
             scalar.value == 0x3007 || (0x3400...0x9FFF).contains(scalar.value)
         }
 
         var canVeto: Bool {
-            value.utf8.count <= 96 && value.unicodeScalars.allSatisfy { (1...127).contains($0.value) || Self.commonHan($0) }
+            value.utf8.count <= Self.literalLimit &&
+                value.unicodeScalars.allSatisfy { (1...127).contains($0.value) || Self.commonHan($0) }
         }
 
         func literalTest(binding values: inout [String]) -> String {
@@ -173,7 +214,7 @@ struct JournalQuery {
             if literalHan || !needle.isEmpty {
                 // Keep SQLite's uninterrupted substring work bounded for
                 // quoted repetitions too. Swift checks the entire phrase.
-                values.append(han.isEmpty ? String(value.unicodeScalars.prefix(32)) :
+                values.append(han.isEmpty ? String(value.unicodeScalars.prefix(Self.literalLimit / 3)) :
                     (literalHan ? value : String(decoding: needle, as: UTF8.self)))
                 if han.isEmpty { return "simple=0 OR instr(body,\(parameter))" }
                 let first = "instr(body,substr(\(parameter),1,1))"
@@ -187,7 +228,7 @@ struct JournalQuery {
                 return "\(fallback) OR " + literalTest(binding: &values)
             }
             // These base letters cannot occur in simple rows, including the
-            // decorated-key variant. Complex rows still use Foundation's full
+            // decorated-key variant. Complex rows still use the full
             // comparison, including composed/decomposed and case variants.
             if scalars.contains(where: { scalar in
                 if scalar.value > 0xFFFF && scalar.properties.isUnifiedIdeograph { return true }
@@ -207,12 +248,13 @@ struct JournalQuery {
                 values.append(String(anchor))
                 return "simple=0 OR instr(body,\(parameter))"
             }
-            if value.utf8.count <= 96 {
-                let folded = value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-                if !folded.isEmpty, folded.utf8.allSatisfy({ (97...122).contains($0) }) {
-                    values.append(folded)
-                    return "simple=0 OR instr(lower(body),\(parameter))"
-                }
+            // An alphabetic suffix is necessary even for a long paste. Never
+            // use it alone to reject a day for an exclusion.
+            let anchor = value.utf8.count <= Self.literalLimit ? value : String(scalars.suffix(Self.literalLimit / 4))
+            let folded = anchor.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            if !folded.isEmpty, folded.utf8.allSatisfy({ (97...122).contains($0) }) {
+                values.append(folded)
+                return "simple=0 OR instr(lower(body),\(parameter))"
             }
             // A literal Han substring is necessary even in Café馆. For symbols
             // and emoji use one stable base, ignoring presentation selectors.
@@ -229,33 +271,11 @@ struct JournalQuery {
         }
 
         func range(in text: String, simple: Bool) throws -> Range<String.Index>? {
-            guard literalHan && simple && value.utf8.count > 96 else {
-                return text.range(of: value, options: literalHan && simple ? .literal : [.caseInsensitive, .diacriticInsensitive])
+            if value.utf8.count > Self.literalLimit {
+                // Preparation can be cancelled. Never search with a partial table.
+                return try (prepared ?? LongSearchTerm(value)).first(in: text, simple: simple)
             }
-            // A paste with a long repeated prefix must also be cancellable
-            // during the exact pass, before considering a nearby result.
-            let word = Array(value.unicodeScalars)
-            var border = Array(repeating: 0, count: word.count)
-            var length = 0
-            for i in 1..<word.count {
-                if i.isMultiple(of: 1024) { try Task.checkCancellation() }
-                while length > 0 && word[length] != word[i] { length = border[length - 1] }
-                if word[length] == word[i] { length += 1 }
-                border[i] = length
-            }
-            length = 0
-            let chars = text.unicodeScalars
-            for (i, index) in chars.indices.enumerated() {
-                if i.isMultiple(of: 1024) { try Task.checkCancellation() }
-                let c = chars[index]
-                while length > 0 && word[length] != c { length = border[length - 1] }
-                if word[length] == c { length += 1 }
-                if length == word.count {
-                    let end = chars.index(after: index)
-                    return text.utf8.index(end, offsetBy: -value.utf8.count)..<end
-                }
-            }
-            return nil
+            return text.range(of: value, options: literalHan && simple ? .literal : [.caseInsensitive, .diacriticInsensitive])
         }
 
         // A simple Han match must contain the first two characters, with at

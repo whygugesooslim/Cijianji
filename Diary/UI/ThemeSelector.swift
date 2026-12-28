@@ -13,54 +13,9 @@ private extension View {
     @ViewBuilder func previewLight(_ i: Int) -> some View {
         if i == 5 {
             saturation(1.22).colorMultiply(Color(red: 0.895, green: 0.924, blue: 0.954))
-        } else if i == 0 {
-            colorMultiply(Color(red: 0.971, green: 0.967, blue: 0.959))
         } else {
             self
         }
-    }
-}
-
-private struct Tile: Shape {
-    func path(in rect: CGRect) -> Path {
-        let w = rect.width, h = rect.height
-        let corner = min(h * 0.21, 13), inset = w * 0.058
-        let arc = min(h * 0.038, 3)
-        var p = Path()
-        p.move(to: CGPoint(x: corner, y: arc))
-        p.addQuadCurve(to: CGPoint(x: w - corner, y: arc), control: CGPoint(x: w / 2, y: -arc))
-        p.addQuadCurve(to: CGPoint(x: w - inset * 0.17, y: corner + arc), control: CGPoint(x: w, y: arc * 1.2))
-        p.addLine(to: CGPoint(x: w - inset, y: h - corner))
-        p.addQuadCurve(to: CGPoint(x: w - inset - corner, y: h), control: CGPoint(x: w - inset * 1.18, y: h))
-        p.addQuadCurve(to: CGPoint(x: inset + corner, y: h), control: CGPoint(x: w / 2, y: h - 2 * arc))
-        p.addQuadCurve(to: CGPoint(x: inset, y: h - corner), control: CGPoint(x: inset * 1.18, y: h))
-        p.addLine(to: CGPoint(x: inset * 0.17, y: corner + arc))
-        p.addQuadCurve(to: CGPoint(x: corner, y: arc), control: CGPoint(x: 0, y: arc * 1.2))
-        p.closeSubpath()
-        return p
-    }
-}
-
-// One geometry for the lens, its fan and the swipe distance. The selected
-// image, title and entry stay in place regardless of the scene or material.
-private struct Fan {
-    let width: CGFloat
-    var radius: CGFloat { width * 0.935 }
-    var innerRadius: CGFloat { width * 321 / 402 }
-    var rise: CGFloat { width * 10 / 402 }
-    func angle(_ d: CGFloat) -> CGFloat {
-        let foreshortening = 0.043 * ease((abs(d) - 0.55) / 1.45)
-        return d * 0.274 - (d < 0 ? -foreshortening : foreshortening)
-    }
-    var pitch: CGFloat { innerRadius * sin(angle(1)) }
-    var selectedHeight: CGFloat { width * 0.162 }
-    var lowerEdge: CGFloat { radius - innerRadius - rise + selectedHeight / 2 }
-    func size(at distance: CGFloat) -> CGSize {
-        let focus = ease(1 - distance)
-        let edge = ease(distance - 1)
-        return CGSize(
-            width: width * (0.191 + 0.039 * focus - 0.031 * edge),
-            height: selectedHeight - width * (0.020 * (1 - focus) + 0.018 * edge))
     }
 }
 
@@ -107,13 +62,14 @@ private struct SceneInk {
     var relief: Double { ease(1 - abs(night - 0.47) / 0.20) }
 }
 private extension View {
-    func sceneInk(_ ink: SceneInk) -> some View {
+    @ViewBuilder func sceneInk(_ ink: SceneInk, overSky: Bool = false) -> some View {
         // Tint the type and symbol as one shape. A separate animation on
         // each glyph can leave the arrow a frame behind the lettering.
-        foregroundStyle(.white)
+        let label = foregroundStyle(.white)
             .compositingGroup()
             .colorMultiply(ink.color)
             .shadow(color: nightPaper.opacity(0.40 * ink.relief), radius: 0.48, y: 0.55)
+        if overSky { label.skyInkContrast(night: ink.night) } else { label }
     }
 }
 private struct EntryFace: View {
@@ -217,26 +173,21 @@ struct ThemeSelector: View {
 
     var body: some View {
         GeometryReader { geo in
-            ScenePosition(position: target) { current in
-                let blending = switchingSurface || pendingSurface != nil
-                let visible = SceneArt.visible(at: current, crystal: crystal, dissolving: blending)
-                let order = limited || controlsHidden ? visible
-                    : SceneArt.window(at: current, crystal: crystal, dissolving: blending)
-                let preparation = Preparation(order: phase == .active ? order : [], needed: visible.count)
-                return ZStack {
-                    if let frame = portraits.frame(at: current, crystal: crystal, dissolving: switchingSurface) {
-                        stage(geo.size, at: frame.position, crystal: frame.crystal, switchingSurface: frame.dissolving)
-                            .transition(first ? .identity : .opacity)
+            if SkyPlatform.largeScreen {
+                ZStack {
+                    if first {
+                        DiarySky.preview(choice(target), selector: portraits, limited: limited)
                     }
+                    let daylight = (portraits.painted ?? initial).isDaylight
+                    ScenePosition(position: daylight ? 0 : 1) { night in
+                        ScenePosition(position: target) { current in
+                            stage(geo.size, at: current, crystal: crystal, switchingSurface: false, liveNight: night)
+                        }
+                    }
+                    .animation(reduced ? nil : .easeInOut(duration: ThemeArc.dissolve), value: daylight)
                 }
-                .animation(first ? nil : .easeOut(duration: 0.16), value: portraits.images.isEmpty)
-                .task(id: preparation) {
-                    guard phase == .active else { return }
-                    await portraits.prepare(preparation.order, required: preparation.needed)
-                }
-                .onChange(of: portraits.images[1] != nil && portraits.images[6] != nil) { _, ready in
-                    if ready, let pendingSurface { switchMaterial(pendingSurface, change: surfaceChange) }
-                }
+            } else {
+                phoneSelector(geo.size)
             }
         }
         .ignoresSafeArea()
@@ -255,34 +206,71 @@ struct ThemeSelector: View {
         .accessibilityAction(.escape) { if !first { dismiss() } }
     }
 
-    private func stage(_ size: CGSize, at current: CGFloat, crystal: Bool, switchingSurface: Bool) -> some View {
+    private func phoneSelector(_ size: CGSize) -> some View {
+        ScenePosition(position: target) { current in
+            let blending = switchingSurface || pendingSurface != nil
+            let visible = SceneArt.visible(at: current, crystal: crystal, dissolving: blending)
+            let order = limited || controlsHidden ? visible
+                : SceneArt.window(at: current, crystal: crystal, dissolving: blending)
+            let preparation = Preparation(order: phase == .active ? order : [], needed: visible.count)
+            return ZStack {
+                if let frame = portraits.frame(at: current, crystal: crystal, dissolving: switchingSurface) {
+                    stage(size, at: frame.position, crystal: frame.crystal, switchingSurface: frame.dissolving)
+                        .transition(first ? .identity : .opacity)
+                }
+            }
+            .animation(first ? nil : .easeOut(duration: 0.16), value: portraits.images.isEmpty)
+            .task(id: preparation) {
+                guard phase == .active else { return }
+                await portraits.prepare(preparation.order, required: preparation.needed)
+            }
+            .onChange(of: portraits.images[1] != nil && portraits.images[6] != nil) { _, ready in
+                if ready, let pendingSurface { switchMaterial(pendingSurface, change: surfaceChange) }
+            }
+        }
+    }
+
+    private func stage(_ size: CGSize, at current: CGFloat, crystal: Bool, switchingSurface: Bool,
+                       liveNight: CGFloat? = nil) -> some View {
         let index = ThemeArc.slot(Int(current.rounded()))
         let mix = SceneMix(current)
-        let ink = SceneInk(night: mix.night)
+        let ink = SceneInk(night: liveNight ?? mix.night)
         let w = size.width, h = size.height
-        let entryY = h * 0.906
-        let gap = min(52, w * 0.116, h * 0.056)
-        let halfTitle = w * 0.085 / 2
-        let nameY = first ? entryY - 25 - halfTitle - gap : h * 0.899
-        let crest = nameY - halfTitle - gap - Fan(width: w).lowerEdge
+        let fan = ThemeFan(size: size, wide: SkyPlatform.largeScreen)
+        let margin = fan.wide ? min(68, max(38, w * 0.051)) : w * 0.105
+        let top = fan.wide ? min(67, max(49, h * 0.075)) : h * 0.11
+        let entryY = fan.wide ? h - min(67, max(44, h * 0.073)) : h * 0.906
+        let gap = fan.wide ? min(22, h * 0.028) : min(52, w * 0.116, h * 0.056)
+        let halfTitle = fan.titleHeight / 2
+        let bottom = fan.wide ? h - min(66, max(39, h * 0.071)) : h * 0.899
+        let nameY = first ? entryY - 25 - halfTitle - gap : bottom
+        let crest = nameY - halfTitle - gap - fan.lowerEdge
         let waterTop = h * 0.16
         let waterBottom = first ? entryY - 28 : h * 0.96
         return ZStack(alignment: .topLeading) {
-            dayPaper.mix(with: nightPaper, by: mix.night)
-            SkyBackground(
-                mix: mix, size: size, crystal: crystal, switchingSurface: switchingSurface,
-                // A confirmed first choice keeps its motion until the live sky is ready.
-                running: (first || !controlsHidden) && !reduced && phase == .active,
-                destination: moving && origin == nil ? ThemeArc.slot(Int(target.rounded())) : nil,
-                portraits: portraits
-            )
-            .allowsHitTesting(false)
+            if !fan.wide {
+                // The full-size sky already covers the window. Fading the paper
+                // and the image separately would expose the pale paper midway.
+                if mix.weight(0) < 1 {
+                    dayPaper.mix(with: nightPaper, by: mix.night)
+                }
+                SkyBackground(
+                    mix: mix, size: size, crystal: crystal, switchingSurface: switchingSurface,
+                    // A confirmed first choice keeps its motion until the live sky is ready.
+                    running: (first || !controlsHidden) && !reduced && phase == .active,
+                    destination: moving && origin == nil ? ThemeArc.slot(Int(target.rounded())) : nil,
+                    portraits: portraits
+                )
+                .allowsHitTesting(false)
+            }
             // Settings owns its own controls. On first entry, retire the fan
             // and let the selected portrait bridge straight into the sky.
             if !controlsHidden {
                 ZStack(alignment: .topLeading) {
-                    Surface(mix: mix, size: size, crest: crest)
-                        .allowsHitTesting(false)
+                    if !fan.wide {
+                        Surface(mix: mix, size: size, crest: crest, radius: fan.radius)
+                            .allowsHitTesting(false)
+                    }
                     Color.clear
                         .frame(width: w, height: max(0, waterBottom - waterTop))
                         .contentShape(Rectangle())
@@ -290,7 +278,8 @@ struct ThemeSelector: View {
                         .offset(y: waterTop)
                         .allowsHitTesting(index == 1 && !moving)
                         .accessibilityHidden(true)
-                    Choices(position: current, crystal: crystal, width: w, nameY: nameY, crest: crest) { i in
+                    Choices(position: current, crystal: crystal, fan: fan, width: w, nameY: nameY,
+                            crest: crest, painted: fan.wide ? portraits.painted ?? initial : nil) { i in
                         if i == 1 && index == 1 {
                             changeRiver()
                         } else {
@@ -302,7 +291,7 @@ struct ThemeSelector: View {
                         Button {
                             apply(pendingSurface.map { $0 ? .glass : .mist } ?? choice(target))
                         } label: {
-                            EntryFace(night: mix.night)
+                            EntryFace(night: ink.night)
                         }
                         .buttonStyle(QuietPress())
                         .accessibilityIdentifier("theme.confirm")
@@ -313,34 +302,37 @@ struct ThemeSelector: View {
                             Image(systemName: "xmark").font(.system(size: 19, weight: .light))
                                 .frame(width: 48, height: 48).contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain).sceneInk(ink)
+                        .buttonStyle(.plain).sceneInk(ink, overSky: fan.wide)
                         .accessibilityLabel("关闭").accessibilityIdentifier("theme.close")
-                        .position(x: w * 0.105, y: h * 0.11)
+                        .position(x: margin, y: top)
                         Button(action: settings) {
                             Color.white.frame(width: 24, height: 24).mask(JournalGlyph.gear)
                                 .frame(width: 48, height: 48).contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain).sceneInk(ink)
+                        .buttonStyle(.plain).sceneInk(ink, overSky: fan.wide)
                         .accessibilityLabel("设置").accessibilityIdentifier("theme.settings")
-                        .position(x: w * 0.895, y: h * 0.11)
+                        .position(x: w - margin, y: top)
                     }
-                    Text(first ? "选择主题" : "主题")
-                        .tracking(3.5).font(.custom("STSongti-SC-Regular", size: 18))
-                        .sceneInk(ink).accessibilityAddTraits(.isHeader)
-                        .position(x: w / 2, y: h * 0.11)
+                    if first || !fan.wide {
+                        Text(first ? "选择主题" : "主题")
+                            .tracking(3.5).font(.custom("STSongti-SC-Regular", size: 18))
+                            .sceneInk(ink, overSky: fan.wide).accessibilityAddTraits(.isHeader)
+                            .position(x: w / 2, y: top)
+                    }
                 }
                 .frame(width: w, height: h)
                 .contentShape(Rectangle())
                 .offset(y: dragHeight * 0.37)
-                .highPriorityGesture(swiping(width: w, at: current))
+                .highPriorityGesture(swiping(pitch: fan.pitch, at: current))
                 .zIndex(1)
                 .transition(.opacity)
             }
         }
         .frame(width: w, height: h).clipped()
         .animation(.easeOut(duration: reduced ? 0.12 : 0.22), value: first && controlsHidden)
-        .onChange(of: mix.night < 0.5, initial: true) { _, daylight in
-            preferences.previewDaylight = daylight
+        .onChange(of: fan.wide ? (portraits.painted == nil ? nil : ink.night < 0.5) : mix.night < 0.5,
+                  initial: true) { _, daylight in
+            if let daylight { preferences.previewDaylight = daylight }
         }
         .sensoryFeedback(.selection, trigger: index)
         .sensoryFeedback(.selection, trigger: crystal)
@@ -352,7 +344,7 @@ struct ThemeSelector: View {
         let newGlass = !(pendingSurface ?? crystal)
         finish = crystal
         if !first { apply(newGlass ? .glass : .mist) }
-        if portraits.images[1] != nil, portraits.images[6] != nil {
+        if SkyPlatform.largeScreen || (portraits.images[1] != nil && portraits.images[6] != nil) {
             switchMaterial(newGlass, change: surfaceChange)
         } else {
             pendingSurface = newGlass == crystal ? nil : newGlass
@@ -369,8 +361,7 @@ struct ThemeSelector: View {
         }
     }
 
-    private func swiping(width: CGFloat, at current: CGFloat) -> some Gesture {
-        let pitch = Fan(width: width).pitch
+    private func swiping(pitch: CGFloat, at current: CGFloat) -> some Gesture {
         return DragGesture(minimumDistance: 8).onChanged { e in
             if origin == nil {
                 generation += 1
@@ -425,12 +416,13 @@ private struct Surface: View {
     let mix: SceneMix
     let size: CGSize
     let crest: CGFloat
+    let radius: CGFloat
 
     private let cool = Color(red: 0.44, green: 0.60, blue: 0.71)
     private let silver = Color(red: 0.83, green: 0.88, blue: 0.95)
 
     var body: some View {
-        let r = Fan(width: size.width).radius
+        let r = radius
         let cloud = mix.weight(5)
         let night = mix.night
         ZStack(alignment: .top) {
@@ -518,11 +510,22 @@ private struct SkyBackground: View {
             // Keep the container stable for a reversible dissolve, without
             // decoding a full-screen still for the hidden side during a swipe.
             if needed, let image = portraits.images[i] {
-                Image(uiImage: image).resizable().interpolation(.high).scaledToFill()
-                    .frame(width: size.width + 20, height: size.height, alignment: i == 0 ? .bottom : .center)
-                    .clipped()
-                    .previewLight(i)
-                    .transition(.identity)
+                if i == 0 {
+                    let strip = portraits.firstLight != nil
+                    Image(uiImage: image).resizable()
+                        .frame(width: size.width * (strip ? SkyArt.coverage : 1),
+                               height: size.height * (strip ? 2 : 1))
+                        .offset(y: (portraits.firstLight?.offset ?? 0) * size.height)
+                        .frame(width: size.width, height: size.height)
+                        .clipped()
+                        .transition(.identity)
+                } else {
+                    Image(uiImage: image).resizable().interpolation(.high).scaledToFill()
+                        .frame(width: size.width + 20, height: size.height)
+                        .clipped()
+                        .previewLight(i)
+                        .transition(.identity)
+                }
             }
             if needed, let url = art.movie {
                 // A multi-stop tap should not create a decoder for a passing scene.
@@ -541,14 +544,16 @@ private struct SkyBackground: View {
             if i == 1 { layer(6).opacity(crystal ? 1 : 0) }
         }
         .frame(width: size.width + 20, height: size.height)
-        .offset(x: dx)
+        .offset(x: i == 0 ? 0 : dx)
     }
 }
 
 private struct Choices: View {
     var position: CGFloat
     let crystal: Bool
+    let fan: ThemeFan
     let width, nameY, crest: CGFloat
+    let painted: SkyTheme?
     let action: (Int) -> Void
     private func thumbnail(_ i: Int, size: CGSize) -> some View {
         Image(uiImage: SceneArt.all[i].cut)
@@ -558,7 +563,6 @@ private struct Choices: View {
     }
     var body: some View {
         let selected = ThemeArc.slot(Int(position.rounded()))
-        let fan = Fan(width: width)
         ZStack(alignment: .topLeading) {
             ForEach(0..<6) { i in
                 let d = ThemeArc.delta(CGFloat(i) - position)
@@ -585,8 +589,8 @@ private struct Choices: View {
                             thumbnail(i, size: tileSize)
                             if i == 1 { thumbnail(6, size: tileSize).opacity(crystal ? 1 : 0) }
                         }
-                        .clipShape(Tile())
-                        .shadow(color: shade, radius: 5 + focus * 2, y: 3)
+                        .clipShape(ThemeTile())
+                        .shadow(color: shade, radius: fan.wide ? 3 : 5 + focus * 2, y: fan.wide ? 1.5 : 3)
                         .opacity(opacity * ease((2.78 - abs(d)) / 0.58))
                         .frame(minHeight: 48).contentShape(Rectangle())
                     }
@@ -598,13 +602,17 @@ private struct Choices: View {
                     .buttonStyle(PreviewPress()).rotationEffect(.radians(theta)).position(x: x, y: y)
                 }
             }
-            let distance = abs(position - position.rounded())
-            let selectedTheme = ThemeArc.themes[selected]
-            ThemeTitle(
-                name: selectedTheme.title, height: width * 0.085, ink: selectedTheme.isDaylight ? dayInk : moonInk
-            )
-            .opacity(0.285 + 0.715 * ease(1 - 2 * distance))
-            .position(x: width * 0.504, y: nameY).allowsHitTesting(false)
+            Group {
+                if let painted {
+                    PaintedThemeTitle(theme: painted, height: fan.titleHeight)
+                } else {
+                    let distance = abs(position - position.rounded())
+                    let theme = ThemeArc.themes[selected]
+                    ThemeTitle(name: theme.title, height: fan.titleHeight, ink: theme.isDaylight ? dayInk : moonInk)
+                        .opacity(0.285 + 0.715 * ease(1 - 2 * distance))
+                }
+            }
+            .position(x: width / 2 + fan.width * 0.004, y: nameY).allowsHitTesting(false)
         }
     }
 }

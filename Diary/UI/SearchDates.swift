@@ -1,3 +1,4 @@
+import DiaryDomain
 import SwiftUI
 
 /// Only created when the calendar is opened. Changing a picker does not run a
@@ -62,7 +63,6 @@ struct SearchDatePicker: View {
                             .scrollTargetLayout()
                             .frame(minWidth: bounds.size.width, alignment: .trailing)
                         }
-                        .scrollIndicators(.hidden)
                         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                         .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
                         .onAppear {

@@ -1,5 +1,10 @@
+import DiaryDomain
 import SwiftUI
 import UniformTypeIdentifiers
+
+enum FilePickerResult {
+    case selected(URL), cancelled, failed
+}
 
 // SwiftUI can remove a panel between producing a file and mounting its picker.
 // During that interval exactly one pending request owns the temporary directory.
@@ -7,14 +12,17 @@ import UniformTypeIdentifiers
 final class PendingExport {
     private var item: TransferFile?
     private let revision: Int
+    private var backup: BackupDelivery?
 
-    init(_ item: TransferFile, revision: Int) {
+    init(_ item: TransferFile, revision: Int, backup: BackupDelivery? = nil) {
         self.item = item
         self.revision = revision
+        self.backup = backup
     }
 
     func take(for lock: PrivacyLock) -> TransferFile? {
-        guard lock.status == .open, lock.revision == revision, !lock.inBackground else {
+        guard lock.status == .open, lock.revision == revision, !lock.inBackground,
+              backup == nil || backup?.accessID == lock.access.openID else {
             discard()
             return nil
         }
@@ -22,9 +30,22 @@ final class PendingExport {
         return item
     }
 
+    func finishBackup(_ result: FilePickerResult, for lock: PrivacyLock) async -> String? {
+        guard item == nil, let backup else { return nil }
+        self.backup = nil
+        switch result {
+        case .cancelled: return nil
+        case .failed:
+            guard backup.isCurrent(for: lock, revision: revision) else { return nil }
+            return "未能确认备份已保存，本机密钥未更改。请重新导出。"
+        case .selected: return await backup.saved(using: lock, revision: revision)
+        }
+    }
+
     func discard() {
         item?.discardInBackground()
         item = nil
+        backup = nil
     }
 
     deinit { item?.discardInBackground() }
@@ -63,6 +84,7 @@ private struct FilePicker: UIViewControllerRepresentable {
     @Binding var request: FileRequest?
     @Binding var phase: TransferPhase
     let anticipatedType: UTType?
+    var didExport: ((PendingExport, FilePickerResult) -> Void)? = nil
     let didOpen: ((URL) -> Void)?
 
     func makeUIViewController(context: Context) -> Host { Host() }
@@ -98,10 +120,17 @@ private struct FilePicker: UIViewControllerRepresentable {
         }
         let loadedAt = host.standby === picker ? host.loadedAt : nil
         host.releasePreparation()
-        host.done = { url in
+        host.done = { result in
+            if case let .export(pending) = request {
+                guard case let .export(latest) = self.request, latest === pending else { return }
+            }
             self.phase = .idle
             self.request = nil
-            if case .open = request, let url { didOpen?(url) }
+            switch request {
+            case let .export(pending): didExport?(pending, result)
+            case .open:
+                if case let .selected(url) = result { didOpen?(url) }
+            }
         }
         // The sky determines the window style, but Files belongs to Settings.
         // Supply its appearance before UIKit loads the first view.
@@ -116,7 +145,7 @@ private struct FilePicker: UIViewControllerRepresentable {
         picker.view.accessibilityElementsHidden = true
         let reduceMotion = environment.accessibilityReduceMotion
         let started = ContinuousClock.now
-        host.show(picker, rejected: { [weak host] in host?.finish(picker) }) { [weak host] in
+        host.show(picker, rejected: { [weak host] in host?.finish(picker, .failed) }) { [weak host] in
             guard let host, host.active === picker else { return }
             let preparation = host.timing.preparation(started: started, loadedAt: loadedAt, reduced: reduceMotion)
             host.preparation = Task { @MainActor [weak host] in
@@ -152,7 +181,7 @@ private struct FilePicker: UIViewControllerRepresentable {
         var timing = FilePickerTiming()
         var preparation: Task<Void, Never>?
         var item: TransferFile?
-        var done: ((URL?) -> Void)?
+        var done: ((FilePickerResult) -> Void)?
 
         private var anticipated: UTType?
         private(set) var standby: UIDocumentPickerViewController?
@@ -200,18 +229,18 @@ private struct FilePicker: UIViewControllerRepresentable {
             item = nil
         }
 
-        func finish(_ picker: UIViewController, url: URL? = nil) {
+        func finish(_ picker: UIViewController, _ result: FilePickerResult) {
             guard active === picker, let done else { return }
             timing.lastDismissal = .now
             reset(dismissing: false)
-            done(url)
+            done(result)
         }
         func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-            finish(presentationController.presentedViewController)
+            finish(presentationController.presentedViewController, .cancelled)
         }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(controller) }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(controller, .cancelled) }
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            finish(controller, url: urls.first)
+            finish(controller, urls.first.map(FilePickerResult.selected) ?? .failed)
         }
     }
 }
@@ -224,7 +253,9 @@ struct SyncFolderButton: View {
     @State private var request: FileRequest?
     @State private var phase = TransferPhase.idle
     @State private var confirming = false
-    @State private var archiving = false
+    @State private var switching = false
+    // Both choices use one prepared picker. Only archiving has no pairing intent.
+    @State private var intent: FolderIntent? = .join
 
     var body: some View {
         if let cleanup = sync.cleanup {
@@ -245,7 +276,7 @@ struct SyncFolderButton: View {
                     Button("整理旧批次") { tidy() }
                     if sync.canArchive {
                         Button("同时移出未引用附件…") {
-                            archiving = true
+                            intent = nil
                             request = .open(.folder)
                         }
                     }
@@ -256,21 +287,56 @@ struct SyncFolderButton: View {
                          : "请先将所有设备更新至 1.14.2 或更高版本。仅清理已有替代的旧批次，保留日记和附件。")
                 }
         }
-        Button(sync.enabled ? "重新选择原文件夹" : "选择同步文件夹") {
-            archiving = false
-            request = .open(.folder)
+        if !sync.enabled {
+            Button("创建同步") { choose(.create) }
+                .disabled(request != nil || sync.configuring || sync.running)
+                .accessibilityIdentifier("folder.create")
         }
-        .disabled(request != nil || sync.configuring || sync.running)
-        .accessibilityIdentifier("folder.choose")
-        .background {
-            if !measuring {
-                FilePicker(request: $request, phase: $phase, anticipatedType: .folder) { url in
-                    if archiving { tidy(archive: url) }
-                    else { Task { await sync.select(url) } }
-                }
-                .frame(width: 0, height: 0)
+        connection
+            .disabled(request != nil || sync.configuring || sync.running)
+    }
+
+    // A disclosure's children are separate Form rows. Keep the Files host on
+    // its persistent label so opening or folding the options cannot replace it.
+    @ViewBuilder private var picker: some View {
+        if !measuring {
+            FilePicker(request: $request, phase: $phase, anticipatedType: .folder, didOpen: { url in
+                guard book.ownsSettings else { return }
+                if let intent { Task { if book.ownsSettings { await sync.select(url, for: intent) } } }
+                else { tidy(archive: url) }
+            })
+            .frame(width: 0, height: 0)
+        }
+    }
+
+    @ViewBuilder private var connection: some View {
+        if sync.enabled {
+            DisclosureGroup(isExpanded: $switching) {
+                Button("加入已有同步") { choose(.join) }
+                    .accessibilityIdentifier("folder.choose")
+                Button("创建同步") { choose(.create) }
+                    .accessibilityIdentifier("folder.create")
+                Button("重新选择原文件夹") { choose(.renew) }
+                    .accessibilityIdentifier("folder.renew")
+            } label: {
+                Text("更换同步文件夹").foregroundStyle(.tint)
+                    .accessibilityIdentifier("folder.change")
+                    .background { picker }
             }
+            .onChange(of: phase) { _, phase in
+                // Fold the options back only once Files covers the drawer.
+                if phase == .inFiles { switching = false }
+            }
+        } else {
+            Button("加入已有同步") { choose(.join) }
+                .accessibilityIdentifier("folder.choose")
+                .background { picker }
         }
+    }
+
+    private func choose(_ intent: FolderIntent) {
+        self.intent = intent
+        request = .open(.folder)
     }
 
     private func tidy(archive: URL? = nil) {
@@ -325,6 +391,7 @@ private struct TransferProgress: ViewModifier {
     @Binding var message: String?
     let anticipatedType: UTType?
     var didOpen: ((URL) -> Void)? = nil
+    var didExport: ((PendingExport, FilePickerResult) -> Void)? = nil
     var adopt: (() -> Void)? = nil
     @Environment(PrivacyLock.self) private var lock
     @Environment(\.measuringDrawer) private var measuring
@@ -351,7 +418,8 @@ private struct TransferProgress: ViewModifier {
             }
             .background {
                 if !measuring {
-                    FilePicker(request: $request, phase: $phase, anticipatedType: busy ? nil : anticipatedType, didOpen: didOpen)
+                    FilePicker(request: $request, phase: $phase, anticipatedType: busy ? nil : anticipatedType,
+                               didExport: didExport, didOpen: didOpen)
                         .frame(width: 0, height: 0)
                 }
             }
@@ -412,7 +480,7 @@ struct BackupPanel: View {
     }
 
     private var hint: String {
-        if repaired != nil { return "仅补回本机缺失且日记内容一致的附件。已有原件和日记保持原样。" }
+        if repaired != nil { return "仅补回本机仍引用且能核对一致的缺失附件。已有原件、日记和封存记录保持原样。" }
         if mode == .restore { return "仅补入空缺的日期。有差异时保留本机原文。" }
         if mode == .verify { return "核对整份备份中的日记和附件，不写入本机日记库。" }
         if showingCard { return "只展示这一次。请另行保存，换机恢复和重设日记密码都用它。" }
@@ -427,7 +495,7 @@ struct BackupPanel: View {
                 GlassSegments(name: "备份方式", options: Mode.allCases, selected: mode,
                               title: \.rawValue) { value in
                     guard value != mode else { return }
-                    endEditing()
+                    book.endEditing()
                     clear()
                     mode = value
                 }
@@ -469,16 +537,17 @@ struct BackupPanel: View {
         .confirmationDialog("更换恢复密钥", isPresented: $replace) {
             Button("生成新密钥") { generate(replacing: true) }
             Button("取消", role: .cancel) {}
-        } message: { Text("已有备份仍需原密钥或原密码。新密钥核对后，用它创建新备份和开启应用锁。") }
+        } message: { Text("已有备份仍需原密钥或原密码。新备份保存成功后，本机才会改用新密钥。") }
         .modifier(TransferProgress(busy: busy, phase: $phase, request: $request, message: $message,
                                    anticipatedType: writing ? (book.days.isEmpty ? nil : .folder) : backupType,
                                    didOpen: { transfer(from: $0) },
+                                   didExport: finishBackup,
                                    adopt: adoption.map { id in { adopt(id) } }))
-        .onAppear { if !measuring { lock.settingUp = true } }
-        .onChange(of: lock.revision) { cancel(); clear() }
+        .onAppear { if !measuring, book.ownsSettings { lock.settingUp = true } }
+        .onChange(of: lock.revision) { cancel(); clear(); message = nil }
         .onDisappear {
             guard !measuring else { return }
-            lock.settingUp = false
+            if book.ownsSettings { lock.settingUp = false }
             if request == nil { cancel(); clear() }
         }
     }
@@ -517,17 +586,13 @@ struct BackupPanel: View {
         adoption = nil
     }
 
-    private func endEditing() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-    }
-
     private func cancel() {
         progress.cancel()
         operation?.cancel()
     }
 
     private func generate(replacing: Bool = false) {
-        endEditing()
+        book.endEditing()
         clear()
         replacingKey = replacing
         card = RecoveryCard(RecoveryCode())
@@ -536,7 +601,7 @@ struct BackupPanel: View {
     private func proceed() {
         guard request == nil else { return }
         if busy { cancel(); return }
-        endEditing()
+        book.endEditing()
         if !writing { request = .open(backupType) }
         else if creating && card == nil { generate() }
         else if showingCard { confirming = true }
@@ -544,17 +609,27 @@ struct BackupPanel: View {
     }
 
     private func adopt(_ fingerprint: Data) {
-        guard !busy else { return }
+        guard !busy, adoption == fingerprint, book.ownsSettings else { return }
+        let ticket = lock.revision
         adoption = nil
         operation = Task {
             defer { operation = nil }
+            guard ticket == lock.revision else { return }
             do { try await lock.registerBackupKey(fingerprint) }
-            catch { if !Task.isCancelled { message = error.localizedDescription } }
+            catch { if !Task.isCancelled, ticket == lock.revision { message = error.localizedDescription } }
+        }
+    }
+
+    private func finishBackup(_ pending: PendingExport, _ result: FilePickerResult) {
+        guard !busy, book.ownsSettings else { return }
+        operation = Task {
+            defer { operation = nil }
+            if let report = await pending.finishBackup(result, for: lock) { message = report }
         }
     }
 
     private func transfer(from input: URL?) {
-        guard !busy, request == nil, lock.status == .open, !password.isEmpty else { return }
+        guard !busy, request == nil, lock.status == .open, !password.isEmpty, let access = lock.access.openID else { return }
         adoption = nil
         progress = Progress(totalUnitCount: -1)
         let ticket = lock.revision
@@ -577,11 +652,10 @@ struct BackupPanel: View {
                             result = report.repairMessage
                             if let usage = try? await book.store.storageUsage() { repaired(usage) }
                         } else {
-                            try await book.refresh()
+                            try await book.refresh(afterLibraryChange: true)
                             result = report.message
                             fingerprint = report.recoveryFingerprint
                         }
-                        Task { await book.syncFolder() }
                     }
                     guard !Task.isCancelled, lock.revision == ticket else { return }
                     clear()
@@ -599,18 +673,14 @@ struct BackupPanel: View {
                     } else {
                         key = try await lock.backupKey(password)
                     }
+                    let delivery = BackupDelivery(accessID: access, fingerprint: card == nil ? nil : key.fingerprint,
+                                                  replacing: replacingKey)
                     let item = try await book.store.backup(password: key.compact, progress: progress)
-                    do {
-                        try Task.checkCancellation()
-                        guard ticket == lock.revision else { throw CancellationError() }
-                        if card != nil { try await lock.registerBackupKey(key.fingerprint, replacing: replacingKey) }
-                        try Task.checkCancellation()
-                        clear()
-                        request = .export(PendingExport(item, revision: ticket))
-                    } catch {
-                        item.discardInBackground()
-                        throw error
-                    }
+                    let pending = PendingExport(item, revision: ticket, backup: delivery)
+                    guard !Task.isCancelled, !progress.isCancelled, book.ownsSettings,
+                          delivery.isCurrent(for: lock, revision: ticket) else { return }
+                    clear()
+                    request = .export(pending)
                 }
             } catch is CancellationError {}
             catch {

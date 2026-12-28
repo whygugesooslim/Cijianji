@@ -1,3 +1,4 @@
+import DiaryDomain
 import XCTest
 @testable import Diary
 

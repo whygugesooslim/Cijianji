@@ -1,4 +1,5 @@
 import CryptoKit
+import DiaryDomain
 import Foundation
 
 /// Only the directory named Notebook is live. One same-volume swap changes
@@ -52,13 +53,27 @@ enum LibraryProtection {
         guard try isPlain(folder.appending(path: "Journal.sqlite")) else { throw Failure.unavailable }
     }
 
-    static func open(_ folder: URL, access: VaultSession) throws -> JournalDatabase {
+    static func claim(_ folder: URL) throws -> DirectoryLease {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: folder.path) {
+            guard !fm.fileExists(atPath: workArea(folder).path) else { throw Failure.unavailable }
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true,
+                                   attributes: [.protectionKey: FileProtectionType.complete])
+        }
+        return try DirectoryLease(folder)
+    }
+
+    static func open(_ folder: URL, access: VaultSession, lease held: DirectoryLease? = nil) throws -> JournalDatabase {
         try LibraryLog.database.recordFailure {
             let key = try access.read()
             let fm = FileManager.default
             let area = workArea(folder)
             let file = folder.appending(path: "Journal.sqlite")
+            var lease = try held ?? claim(folder)
             let pending = fm.fileExists(atPath: area.path)
+            // A live conversion owns both directories. Only a later opener
+            // after an interruption may recover or discard the other copy.
+            if pending { try lease.reserve() }
             let exists = fm.fileExists(atPath: file.path)
             let attachments = folder.appending(path: "Media")
             guard exists || (!pending && !fm.fileExists(atPath: attachments.path)) else { throw Failure.unavailable }
@@ -68,8 +83,10 @@ enum LibraryProtection {
                     let previous = area.appending(path: "Disabling")
                     if pending, fm.fileExists(atPath: previous.appending(path: "Journal.sqlite").path) {
                         // Killed between the swap and deletion of the Keychain item.
-                        try JournalDatabase(folder: previous, key: key).close()
-                        try rollbackDisable(folder)
+                        let original = try DirectoryLease(previous, exclusive: true)
+                        try JournalDatabase(folder: previous, key: key, lease: original).close()
+                        try withExtendedLifetime(lease) { try rollbackDisable(folder) }
+                        lease = original
                     } else {
                         // Never start an uninterruptible full-library copy on launch.
                         throw Failure.interruptedEnable
@@ -78,9 +95,10 @@ enum LibraryProtection {
                     throw JournalFailure.storage("本机缺少此日记库的解锁凭据。原件已保留，请在原设备上导出 .diary 备份。")
                 }
             }
-            let database = try JournalDatabase(folder: folder, key: key)
+            let database = try JournalDatabase(folder: folder, key: key, lease: lease)
             // Only discard the other generation after the live one authenticates.
             if pending, fm.fileExists(atPath: area.path) { try fm.removeItem(at: area) }
+            if pending { try lease.share() }
             return database
         }
     }
@@ -117,10 +135,18 @@ enum LibraryProtection {
     static func convert(_ folder: URL, source: JournalDatabase, media: MediaVault,
                         to key: SymmetricKey?, holdingOriginal: Bool = false,
                         progress: Progress? = nil, availableBytes: UInt64? = nil) throws -> JournalDatabase {
+        let lease = try source.reserveDirectory()
+        defer { source.finishMaintenance(lease) }
+        let version = try source.version
         let stage = try prepare(folder, source: source, media: media, to: key,
                                 progress: progress, availableBytes: availableBytes)
-        return try commit(stage, folder: folder, source: source, media: media, to: key,
-                          holdingOriginal: holdingOriginal, progress: progress)
+        let result = try commit(stage, folder: folder, source: source, version: version, media: media, to: key,
+                                holdingOriginal: holdingOriginal, progress: progress)
+        if let held = result.lease {
+            result.finishMaintenance(held)
+            if result.closed { throw Failure.committed }
+        }
+        return result
     }
 
     fileprivate static func prepare(_ folder: URL, source: JournalDatabase, media: MediaVault,
@@ -132,7 +158,7 @@ enum LibraryProtection {
             let file = stage.appending(path: "Journal.sqlite")
             let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.complete]
             do {
-                let known = LibraryUsage.databaseFiles + ["Media", ".DS_Store"]
+                let known = LibraryUsage.databaseFiles + ["Media", ".DS_Store", FolderWriter.name]
                 let contents = try fm.contentsOfDirectory(atPath: folder.path)
                 guard Set(contents).isSubset(of: known) else { throw Failure.unavailable }
                 if fm.fileExists(atPath: area.path) { try fm.removeItem(at: area) }
@@ -150,6 +176,12 @@ enum LibraryProtection {
                 try Data().write(to: file, options: [.withoutOverwriting, .completeFileProtection])
                 try source.export(to: file, key: key)
                 try JournalDatabase(folder: stage, key: key).close()
+                // Keep the device-only nonce's inode across the directory swap.
+                if contents.contains(FolderWriter.name) {
+                    let receipt = folder.appending(path: FolderWriter.name)
+                    guard try FileFrames.regularSize(receipt) == 36 else { throw Failure.unavailable }
+                    try fm.linkItem(at: receipt, to: stage.appending(path: FolderWriter.name))
+                }
                 let target = MediaVault(directory: stage.appending(path: "Media"), session: VaultSession(key))
                 progress?.completedUnitCount = Int64(clamping: journal)
                 try media.copyContents(to: target, files: files, progress: progress)
@@ -170,14 +202,17 @@ enum LibraryProtection {
         }
     }
 
-    fileprivate static func commit(_ stage: URL, folder: URL, source: JournalDatabase, media: MediaVault,
+    fileprivate static func commit(_ stage: URL, folder: URL, source: JournalDatabase,
+                                   version: JournalDatabase.Version, media: MediaVault,
                                    to key: SymmetricKey?, holdingOriginal: Bool = false,
                                    progress: Progress?) throws -> JournalDatabase {
         try LibraryLog.protection.recordFailure {
             let area = workArea(folder)
             let fm = FileManager.default
+            let destination: DirectoryLease
             do {
-                try source.checkAccess()
+                destination = try DirectoryLease(stage, exclusive: true)
+                guard try source.version == version else { throw JournalFailure.busy }
                 _ = try media.session.read()
                 guard !media.hasActiveWrites else { throw Failure.unavailable }
                 progress?.isCancellable = false
@@ -192,7 +227,7 @@ enum LibraryProtection {
             // by the final path so SQLite never journals to the staging directory.
             source.close()
             do {
-                let result = try JournalDatabase(folder: folder, key: key)
+                let result = try JournalDatabase(folder: folder, key: key, lease: destination)
                 if !holdingOriginal { try fm.removeItem(at: area) }
                 if let progress { progress.completedUnitCount = progress.totalUnitCount }
                 return result
@@ -206,12 +241,12 @@ enum LibraryProtection {
 extension JournalStore {
     // Keep only the short, irreversible exchange on the store. The worker
     // owns a separate connection and never publishes the prepared folder.
-    private func prepareConversion(to key: SymmetricKey?, progress: Progress?) async throws -> URL {
+    private func prepareConversion(to key: SymmetricKey?, progress: Progress?, lease: DirectoryLease) async throws -> URL {
         try db.checkAccess()
         guard let id = media.session.openID else { throw CancellationError() }
         let source = db
         let stage = try await transferIO.run { [folder, media] in
-            let library = try TransferLibrary(folder: folder, media: media, access: id, writing: true)
+            let library = try TransferLibrary(folder: folder, media: media, access: id, writing: true, lease: lease)
             defer { library.db.close() }
             return try LibraryProtection.prepare(folder, source: library.db, media: library.media,
                                                  to: key, progress: progress)
@@ -226,6 +261,10 @@ extension JournalStore {
     func protect(with key: SymmetricKey, progress: Progress? = nil, continuing: Bool = false,
                  persist: @Sendable () async throws -> Void) async throws {
         guard canMaintainLibrary, try media.session.read() == nil else { throw JournalFailure.busy }
+        let source = db
+        let lease = try source.reserveDirectory()
+        defer { source.finishMaintenance(lease) }
+        let version = try db.version
         if continuing {
             // Locked visits are already encrypted to this same master. Keep
             // them out of the plaintext source until after the successful swap.
@@ -235,12 +274,12 @@ extension JournalStore {
             try requireMergedWriting()
         }
         let access = media.session
-        let source = db
         beginTransfer()
         source.writesReserved = true
         defer { source.writesReserved = false; endTransfer() }
-        let stage = try await prepareConversion(to: key, progress: progress)
+        let stage = try await prepareConversion(to: key, progress: progress, lease: lease)
         do {
+            guard try source.version == version else { throw JournalFailure.busy }
             try access.freeze()
             defer { access.thaw() }
             try await persist()
@@ -248,29 +287,41 @@ extension JournalStore {
             try? FileManager.default.removeItem(at: LibraryProtection.workArea(folder))
             throw error
         }
-        db = try LibraryProtection.commit(stage, folder: folder, source: db, media: media, to: key, progress: progress)
+        db = try LibraryProtection.commit(stage, folder: folder, source: db, version: version,
+                                          media: media, to: key, progress: progress)
         db.access = access
         access.changeIfOpen(key)
         if access.locked { db.close() }
+        else if let held = db.lease {
+            db.finishMaintenance(held)
+            if db.closed { throw LibraryProtection.Failure.committed }
+        }
     }
 
     // Keep the ciphertext intact until the Keychain confirms removal.
     // Block access across the suspension so no write can land in the wrong copy.
-    func removeProtection(progress: Progress? = nil, removingKey: @Sendable () async throws -> Void) async throws {
+    func removeProtection(progress: Progress? = nil, recovery: Data? = nil,
+                          removingKey: @Sendable () async throws -> Void) async throws {
         guard canMaintainLibrary, try media.session.read() != nil else { throw JournalFailure.busy }
-        try requireMergedWriting()
         let source = db
+        let lease = try source.reserveDirectory()
+        defer { source.finishMaintenance(lease) }
+        try requireMergedWriting()
+        if let recovery { try registerRecovery(recovery, replacing: true) }
+        let version = try db.version
         beginTransfer()
         source.writesReserved = true
         defer { source.writesReserved = false; endTransfer() }
-        let stage = try await prepareConversion(to: nil, progress: progress)
-        let plain = try LibraryProtection.commit(stage, folder: folder, source: db, media: media, to: nil,
+        let stage = try await prepareConversion(to: nil, progress: progress, lease: lease)
+        let plain = try LibraryProtection.commit(stage, folder: folder, source: db, version: version, media: media, to: nil,
                                                  holdingOriginal: true, progress: progress)
         media.session.lock()
         do {
             try Task.checkCancellation()
             try await removingKey()
         } catch {
+            let replacement = plain.lease
+            defer { withExtendedLifetime(replacement) {} }
             plain.close()
             try LibraryProtection.rollbackDisable(folder)
             throw error
@@ -280,16 +331,17 @@ extension JournalStore {
         media.session.activate(nil)
         // Only the retired encrypted copy remains. Retry cleanup on next launch.
         try? FileManager.default.removeItem(at: LibraryProtection.workArea(folder))
+        if let held = plain.lease { plain.finishMaintenance(held) }
     }
 
     func closeIfLocked() {
         if media.session.locked { db.close() }
     }
 
-    func resume() async throws {
+    func resume(lease: DirectoryLease? = nil) async throws {
         if db.closed && db.writesReserved { await transferIO.barrier() }
         if db.closed {
-            db = try LibraryProtection.open(folder, access: media.session)
+            db = try LibraryProtection.open(folder, access: media.session, lease: lease)
             db.access = media.session
         }
     }

@@ -1,4 +1,5 @@
 import CryptoKit
+import DiaryDomain
 import Foundation
 
 // The locked app only knows the recipient's public key. Each visit creates

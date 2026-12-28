@@ -1,4 +1,5 @@
 import CryptoKit
+import DiaryDomain
 import Darwin
 import Foundation
 import Synchronization

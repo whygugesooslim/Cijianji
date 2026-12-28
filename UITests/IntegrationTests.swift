@@ -336,6 +336,8 @@ final class IntegrationTests: XCTestCase {
         let link = see("settings.folder")
         let start = link.frame.midY
         link.tap()
+        XCTAssertTrue(see("folder.create").isHittable)
+        XCTAssertEqual(see("folder.choose").label, "加入已有同步")
         see("folder.choose").tap()
         let action = app.buttons.matching(NSPredicate(format: "label IN %@",
             ["打开", "Open", "取消", "Cancel", "关闭", "Close"])).firstMatch

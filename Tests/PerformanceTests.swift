@@ -1,5 +1,6 @@
 import AVFAudio
 import CryptoKit
+import DiaryDomain
 import UIKit
 import XCTest
 @testable import Diary
@@ -7,34 +8,20 @@ import XCTest
 #if targetEnvironment(simulator)
 extension Sample {
     static func recording(in vault: MediaVault, segments: Int, bitRate: Int) throws -> MediaFile {
-        let temp = try vault.temporaryURL(extension: "m4a")
-        defer {
-            if FileManager.default.fileExists(atPath: temp.path) { vault.discardTemporary(temp) }
-        }
-        let rate = 44_100
-        let writer = try AVAudioFile(forWriting: temp, settings: [
-            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate,
-            AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: bitRate
-        ])
-        let chunkFrames = AVAudioFrameCount(rate * 10)
-        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: writer.processingFormat, frameCapacity: chunkFrames))
-        pcm.frameLength = chunkFrames
-        if let ch = pcm.floatChannelData?[0] {
+        let file = MediaFile(name: "长录音.m4a", duration: Double(segments * 10), waveform: Array(repeating: 0.1, count: 64))
+        try writeAAC(file, to: vault, bitRate: bitRate) { writer, rate in
+            let chunkFrames = AVAudioFrameCount(rate * 10)
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: writer.processingFormat, frameCapacity: chunkFrames))
+            pcm.frameLength = chunkFrames
+            let ch = try XCTUnwrap(pcm.floatChannelData?[0])
             // Broadband low-amplitude signal prevents AAC silence compression so size reflects bitrate.
             var state: UInt32 = 0x1234_5678
             for i in 0..<Int(chunkFrames) {
                 state = state &* 1_664_525 &+ 1_013_904_223
                 ch[i] = (Float(state >> 16) / 32_768.0 - 1.0) * 0.05
             }
+            for _ in 0..<segments { try writer.write(from: pcm) }
         }
-        var totalSeconds = 0.0
-        for _ in 0..<segments {
-            try writer.write(from: pcm)
-            totalSeconds += 10.0
-        }
-        writer.close()
-        let file = MediaFile(name: "长录音.m4a", duration: totalSeconds, waveform: Array(repeating: 0.1, count: 64))
-        try vault.commitTemporary(temp, as: file)
         return file
     }
 }
@@ -658,25 +645,6 @@ final class PerformanceTests: XCTestCase {
         }
     }
 
-    func testWhiteDustMatchesEveryOpacityIncludingUnalignedTail() {
-        // Deliberately offset the surface and leave canaries at both ends.
-        let count = 8 + 256 + 7
-        var pixels = [UInt8](repeating: 0, count: count * 4 + 2)
-        pixels[0] = 13
-        pixels[pixels.count - 1] = 71
-        var expected = pixels
-        for i in 8..<count {
-            let opacity = (i - 8) % 256
-            let offset = 1 + 4 * i
-            pixels[offset + 3] = UInt8(opacity)
-            let d = 255 - opacity
-            let value = UInt8(255 - (d * d * d + 32512) / 65025)
-            for j in 0..<4 { expected[offset + j] = value }
-        }
-        pixels.withUnsafeMutableBufferPointer { sky_white_dust($0.baseAddress! + 1, Int32(count)) }
-        XCTAssertEqual(pixels, expected)
-    }
-
     func testSkyRenderingAndDustBaseline() throws {
         func ms(_ d: Duration) -> Double {
             Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
@@ -692,7 +660,7 @@ final class PerformanceTests: XCTestCase {
             var buf = Data(count: 816 * 1400 * 4)
             let t0 = ContinuousClock.now
             let ok = buf.withUnsafeMutableBytes {
-                sky_paint_strip($0.bindMemory(to: UInt8.self).baseAddress, 816, 1400, 680, plate, seed, -340, nil)
+                sky_paint_strip($0.bindMemory(to: UInt8.self).baseAddress, 816, 1400, 680, plate, seed, -340, 0, nil)
             }
             let t1 = ContinuousClock.now
             XCTAssertEqual(ok, 1)
@@ -712,7 +680,7 @@ final class PerformanceTests: XCTestCase {
                 trace.withUnsafeMutableBytes { dst in
                     buf.withUnsafeBytes { src in
                         sky_paint_trace(dst.bindMemory(to: UInt8.self).baseAddress, 208,
-                                        src.bindMemory(to: UInt8.self).baseAddress, 816, 1400, 680, 0.5, 700, 0.35, 19)
+                                        src.bindMemory(to: UInt8.self).baseAddress, 816, 1400, 680, 0.5, 700, 0.35, 19, 0)
                     }
                 }
                 XCTAssertTrue(trace.contains { $0 != 0 })

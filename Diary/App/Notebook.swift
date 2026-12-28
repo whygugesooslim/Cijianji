@@ -1,3 +1,4 @@
+import DiaryDomain
 import Observation
 import UIKit
 
@@ -13,7 +14,13 @@ final class Notebook {
     let store: JournalStore
     let places = Places()
     let sync: FolderSync
-    let skyHistory = SkyHistory()
+    let windowID: UUID
+    @ObservationIgnored private weak var windows: LibraryWindows?
+    @ObservationIgnored weak var bodyCursor: InkCursor?
+    @ObservationIgnored weak var captionCursor: InkCursor?
+    @ObservationIgnored private var readerUpdate: Task<Void, Never>?
+    @ObservationIgnored private var refreshing = false
+    let skyHistory: SkyHistory
     private(set) var days = [Day]() {
         didSet {
             updatePastYears()
@@ -25,6 +32,10 @@ final class Notebook {
     private(set) var cloudHours: [Day: Int]?
     private(set) var focus: Day?
     private(set) var page: JournalEntry?
+    private(set) var reference: Reference?
+    var showingReference = false
+    @ObservationIgnored private(set) var referenceImages: FirstScreenImages?
+    private(set) var textReading: [Passage]?
     private(set) var firstScreen: FirstScreenImages?
     private(set) var session: EditSession?
     private(set) var passages = [Passage]()
@@ -33,6 +44,8 @@ final class Notebook {
     @ObservationIgnored var skyOrigin: SkyBookmark?
     @ObservationIgnored private var visibleDays = [Day]()
     @ObservationIgnored private var readRequest = UUID()
+    @ObservationIgnored private var readTarget: Day?
+    @ObservationIgnored private var readingRevision = 0
     @ObservationIgnored private weak var activeTurn: ReaderTurn?
     private(set) var libraryRevision = 0
     @ObservationIgnored private var opening: Task<Void, Never>?
@@ -42,22 +55,31 @@ final class Notebook {
     }
     private(set) var otherAvailable = false
     private(set) var sealCount = 0
-    var showingLate = false
-    var notice: String?
+    private(set) var showingLate = false
+    struct NoticeAction {
+        let title: String
+        var dismissTitle = "取消"
+        let run: @MainActor (Notebook) -> Void
+    }
+    var notice: String? { didSet { noticeAction = nil } }
+    private(set) var noticeAction: NoticeAction?
     var allowsLocation: Bool { locate }
     private let locate: Bool
-    @ObservationIgnored private var revision = 0
-    @ObservationIgnored private var saved = 0
+    @ObservationIgnored private var progress = DraftProgress()
     @ObservationIgnored private var autosave: Task<Void, Never>?
     @ObservationIgnored private var savingDraft: Task<Void, Never>?
     @ObservationIgnored private var pendingRecording: Recording?
-    @ObservationIgnored private var recordingReceipts: [Int: URL] = [:]
+    @ObservationIgnored private var recordingReceipts: [Int: RecordingDraft] = [:]
     @ObservationIgnored private var savingRecording: Task<UUID, Error>?
-    @ObservationIgnored private var preparingExit = false
     @ObservationIgnored private var protection = UIBackgroundTaskIdentifier.invalid
-    @ObservationIgnored private var manuallySet = Set<UUID>()
-    @ObservationIgnored private var firstMark: (id: UUID, time: Date, offset: Int, city: String?)?
-    @ObservationIgnored private(set) var viewport = CGSize(width: 393, height: 852)
+    @ObservationIgnored private var stamp = PassageStamp()
+    @ObservationIgnored private(set) var availableSize = CGSize(width: 393, height: 852)
+    var viewport: CGSize { PaperMeasure.viewport(availableSize, paired: reference != nil) }
+    // A direct opening will retire its own reference only after it succeeds.
+    private func viewport(for day: Day, late: Bool) -> CGSize {
+        PaperMeasure.contentViewport(availableSize, paired: reference != nil && reference?.day != day, late: late)
+    }
+
     @ObservationIgnored private(set) var displayScale: CGFloat = 3
     @ObservationIgnored private(set) var entryCache: [Day: JournalEntry] = [:]
     @ObservationIgnored private(set) var readingLayouts: [Day: DiaryComposer.ReadingLayout] = [:]
@@ -65,15 +87,81 @@ final class Notebook {
     @ObservationIgnored private var homeTask: Task<Void, Never>?
     @ObservationIgnored private var neighborTask: Task<Void, Never>?
 
-    init(store: JournalStore, locate: Bool = true) {
+    init(store: JournalStore, locate: Bool = true, windows: LibraryWindows? = nil,
+         windowID: UUID = UUID(), sync: FolderSync? = nil) {
         self.store = store
         self.locate = locate
-        sync = FolderSync(store: store)
+        self.windows = windows
+        self.windowID = windowID
+        self.sync = sync ?? FolderSync(store: store)
+        // A locked writing desk uses the same window coordinator, never the private history.
+        if let windows, store.writing == nil { skyHistory = windows.skyHistory }
+        else { skyHistory = SkyHistory() }
+    }
+
+    var watchesSharedFolder: Bool { windows == nil || windows?.watcher == windowID }
+    var receivesReview: Bool { windows == nil || windows?.gate == windowID }
+    var receivesShortcuts: Bool { store.writing == nil ? windows == nil || windows?.front == windowID : receivesReview }
+    var hasOtherActiveWindows: Bool { windows?.phases.contains { $0.key != windowID && $0.value == .active } == true }
+    var ownsSettings: Bool { store.writing == nil && (windows == nil || windows?.settings == windowID) }
+    func claimSettings() -> Bool { windows?.claimSettings(self) ?? true }
+    func releaseSettings() { if ownsSettings { windows?.releaseSettings(windowID) } }
+
+    func setWindowActivity(active: Bool) {
+        guard store.writing == nil else { return }
+        if let windows { windows.updateActivity(windowID, active: active) }
+        else {
+            sync.active = active
+            sync.limited = ResourceLimits.current.limited
+        }
+    }
+
+    // A draft in another window changes the index, but only a change to
+    // the selected day invalidates its prepared paper or text-only retry.
+    func receiveChange(_ entry: JournalEntry?) {
+        guard !writing else { return }
+        if let entry, entry.day == reference?.day { updateReference(entry) }
+        // An in-flight refresh owns both the index and the open page. If we
+        // invalidate its revision we must replace the whole read, even for B
+        // arriving while A is waiting for its first image.
+        if !refreshing, let entry, page?.day != entry.day, window.today == Day(.now),
+           page != nil || days.contains(entry.day) == !entry.isEmpty {
+            if entry.day == readTarget {
+                readingRevision &+= 1
+                if noticeAction != nil { notice = nil }
+            }
+            let count = days.count
+            if entry.isEmpty {
+                days.removeAll { $0 == entry.day }
+                if focus == entry.day { focus = days.first }
+            } else if !days.contains(entry.day) {
+                days.insert(entry.day, at: days.firstIndex { $0 < entry.day } ?? days.endIndex)
+            }
+            activeTurn?.receiveChange(entry.day, orderChanged: days.count != count)
+            entryCache[entry.day] = nil
+            readingLayouts[entry.day] = nil
+            homeTask?.cancel()
+            neighborTask?.cancel()
+            libraryRevision &+= 1
+            if cloudHours != nil { cloudHours?[entry.day] = entry.cloudHour }
+            return
+        }
+        readerUpdate?.cancel()
+        cancelRead()
+        stopPreloading()
+        entryCache.removeAll()
+        guard !store.media.session.locked else { return }
+        readerUpdate = Task { [weak self] in
+            guard let self, !Task.isCancelled, !writing else { return }
+            do { try await refresh() }
+            catch is CancellationError {}
+            catch { if !Task.isCancelled { notice = error.localizedDescription } }
+        }
     }
 
     var writing: Bool { session != nil }
-    var visible: [Passage] { showingLate ? page?.late.map(\.groupingPhotos) ?? [] : passages }
-    var editable: Bool { page?.editable(in: window) == true }
+    var visible: [Passage] { textReading ?? (showingLate ? page?.late.map(\.groupingPhotos) ?? [] : passages) }
+    var editable: Bool { textReading == nil && page?.editable(in: window) == true }
     var hasContent: Bool { passages.contains { !$0.isEmpty } }
 
     private func updatePastYears() {
@@ -82,8 +170,9 @@ final class Notebook {
 
     // A reader left open over midnight keeps its original month and day.
     var readingDays: [Day] {
-        guard let revisit else { return days }
-        return revisit.today == window.today ? pastYears : revisit.today.pastYears(in: days)
+        let order = revisit.map { $0.today == window.today ? pastYears : $0.today.pastYears(in: days) } ?? days
+        guard let reference, reference.day != page?.day else { return order }
+        return order.filter { $0 != reference.day }
     }
 
     func neighbor(of day: Day, older: Bool) -> Day? {
@@ -94,14 +183,64 @@ final class Notebook {
     }
 
     func updateViewport(size: CGSize, scale: CGFloat) {
-        let previous = (viewport, displayScale)
-        if size.width > 0 && size.height > 0 { viewport = size }
+        let previous = (availableSize, displayScale)
+        if size.width > 0 && size.height > 0 { availableSize = size }
         if scale > 0 { displayScale = scale }
-        if previous != (viewport, displayScale), let page, !writing, !returning {
+        if previous != (availableSize, displayScale), let page, !writing, !returning {
             activeTurn?.reset()
             readingLayouts.removeAll()
             scheduleNeighborPreload(around: page.day)
         }
+    }
+
+    // Only the selected, committed page is held. It has neither an editing
+    // ticket nor a second set of library services.
+    struct Reference: Equatable {
+        let day: Day
+        let late: Bool
+        let textOnly: Bool
+        let passages: [Passage]
+    }
+
+    func keepReference() {
+        guard let page, store.writing == nil, !writing, !busy, !returning, !store.media.session.locked else { return }
+        reference = Reference(day: page.day, late: showingLate, textOnly: textReading != nil, passages: visible)
+        referenceImages = nil
+        requestClose()
+    }
+
+    func dropReference() {
+        guard reference != nil else { return }
+        reference = nil
+        showingReference = false
+        referenceImages = nil
+        activeTurn?.reset()
+        stopPreloading()
+        if let page, !writing, !returning { scheduleNeighborPreload(around: page.day) }
+    }
+
+    private func updateReference(_ fresh: JournalEntry?) {
+        guard let reference else { return }
+        guard let fresh, !fresh.isEmpty else { dropReference(); return }
+        let (late, source) = fresh.readingPage(late: reference.late)
+        let parts = source.map { reference.textOnly ? $0.textForReading : $0.groupingPhotos }
+        guard late != reference.late || parts != reference.passages else { return }
+        self.reference = Reference(day: fresh.day, late: late, textOnly: reference.textOnly, passages: parts)
+        referenceImages = nil
+    }
+
+    private func prepareReference(_ reference: Reference) async {
+        guard !reference.textOnly, let access = store.media.session.openID else { return }
+        let selection = readRequest
+        func size() -> CGSize {
+            PaperMeasure.contentViewport(availableSize, paired: true, late: reference.late, reference: true)
+        }
+        let layout = DiaryComposer.ReadingLayout(reference.passages, viewport: size(), scale: displayScale)
+        let images = try? await FirstScreenImages.prepare(layout.targets, in: store.media, priority: 3, pin: false,
+                                                          recorded: reference.passages)
+        guard !Task.isCancelled, store.media.session.openID == access, selection == readRequest,
+              self.reference == reference, layout.fits(size(), scale: displayScale) else { return }
+        referenceImages = images
     }
 
     func load() async throws {
@@ -118,17 +257,24 @@ final class Notebook {
         if !Task.isCancelled, cloudHours == nil { cloudHours = hours }
     }
 
-    func refresh() async throws {
+    func refresh(afterLibraryChange: Bool = false) async throws {
+        if afterLibraryChange { windows?.changed(by: self) }
         // Drop the old paper before the first suspension, including an
         // already released swipe or a year queued behind its return glide.
+        if !writing && noticeAction != nil { notice = nil }
         activeTurn?.reset()
         stopPreloading()
         entryCache.removeAll()
         libraryRevision &+= 1
+        readingRevision &+= 1
         let generation = libraryRevision
         guard let access = store.media.session.openID else { throw CancellationError() }
+        refreshing = true
+        defer { if generation == libraryRevision { refreshing = false } }
         cacheAccess = access
-        func current() -> Bool { generation == libraryRevision && access == store.media.session.openID }
+        func current() -> Bool {
+            !Task.isCancelled && generation == libraryRevision && access == store.media.session.openID
+        }
         window = WritingWindow()
         try await store.settle()
         let index = try await store.skyIndex()
@@ -136,26 +282,41 @@ final class Notebook {
         await restoreSkyHistory()
         guard current() else { return }
         (days, cloudHours) = index
+        var held: JournalEntry?
+        if let day = reference?.day {
+            let fresh = try await store.entry(day)
+            guard current() else { return }
+            if reference?.day == day { updateReference(fresh); held = fresh }
+        }
         if let day = page?.day, !writing {
             // A sync can leave a tombstone or remove the row entirely.
             let fresh = try await store.entry(day).flatMap { $0.isEmpty ? nil : $0 }
             guard current(), page?.day == day, !writing else { return }
             entryCache[day] = fresh
             if let fresh, fresh != page {
-                let late = fresh.passages.isEmpty || (showingLate && !fresh.late.isEmpty)
-                let prepared = try await preheatFirstScreen(fresh, late: late)
+                let (late, source) = fresh.readingPage(late: showingLate)
+                let onlyText = textReading != nil
+                let prepared = onlyText ? nil : try await preheatFirstScreen(fresh, late: late,
+                                                                              recorded: source)
                 guard current(), page?.day == day, !writing else { return }
                 // A same-day selection may already have mounted the fresh
                 // entry with its own original/late sheet and bitmaps.
                 if fresh != page {
-                    firstScreen = prepared
+                    firstScreen = prepared?.images
                     display(fresh)
+                    if onlyText { textReading = source.map(\.textForReading) }
                 }
             } else if fresh == nil {
                 activeTurn?.reset()
-                display(nil)
+                if showingReference, let reference, let held, held.day == reference.day {
+                    revisit = nil
+                    firstScreen = referenceImages
+                    display(held, late: reference.late)
+                    if reference.textOnly { textReading = reference.passages }
+                    dropReference()
+                } else { display(nil) }
             }
-            if page != nil { scheduleNeighborPreload(around: day) }
+            if let page { scheduleNeighborPreload(around: page.day) }
         }
         if let focus, !days.contains(focus) { self.focus = days.first }
         try await checkOtherDay()
@@ -164,14 +325,17 @@ final class Notebook {
 
     private func checkOtherDay() async throws {
         otherAvailable = false
-        guard store.writing == nil, let day = session?.day, window.includes(day) else { return }
-        let other = try await store.entry(window.other(than: day))
-        if session?.day == day { otherAvailable = other?.sealedAt == nil }
+        guard store.writing == nil, let ticket = session, window.includes(ticket.day),
+              let access = store.media.session.openID else { return }
+        let other = try await store.entry(window.other(than: ticket.day))
+        guard !Task.isCancelled, session?.id == ticket.id, access == store.media.session.openID else { return }
+        otherAvailable = other?.sealedAt == nil
     }
 
-    private func display(_ entry: JournalEntry?, grouped: [Passage]? = nil) {
+    private func display(_ entry: JournalEntry?, late: Bool? = nil, grouped: [Passage]? = nil) {
+        textReading = nil
         if let entry, !entry.isEmpty {
-            showingLate = entry.passages.isEmpty || (showingLate && page?.day == entry.day && !entry.late.isEmpty)
+            showingLate = entry.readingPage(late: late ?? (showingLate && page?.day == entry.day)).late
             page = entry
             if revisit == nil { focus = entry.day }
             passages = grouped ?? entry.passages.map(\.groupingPhotos)
@@ -181,13 +345,14 @@ final class Notebook {
             page = nil
             passages = []
             showingLate = false
+            showingReference = false
         }
     }
 
     // Reading is reversible. Keep the previous page interactive while a
     // missing target is prepared, without borrowing the editor's busy flag.
     func requestRead(_ day: Day, late: Bool = false, containing passage: UUID? = nil, origin: SkyBookmark? = nil,
-                     revisit: Revisit? = nil,
+                     revisit: Revisit? = nil, textOnly: Bool = false,
                      completion: @escaping @MainActor () -> Void = {}) {
         cancelRead()
         let access = store.media.session.openID
@@ -195,14 +360,35 @@ final class Notebook {
             guard let self, !Task.isCancelled else { return }
             do {
                 guard let access, access == store.media.session.openID else { throw CancellationError() }
-                try await open(day, late: late, containing: passage, revisit: revisit)
+                try await open(day, late: late, containing: passage, revisit: revisit, textOnly: textOnly)
                 if let origin { skyOrigin = origin }
             } catch is CancellationError { }
-            catch { if !Task.isCancelled { notice = error.localizedDescription } }
+            catch {
+                if !Task.isCancelled {
+                    reportReadFailure(error, day: day, late: late, containing: passage, origin: origin,
+                                      revisit: revisit, completion: completion)
+                }
+            }
             if !Task.isCancelled {
                 opening = nil
                 completion()
             }
+        }
+    }
+
+    func reportReadFailure(_ error: Error, day: Day, late: Bool = false, containing passage: UUID? = nil,
+                           origin: SkyBookmark? = nil, revisit: Revisit? = nil, partial: Bool = false,
+                           completion: @escaping @MainActor () -> Void = {}) {
+        guard case JournalFailure.unavailableMedia = error, !writing, !returning,
+              let access = store.media.session.openID else { notice = error.localizedDescription; return }
+        readTarget = day
+        let request = ReadingRequest(id: readRequest, access: access, revision: readingRevision)
+        notice = DiaryImages.readNotice(day, partial: partial)
+        noticeAction = NoticeAction(title: "只读文字", dismissTitle: partial ? "继续阅读" : "取消") { book in
+            guard !book.writing, !book.returning, !book.busy,
+                  request.isCurrent(book.readRequest, in: book.store, revision: book.readingRevision) else { return }
+            book.requestRead(day, late: late, containing: passage, origin: origin, revisit: revisit,
+                             textOnly: true, completion: completion)
         }
     }
 
@@ -225,7 +411,9 @@ final class Notebook {
     func endTurn(_ turn: ReaderTurn) {
         guard activeTurn === turn else { return }
         activeTurn = nil
-        readRequest = UUID()
+        // Discard an unused prepared page. A finished turn may have already
+        // issued a new request ID for its text-only retry.
+        if turn.incoming?.request.id == readRequest { readRequest = UUID() }
     }
 
     func read(_ day: Day, late: Bool = false, containing passage: UUID? = nil, revisit: Revisit? = nil) async throws {
@@ -234,7 +422,8 @@ final class Notebook {
         try await open(day, late: late, containing: passage, revisit: revisit)
     }
 
-    private func open(_ day: Day, late: Bool, containing passage: UUID?, revisit: Revisit?) async throws {
+    private func open(_ day: Day, late: Bool, containing passage: UUID?, revisit: Revisit?,
+                      textOnly: Bool = false) async throws {
         guard !writing else { throw JournalFailure.busy }
         if let revisit {
             let continuing = self.revisit?.today == revisit.today
@@ -244,7 +433,7 @@ final class Notebook {
         homeTask?.cancel()
         returning = false
         if page == nil { skyOrigin = nil }
-        let prepared = try await prepareReading(day, late: late, containing: passage)
+        let prepared = try await prepareReading(day, late: late, containing: passage, textOnly: textOnly)
         if let revisit, self.revisit?.today != revisit.today, revisit.today != Day(.now) {
             throw CancellationError()
         }
@@ -255,23 +444,24 @@ final class Notebook {
     struct Reading {
         let entry: JournalEntry
         let late: Bool
+        let textOnly: Bool
         let layout: DiaryComposer.ReadingLayout
         let images: FirstScreenImages?
-        fileprivate let request: UUID
-        fileprivate let access: UUID
-        fileprivate let generation: Int
+        fileprivate let request: ReadingRequest
     }
 
-    private func layout(for entry: JournalEntry, late: Bool) -> DiaryComposer.ReadingLayout {
-        let source = late ? entry.late : entry.passages
+    private func layout(for entry: JournalEntry, late: Bool, source: [Passage]) -> DiaryComposer.ReadingLayout {
+        let viewport = viewport(for: entry.day, late: late)
         if let cached = readingLayouts[entry.day], cached.fits(viewport, scale: displayScale),
            cached.source == source { return cached }
         return DiaryComposer.ReadingLayout(source, viewport: viewport, scale: displayScale)
     }
 
-    func prepareReading(_ day: Day, late: Bool = false, containing passage: UUID? = nil) async throws -> Reading {
+    func prepareReading(_ day: Day, late: Bool = false, containing passage: UUID? = nil,
+                        textOnly: Bool = false) async throws -> Reading {
         try Task.checkCancellation()
         readRequest = UUID()
+        readTarget = day
         let request = readRequest
         guard let access = readingAccess() else { throw CancellationError() }
         func checkRequest() throws {
@@ -282,27 +472,47 @@ final class Notebook {
         await JournalFace.prepare([.current])
         while true {
             try checkRequest()
-            let generation = libraryRevision
+            let generation = readingRevision
             let target: JournalEntry?
             if let cached = entryCache[day] { target = cached }
             else { target = try await store.entryForReading(day) }
             try checkRequest()
-            guard generation == libraryRevision else { continue }
+            guard generation == readingRevision else { continue }
             guard let entry = target, !entry.isEmpty else { throw JournalFailure.invalid }
-            let useLate = (late && !entry.late.isEmpty) || entry.passages.isEmpty
-                || (passage != nil && entry.late.contains { $0.id == passage })
-            let layout = layout(for: entry, late: useLate)
-            let prepared = try await FirstScreenImages.prepare(layout.targets, in: store.media, priority: 3,
-                                                               pin: activeTurn == nil)
+            let (useLate, source) = entry.readingPage(late: late, containing: passage)
+            let layout = textOnly
+                ? DiaryComposer.ReadingLayout(source.map(\.textForReading), viewport: viewport(for: day, late: useLate),
+                                               scale: displayScale)
+                : layout(for: entry, late: useLate, source: source)
+            let held = page == nil ? reference : nil
+            func fits() -> Bool {
+                generation == readingRevision && (held == nil || held == reference) &&
+                    layout.fits(viewport(for: day, late: useLate), scale: displayScale)
+            }
+            if let held, held.day != day {
+                await prepareReference(held)
+                try checkRequest()
+                guard fits() else { continue }
+            }
+            let prepared: FirstScreenImages?
+            do {
+                let retry = textReading != nil && page?.day == day && useLate == showingLate
+                prepared = try await FirstScreenImages.prepare(layout.targets, in: store.media, priority: 3,
+                                                                pin: activeTurn == nil, recorded: retry ? nil : layout.grouped)
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                try checkRequest()
+                guard fits() else { continue }
+                throw JournalFailure.unavailableMedia
+            }
             try checkRequest()
-            guard generation == libraryRevision else { continue }
-            guard layout.fits(viewport, scale: displayScale) else {
+            guard fits() else {
                 prepared?.clear()
                 await JournalFace.prepare([.current])
                 continue
             }
-            return Reading(entry: entry, late: useLate, layout: layout,
-                           images: prepared, request: request, access: access, generation: generation)
+            return Reading(entry: entry, late: useLate, textOnly: textOnly, layout: layout,
+                           images: prepared, request: ReadingRequest(id: request, access: access, revision: generation))
         }
     }
 
@@ -312,8 +522,8 @@ final class Notebook {
     }
 
     func accepts(_ reading: Reading) -> Bool {
-        !writing && !returning && reading.request == readRequest && reading.generation == libraryRevision &&
-            reading.access == store.media.session.openID && reading.layout.fits(viewport, scale: displayScale)
+        !writing && !returning && reading.request.isCurrent(readRequest, in: store, revision: readingRevision) &&
+            reading.layout.fits(viewport(for: reading.entry.day, late: reading.late), scale: displayScale)
     }
 
     private func present(_ reading: Reading, revisit: Revisit?) throws {
@@ -321,18 +531,24 @@ final class Notebook {
         guard accepts(reading) else { throw CancellationError() }
         readRequest = UUID()
         let entry = reading.entry
+        if reference?.day == entry.day { dropReference() }
         if activeTurn != nil { DiaryImages.trim(keeping: Set(reading.layout.targets.map(\.file.id))) }
         firstScreen = reading.images
         entryCache[entry.day] = entry
-        readingLayouts[entry.day] = reading.layout
+        readingLayouts[entry.day] = reading.textOnly ? nil : reading.layout
         self.revisit = revisit
         if let revisit { skyHistory.visit(revisit.today) }
         if let bookmark = revisit?.bookmark {
             skyOrigin = bookmark
             focus = bookmark.day
         }
-        display(entry, grouped: reading.late ? nil : reading.layout.grouped)
-        showingLate = reading.late
+        showingReference = false
+        display(entry, late: reading.late, grouped: reading.late || reading.textOnly ? nil : reading.layout.grouped)
+        if reading.textOnly { textReading = reading.layout.grouped }
+        if reading.images?.unavailable.isEmpty == false {
+            reportReadFailure(JournalFailure.unavailableMedia, day: entry.day, late: reading.late,
+                              revisit: revisit, partial: true)
+        }
         scheduleNeighborPreload(around: entry.day)
     }
 
@@ -361,7 +577,13 @@ final class Notebook {
         if paused {
             stopPreloading()
             entryCache.removeAll()
-            if store.media.session.locked { skyHistory.clear(); cancelRead() }
+            if store.media.session.locked {
+                referenceImages?.clear()
+                referenceImages = nil
+                if noticeAction != nil { notice = nil }
+                skyHistory.clear()
+                cancelRead()
+            }
         } else if !writing {
             if let page { scheduleNeighborPreload(around: page.day) }
             else { scheduleHomePreload() }
@@ -381,7 +603,8 @@ final class Notebook {
         cancelRead()
         stopPreloading()
         display(nil)
-        DiaryImages.trim(keeping: [], aggressive: true)
+        referenceImages = nil
+        if !hasOtherActiveWindows { DiaryImages.trim(keeping: [], aggressive: true) }
         scheduleHomePreload()
     }
 
@@ -440,31 +663,63 @@ final class Notebook {
             for target in neighbors {
                 if Task.isCancelled || self.writing || self.predictionsPaused || self.store.media.session.openID != access { return }
                 guard let entry = self.entryCache[target] else { continue }
-                let layout = self.layout(for: entry, late: entry.passages.isEmpty)
+                let (late, source) = entry.readingPage(late: false)
+                let layout = self.layout(for: entry, late: late, source: source)
                 self.readingLayouts[target] = layout
                 _ = try? await FirstScreenImages.prepare(layout.targets, in: self.store.media, priority: 1)
             }
         }
     }
 
+    // A taller window can expose a row even when the previous screen held no images.
+    private struct PreparedPage: WritingPreview {
+        let size: CGSize
+        let scale: CGFloat
+        let face: JournalFace
+        var images: FirstScreenImages?
+        var unavailable: Set<UUID> { images?.unavailable ?? [] }
+
+        func fits(_ viewport: CGSize, scale: CGFloat) -> Bool {
+            size == viewport && self.scale == scale && face == .current
+        }
+    }
+
     private func preheatFirstScreen(_ entry: JournalEntry, late: Bool = false,
-                                    editing: Bool = false) async throws -> FirstScreenImages? {
+                                    editing: Bool = false, recorded: [Passage]? = nil) async throws -> PreparedPage {
         let grouped = (late ? entry.late : entry.passages).map(\.groupingPhotos)
         guard let access = store.media.session.openID else { throw CancellationError() }
         // The editor enters at the last paragraph, reading starts at the top.
         // Let the scrolling view handle the half-screen margin once mounted.
         while true {
             try Task.checkCancellation()
-            let layout = (viewport, displayScale, JournalFace.current)
-            let height = max(1, viewport.height)
-            let targets = DiaryComposer.mediaTargets(in: grouped, width: viewport.width,
-                                                     viewportHeight: height, scale: displayScale, editing: editing,
-                                                     yRange: editing ? nil : 0...height)
-            let images = try await FirstScreenImages.prepare(targets, in: store.media, priority: 3)
+            let size = viewport(for: entry.day, late: late)
+            var prepared = PreparedPage(size: size, scale: displayScale, face: .current)
+            let held = page == nil ? reference : nil
+            func fits() -> Bool {
+                (held == nil || held == reference) && prepared.fits(viewport(for: entry.day, late: late), scale: displayScale)
+            }
+            if let held, held.day != entry.day {
+                await prepareReference(held)
+                try Task.checkCancellation()
+                guard access == store.media.session.openID else { throw CancellationError() }
+                guard fits() else { continue }
+            }
+            let targets = DiaryComposer.mediaTargets(in: grouped, width: size.width,
+                                                     viewportHeight: size.height, scale: prepared.scale, editing: editing,
+                                                     yRange: editing ? nil : 0...size.height)
+            do {
+                prepared.images = try await FirstScreenImages.prepare(targets, in: store.media, priority: 3, recorded: recorded)
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                try Task.checkCancellation()
+                guard access == store.media.session.openID else { throw CancellationError() }
+                guard fits() else { continue }
+                throw error
+            }
             try Task.checkCancellation()
             guard access == store.media.session.openID else { throw CancellationError() }
-            if layout == (viewport, displayScale, JournalFace.current) { return images }
-            images?.clear()
+            if fits() { return prepared }
+            prepared.images?.clear()
             await JournalFace.prepare([.current])
         }
     }
@@ -475,15 +730,22 @@ final class Notebook {
     }
 
     func start(_ day: Day? = nil) async throws {
+        try await windows?.claim(self)
+        defer { if !writing { windows?.release(self) } }
         sync.interrupt()
         cancelRead()
         stopPreloading()
         if page == nil { skyOrigin = nil }
         returning = false
         await JournalFace.prepare([.current])
+        guard let access = store.media.session.openID else { throw CancellationError() }
         let ticket = try await store.begin(day)
         do {
-            firstScreen = try await preheatFirstScreen(ticket.entry, editing: true)
+            let prepared = try await preheatFirstScreen(ticket.entry, editing: true, recorded: ticket.entry.passages)
+            try Task.checkCancellation()
+            guard access == store.media.session.openID else { throw CancellationError() }
+            if let windows, windows.phases[windowID] == nil { throw CancellationError() }
+            firstScreen = prepared.images
         } catch {
             try await store.abandonOpening(ticket)
             if !predictionsPaused {
@@ -497,71 +759,51 @@ final class Notebook {
     }
 
     private func enterEditor(_ ticket: EditSession) {
+        if reference?.day == ticket.day { dropReference() }
+        textReading = nil
         revisit = nil
         entryCache.removeAll()
         session = ticket
         page = ticket.entry
         window = WritingWindow()
         showingLate = false
-        revision = 0
-        saved = 0
+        showingReference = false
+        firstScreen?.unavailable.forEach(ticket.imageFailures.record)
+        progress = DraftProgress()
         passages = ticket.entry.passages.map(\.groupingPhotos) + [Passage()]
     }
 
-    // Recording, drawing and importing may finish somewhere else. Keep only
-    // a provisional stamp until actual content is accepted into this passage.
     func markStart(_ id: UUID, at time: Date, zone: TimeZone = .current) {
-        guard let ticket = session?.id, let part = passages.first(where: { $0.id == id }),
-              part.beganAt == nil, firstMark?.time != time || firstMark?.id != id else { return }
-        firstMark = (id, time, zone.secondsFromGMT(for: time), nil)
-        guard locate, UIApplication.shared.applicationState != .background else { return }
-        places.capture(for: id) { [weak self] city in
-            guard let self, session?.id == ticket, !manuallySet.contains(id) else { return }
-            if firstMark?.id == id && firstMark?.time == time {
-                firstMark?.city = city
-            } else if let index = passages.firstIndex(where: { $0.id == id && $0.beganAt == time }),
-                      passages[index].city == nil {
-                var result = passages
-                result[index].city = city
-                replace(result)
-            }
+        guard let ticket = session?.id, passages.contains(where: { $0.id == id && $0.beganAt == nil }) else { return }
+        captureCity(stamp.begin(id, in: ticket, at: time, zone: zone))
+    }
+
+    private func captureCity(_ start: PassageStamp.Start?) {
+        guard let start, locate, UIApplication.shared.applicationState != .background else { return }
+        places.capture(for: start.passage) { [weak self] city in
+            guard let self, let i = stamp.receive(city, for: start, in: session?.id, passages: passages) else { return }
+            var result = passages
+            result[i].city = city
+            replace(result)
         }
     }
 
     func discardMark() {
-        guard firstMark != nil else { return }
-        firstMark = nil
-        places.forget()
+        if stamp.discard() { places.forget() }
     }
 
     func replace(_ new: [Passage]) {
-        guard session != nil, !busy, new != passages else { return }
+        guard let ticket = session?.id, !busy, new != passages else { return }
         let now = Date()
         var next = new
         for i in next.indices {
             let id = next[i].id
             let old = passages.first { $0.id == id }
             guard next[i] != old else { continue }
-            if let old, let date = old.beganAt {
-                next[i].beganAt = date
-                next[i].offsetSeconds = old.offsetSeconds
-                next[i].dateOnly = old.dateOnly
-            } else if !next[i].isEmpty {
-                let start = next[i].beganAt ?? now
-                markStart(id, at: start)
-                next[i].beganAt = start
-                if let mark = firstMark, mark.id == id, mark.time == start {
-                    next[i].offsetSeconds = mark.offset
-                    next[i].city = next[i].city ?? mark.city
-                    firstMark = nil
-                } else {
-                    next[i].offsetSeconds = TimeZone.current.secondsFromGMT(for: start)
-                }
-            }
-            if next[i].beganAt != nil { next[i].modifiedAt = now.advanced(past: old?.revision) }
+            captureCity(stamp.apply(to: &next[i], previous: old, in: ticket, at: now))
         }
         passages = next
-        revision += 1
+        progress.revision += 1
         autosave?.cancel()
         // A recording can arrive after the scene has already saved its draft.
         if UIApplication.shared.applicationState == .background {
@@ -576,15 +818,8 @@ final class Notebook {
 
     func specify(_ id: UUID, city: String, place: String) {
         guard let i = passages.firstIndex(where: { $0.id == id }) else { return }
-        manuallySet.insert(id)
-        func value(_ text: String) -> String? {
-            let words = text.split(whereSeparator: \.isNewline).joined(separator: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return words.isEmpty ? nil : words
-        }
         var next = passages
-        next[i].city = value(city)
-        next[i].place = next[i].city == nil ? nil : value(place)
+        stamp.specify(&next[i], city: city, place: place)
         replace(next)
     }
 
@@ -628,7 +863,7 @@ final class Notebook {
                   let tail = next[index].insert(block, at: clip.anchor, began: clip.source.began)
             else { throw JournalFailure.busy }
             replace(next)
-            recordingReceipts[revision] = clip.source.folder
+            recordingReceipts[progress.revision] = clip.source
             clip.tail = tail
             pendingRecording = nil
             return tail
@@ -640,24 +875,20 @@ final class Notebook {
 
     func discardRecording(_ clip: Recording) {
         guard clip.tail == nil, pendingRecording !== clip || savingRecording == nil else { return }
-        if clip.published { try? FileManager.default.removeItem(at: store.media.url(for: clip.file)) }
+        if clip.published { try? store.media.removeOriginal(at: store.media.url(for: clip.file)) }
         clip.source.discard()
         if pendingRecording === clip { pendingRecording = nil }
     }
 
     private func confirmRecordings(through number: Int) {
-        for (revision, folder) in recordingReceipts where revision <= number {
-            try? FileManager.default.removeItem(at: folder)
+        for (revision, draft) in recordingReceipts where revision <= number {
+            draft.discard()
             recordingReceipts[revision] = nil
         }
     }
 
-    // The editor stops accepting changes while the next screen is prepared.
-    // Its ticket can still persist the latest revision if we leave the app.
-    private var canSaveDraft: Bool { !busy || preparingExit }
-
     func preserveDraft() {
-        guard writing, canSaveDraft, saved < revision || savingRecording != nil else { return }
+        guard writing, progress.needsSave(busy: busy, recording: savingRecording != nil) else { return }
         autosave?.cancel()
         guard protection == .invalid else { return }
         protection = UIApplication.shared.beginBackgroundTask(withName: "保存落笔") { [weak self] in
@@ -687,25 +918,39 @@ final class Notebook {
 
     private func flushDraft() async {
         defer { savingDraft = nil; endProtection() }
-        while let ticket = session, canSaveDraft {
+        while let ticket = session, progress.needsSave(busy: busy, recording: savingRecording != nil) {
             if let savingRecording {
                 _ = await savingRecording.result
                 continue
             }
-            guard saved < revision, !store.media.session.locked else { return }
-            let number = revision
+            guard !store.media.session.locked else { return }
+            let number = progress.revision
             do {
-                _ = try await store.save(passages, in: ticket, revision: number, mode: .draft)
+                let draft = try await store.save(passages, in: ticket, revision: number, mode: .draft)
                 guard session?.id == ticket.id else { return }
-                saved = max(saved, number)
-                confirmRecordings(through: saved)
+                progress.saved = max(progress.saved, number)
+                confirmRecordings(through: progress.saved)
+                windows?.changed(by: self, entry: draft)
             } catch {
                 guard session?.id == ticket.id, !busy else { return }
-                if number != revision { continue }
-                notice = error.localizedDescription
+                if number != progress.revision { continue }
+                if error is EditConflict { reportConflict() }
+                else { notice = error.localizedDescription }
                 return
             }
         }
+    }
+
+    // A password prompt may own focus by now. Only settle this paper's fields.
+    private func settleComposition() {
+        guard writing, !busy else { return }
+        bodyCursor?.editor?.settleComposition()
+        captionCursor?.editor?.settleComposition()
+    }
+
+    func reviewTarget(_ day: Day) -> PrivacyLock.Review {
+        settleComposition()
+        return .entry(day, passage: passages.first { !$0.isEmpty }?.id)
     }
 
     // Commit under the cover before switching libraries. A failed final write
@@ -715,37 +960,71 @@ final class Notebook {
         await savingDraft?.value
         guard !busy, !store.media.hasActiveWrites else { throw JournalFailure.busy }
         cancelRead()
-        guard let ticket = session else { return }
-        autosave?.cancel()
-        let stored = try await store.save(passages, in: ticket, revision: revision + 1, mode: .finish)
-        leaveEditor(afterSaving: stored)
-        display(stored)
+        if let ticket = session {
+            settleComposition()
+            autosave?.cancel()
+            let stored = try await store.save(passages, in: ticket, revision: progress.revision + 1, mode: .finish)
+            leaveEditor(afterSaving: stored)
+            display(stored)
+        }
+        // The authenticated reader can now take over this finished visit.
+        if store.writing != nil { await store.retireWriting() }
+    }
+
+    // The store has already closed the old ticket. A layout change can require
+    // another decode, never another save. The mounted rows can retry a failed load.
+    private func presentCommitted(_ entry: JournalEntry, from ticket: EditSession, access: UUID,
+                                  prepared: PreparedPage?, next: EditSession? = nil) async throws {
+        func current() -> Bool {
+            session?.id == ticket.id && !Task.isCancelled && store.media.session.openID == access
+        }
+        if session?.id == ticket.id {
+            progress.preparingExit = false
+            progress.saved = progress.revision
+        }
+        let target = next?.entry ?? entry
+        var images = prepared?.images
+        if current(), prepared?.fits(viewport(for: target.day, late: false), scale: displayScale) != true {
+            images?.clear()
+            let updated = try? await preheatFirstScreen(target, editing: next != nil, recorded: target.passages)
+            images = updated?.images
+        }
+        guard current() else {
+            defer {
+                if session?.id == ticket.id {
+                    leaveEditor()
+                    display(nil)
+                }
+            }
+            if let next, session?.id != next.id { try await store.abandonOpening(next) }
+            throw CancellationError()
+        }
+        leaveEditor(afterSaving: entry, continuing: next != nil)
+        firstScreen = images
+        if let next { enterEditor(next) }
+        else {
+            entryCache[entry.day] = entry
+            display(entry)
+        }
     }
 
     func finish(sealing: Bool = false) async throws {
         guard let ticket = session else { return }
+        guard let access = store.media.session.openID else { throw CancellationError() }
         autosave?.cancel()
-        preparingExit = true
-        defer { preparingExit = false }
-        // A failed image read must leave the current editor and its live
-        // session together. Finish only when the reading layout is usable.
-        let now = Date(), zone = TimeZone.current
-        var preview = JournalEntry(day: ticket.day, passages: passages.filter { !$0.isEmpty })
-        if preview.isEmpty, !sealing, let draft = try await store.retainedDraftIfExpired(ticket, at: now, zone: zone) {
-            preview = draft
+        progress.preparingExit = true
+        defer { if session?.id == ticket.id { progress.preparingExit = false } }
+        let (entry, prepared) = try await progress.finish(passages, in: ticket, store: store, sealing: sealing) {
+            try await preheatFirstScreen($0, recorded: $1)
         }
-        let prepared = try await preheatFirstScreen(preview)
-        let entry = try await store.save(passages, in: ticket, revision: revision + 1, mode: sealing ? .seal : .finish,
-                                         at: now, zone: zone)
-        entryCache[entry.day] = entry
-        firstScreen = prepared
-        leaveEditor(afterSaving: entry)
-        display(entry)
+        try await presentCommitted(entry, from: ticket, access: access, prepared: prepared)
         if sealing {
             sealCount += 1
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         }
-        (days, cloudHours) = try await store.skyIndex()
+        let index = try await store.skyIndex()
+        guard !Task.isCancelled, access == store.media.session.openID, !writing else { return }
+        (days, cloudHours) = index
         if let focus, !days.contains(focus) { self.focus = days.first }
         window = WritingWindow()
         scheduleNeighborPreload(around: entry.day)
@@ -753,33 +1032,48 @@ final class Notebook {
 
     func switchTo(_ target: Day) async throws {
         guard let current = session, target != current.day else { return }
-        preparingExit = true
-        defer { preparingExit = false }
+        progress.preparingExit = true
+        defer { if session?.id == current.id { progress.preparingExit = false } }
+        guard let access = store.media.session.openID else { throw CancellationError() }
         let destination = try await store.entry(target) ?? JournalEntry(day: target)
+        guard access == store.media.session.openID, session?.id == current.id else { throw CancellationError() }
         guard destination.editable(in: WritingWindow()) else { throw JournalFailure.sealed }
-        let prepared = try await preheatFirstScreen(destination, editing: true)
+        let prepared = try await preheatFirstScreen(destination, editing: true, recorded: destination.passages)
         autosave?.cancel()
-        let change = try await store.changeDay(to: destination, from: current, parts: passages, revision: revision + 1)
-        leaveEditor(afterSaving: change.previous)
-        firstScreen = prepared
-        enterEditor(change.next)
+        let change = try await store.changeDay(to: destination, from: current, parts: passages,
+                                               revision: progress.revision + 1, access: access)
+        #if DEBUG
+        DraftProgress.didCommit?()
+        #endif
+        try await presentCommitted(change.previous, from: current, access: access, prepared: prepared, next: change.next)
         try await checkOtherDay()
-        (days, cloudHours) = try await store.skyIndex()
+        let index = try await store.skyIndex()
+        guard !Task.isCancelled, access == store.media.session.openID, session?.id == change.next.id else { return }
+        (days, cloudHours) = index
         if let focus, !days.contains(focus) { self.focus = days.first }
     }
 
     func move(_ id: UUID) async throws {
         guard let ticket = session else { return }
         autosave?.cancel()
-        revision += 1
-        _ = try await store.save(passages, in: ticket, revision: revision, mode: .draft)
-        saved = revision
-        confirmRecordings(through: saved)
+        progress.revision += 1
+        let draft = try await store.save(passages, in: ticket, revision: progress.revision, mode: .draft)
+        windows?.changed(by: self, entry: draft)
+        session?.entry = draft
+        page = draft
+        progress.saved = progress.revision
+        confirmRecordings(through: progress.saved)
         entryCache.removeAll()
         let result = try await store.move(id, in: ticket)
+        windows?.changed(by: self)
+        session?.entry = result
         page = result
         passages = result.passages.map(\.groupingPhotos) + [Passage()]
         (days, cloudHours) = try await store.skyIndex()
+        if let day = reference?.day, day == window.other(than: ticket.day) {
+            let moved = try await store.entry(day)
+            if reference?.day == day { updateReference(moved) }
+        }
     }
 
     func remove() async throws {
@@ -791,33 +1085,92 @@ final class Notebook {
         try await refresh()
     }
 
-    private func leaveEditor(afterSaving entry: JournalEntry? = nil) {
-        confirmRecordings(through: revision)
-        if let entry, !hasContent && !entry.isEmpty {
-            notice = "已过可删除的日期，保留并封存了最后一次保存的内容。"
+    private func leaveEditor(afterSaving entry: JournalEntry? = nil, continuing: Bool = false) {
+        if !continuing {
+            bodyCursor = nil
+            captionCursor = nil
+            windows?.release(self)
         }
+        windows?.changed(by: self, entry: entry)
+        confirmRecordings(through: progress.revision)
+        if let entry, let message = entry.retainedDraftNotice(for: passages) { notice = message }
         session = nil
-        firstMark = nil
+        stamp = PassageStamp()
         places.forget()
-        manuallySet.removeAll()
         otherAvailable = false
+    }
+
+    // A scene can disappear while a rejected save is awaiting the user's
+    // decision. Move that same rejected ticket, never start a fresh edit.
+    func recoverConflict(from old: Notebook) -> Bool {
+        guard store === old.store, let ticket = old.session, !writing else { return false }
+        cancelRead()
+        stopPreloading()
+        firstScreen = nil
+        old.session = nil
+        enterEditor(ticket)
+        passages = old.passages
+        progress = old.progress
+        recordingReceipts = old.recordingReceipts
+        old.recordingReceipts.removeAll()
+        reportConflict()
+        return true
+    }
+
+    func reportConflict() {
+        guard let ticket = session else { return }
+        notice = "这一天在别处有了改动。取消后可复制当前内容。放弃未存修改后，将重新读取已保存的版本。"
+        noticeAction = NoticeAction(title: "放弃未存修改") { book in
+            guard book.session?.id == ticket.id, !book.store.media.session.locked else { return }
+            book.perform {
+                book.autosave?.cancel()
+                await book.savingDraft?.value
+                try await book.store.discardConflictedEdit(ticket)
+                book.leaveEditor()
+                book.display(nil)
+                if let message = try await book.store.receiveWriting() { book.notice = message }
+                try await book.refresh()
+                if book.days.contains(ticket.day) { try await book.read(ticket.day) }
+            }
+        }
+    }
+
+    func endEditing() {
+        settleComposition()
+        if SkyPlatform.largeScreen { windows?.endEditing(in: self) }
+        else { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
     }
 
     func perform(_ operation: @MainActor @escaping () async throws -> Void) {
         guard !busy, pendingRecording == nil else { return }
-        if writing {
-            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        }
+        if writing { endEditing() }
         busy = true
         let wasWriting = writing
         Task {
             do { try await operation() }
             catch is CancellationError { }
+            catch is EditConflict {
+                reportConflict()
+                busy = false
+                return
+            }
+            catch JournalFailure.moveConflict(let day) {
+                let ticket = session?.id
+                let access = store.media.session.openID
+                notice = JournalFailure.moveConflict(day).localizedDescription
+                noticeAction = NoticeAction(title: "查看另一版") { book in
+                    guard let ticket, book.session?.id == ticket,
+                          let access, book.store.media.session.openID == access else { return }
+                    book.perform { try await book.switchTo(day) }
+                }
+            }
             catch { notice = error.localizedDescription }
             busy = false
             if wasWriting {
                 if writing { await flush() }
                 else { await syncFolder() }
+            } else if watchesSharedFolder, sync.needsCheck {
+                await syncFolder()
             }
         }
     }
@@ -841,7 +1194,7 @@ final class Notebook {
         guard store.writing == nil, !writing, !busy else { return }
         await sync.update(manual: manual, cleanup: cleanup) { [weak self] in
             guard let self, self.sync.active, !self.writing else { return }
-            do { try await self.refresh() }
+            do { try await self.refresh(afterLibraryChange: true) }
             catch is CancellationError {}
             catch { self.notice = error.localizedDescription }
         }

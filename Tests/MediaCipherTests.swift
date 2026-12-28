@@ -1,4 +1,5 @@
 import CryptoKit
+import DiaryDomain
 import XCTest
 @testable import Diary
 
@@ -10,11 +11,7 @@ final class MediaCipherTests: XCTestCase {
         let clip = MediaFile(name: "片段.m4a"), other = MediaFile(name: "另一段.m4a")
         let url = vault.url(for: clip)
         let data = Data(repeating: 11, count: 2 * FileFrames.chunk)
-        let input = try vault.temporaryURL(extension: "m4a")
-        defer { vault.discardTemporary(input) }
-        try data.write(to: input)
-        try vault.commitTemporary(input, as: clip)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: input.path))
+        try vault.save(data, as: clip)
         XCTAssertEqual(try vault.load(clip), data)
         let first = try Data(contentsOf: url)
         XCTAssertNil(first.range(of: data.prefix(64)))

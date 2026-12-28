@@ -1,4 +1,5 @@
 import CryptoKit
+import DiaryDomain
 import LocalAuthentication
 import Security
 import XCTest
@@ -495,6 +496,53 @@ final class PrivacyTests: XCTestCase {
         } catch LockIssue.expired {}
         XCTAssertFalse(gate.mounted)
         XCTAssertEqual(gate.status, .locked)
+    }
+
+    @MainActor
+    func testInterruptedReviewReplacesOnlyCommittedWritingPage() async throws {
+        final class WritingPage: LockPresentation {
+            var commit: () throws -> Void = { throw CocoaError(.fileWriteOutOfSpace) }
+            var retired = false
+
+            func commitBeforeReview() async throws {
+                try commit()
+                retired = true
+            }
+
+            func concealForLock() {}
+            func restoreSkyHistory() async {}
+            func prepareReview(_ target: PrivacyLock.Review, validate: () throws -> Void) async throws -> Bool { false }
+        }
+
+        let storage = TestCredentials()
+        await storage.set(try LockCredential(password: "123456", kind: .sixDigits, recovery: RecoveryCode()))
+        let gate = PrivacyLock(storage: storage, verifyFace: { true })
+        await gate.start()
+        let page = WritingPage()
+        gate.capture = page
+        let cycle = gate.lockCycle
+        gate.requestReview(.overview)
+        do {
+            try await gate.unlock(password: "123456")
+            XCTFail("交稿失败时应保留原来的书写页")
+        } catch CocoaError.fileWriteOutOfSpace {}
+        gate.cancelReview()
+        XCTAssertFalse(page.retired)
+        XCTAssertEqual(gate.lockCycle, cycle)
+
+        let time = ContinuousClock.Instant.now
+        page.commit = { gate.leave(at: time) }
+        gate.requestReview(.overview)
+        do {
+            try await gate.unlock(password: "123456")
+            XCTFail("交稿期间切到后台，原来的认证已经失效")
+        } catch LockIssue.expired {}
+        gate.activate(at: time.advanced(by: .seconds(1)), protectedData: true)
+        gate.cancelReview()
+        XCTAssertTrue(page.retired)
+        XCTAssertEqual(gate.status, .locked)
+        XCTAssertTrue(gate.access.locked)
+        XCTAssertEqual(gate.lockCycle, cycle + 1)
     }
 
     @MainActor

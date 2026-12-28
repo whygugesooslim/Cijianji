@@ -1,3 +1,4 @@
+import DiaryDomain
 import Foundation
 import ImageIO
 import Synchronization
@@ -93,6 +94,23 @@ private final class MediaImageSource {
 }
 
 extension MediaVault {
+    func thumbnail(_ file: MediaFile, pixels: Int) throws -> CGImage {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixels,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return try withImageSource(file) { source in
+            try Task.checkCancellation()
+            guard let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            try Task.checkCancellation()
+            return decoded
+        }
+    }
+
     func withImageSource<T>(_ file: MediaFile, _ body: (CGImageSource) throws -> T) throws -> T {
         try MediaImageSource(file, in: self, chunks: 1).read(body)
     }

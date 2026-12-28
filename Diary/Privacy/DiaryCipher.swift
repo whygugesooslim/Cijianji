@@ -129,22 +129,6 @@ struct RecoveryCode: Sendable {
 
 enum UnlockMethod: String, Codable, CaseIterable, Sendable {
     case password, face, both
-
-    var title: String {
-        switch self {
-        case .password: "日记密码"
-        case .face: "面容 ID"
-        case .both: "面容与密码"
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .password: "用独立的日记密码回看。"
-        case .face: "用面容 ID 回看，也可以用日记密码。"
-        case .both: "回看时需要面容 ID 和日记密码。"
-        }
-    }
 }
 
 // Absent on earlier credentials. Never infer a weaker mode from hardware availability.
@@ -169,15 +153,15 @@ struct LockOptions: Codable, Equatable, Sendable {
     }
 }
 
-struct FaceGrant: Codable, Sendable {
+struct FaceGrant: Codable, Equatable, Sendable {
     let id: UUID
     let sealed: Data
 }
 
 // Version 1 stored two HMACs. Version 2 keeps only the master key sealed separately under each HMAC.
-struct LockCredential: Codable, Sendable {
+struct LockCredential: Codable, Equatable, Sendable {
     private(set) var kind: PasswordKind
-    struct Attempts: Codable, Sendable {
+    struct Attempts: Codable, Equatable, Sendable {
         let failures: Int
         let until: Date? // For readers predating the continuous deadline.
         var deadline: TimeInterval?
@@ -197,7 +181,7 @@ struct LockCredential: Codable, Sendable {
     private var recoveryTag: Data
     // Version 2 bound both envelopes to the original salt and kind. Retain that
     // context for the recovery envelope when rotating only the daily password.
-    private struct Binding: Codable, Sendable {
+    private struct Binding: Codable, Equatable, Sendable {
         let kind: PasswordKind
         let salt: Data
     }

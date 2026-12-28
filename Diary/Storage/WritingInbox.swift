@@ -1,4 +1,5 @@
 import CryptoKit
+import DiaryDomain
 import Foundation
 
 /// One visit can edit its own text and media, never list or open earlier visits.
@@ -8,6 +9,8 @@ struct WritingInbox: Sendable {
     let library: URL
     let folder: URL
     private let envelope: WritingEnvelope
+    private let libraryLease: DirectoryLease?
+    private let visit: DirectoryLease
 
     static func root(_ library: URL) -> URL {
         library.deletingLastPathComponent().appending(path: ".\(library.lastPathComponent).writing", directoryHint: .isDirectory)
@@ -19,7 +22,19 @@ struct WritingInbox: Sendable {
         let key = SymmetricKey(size: .bits256)
         let envelope = try WritingEnvelope(key: key, to: publicKey, id: id)
         let folder = root(library).appending(path: id.uuidString, directoryHint: .isDirectory)
-        return try JournalStore(folder: folder, access: VaultSession(key), writing: Self(library: library, folder: folder, envelope: envelope))
+        let libraryLease: DirectoryLease?
+        do { libraryLease = try DirectoryLease(library) }
+        catch POSIXError.ENOENT { libraryLease = nil }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                attributes: [.protectionKey: FileProtectionType.complete])
+        let inbox = try Self(library: library, folder: folder, envelope: envelope,
+                             libraryLease: libraryLease, visit: DirectoryLease(folder))
+        return try JournalStore(folder: folder, access: VaultSession(key), writing: inbox)
+    }
+
+    fileprivate func retire() {
+        visit.release()
+        libraryLease?.release()
     }
 
     private static let name = "Passages"
@@ -29,8 +44,6 @@ struct WritingInbox: Sendable {
         let fm = FileManager.default
         let key = folder.appending(path: Self.header)
         if !fm.fileExists(atPath: key.path) {
-            try fm.createDirectory(at: folder, withIntermediateDirectories: true,
-                                   attributes: [.protectionKey: FileProtectionType.complete])
             try JSONEncoder().encode(envelope).write(to: key, options: [.atomic, .completeFileProtection])
         }
     }
@@ -82,7 +95,8 @@ struct WritingInbox: Sendable {
 
     static func merge(_ folder: URL, db: JournalDatabase, media: MediaVault, master: SymmetricKey,
                       interrupted: inout Bool) throws {
-        try checkDirectory(folder)
+        let visit = try DirectoryLease(folder, exclusive: true)
+        defer { withExtendedLifetime(visit) {} }
         guard let id = UUID(uuidString: folder.lastPathComponent) else {
             throw JournalFailure.invalid
         }
@@ -107,7 +121,8 @@ struct WritingInbox: Sendable {
                 }
                 let new = try JSONDecoder().decode(JournalEntry.self, from: data)
                 guard new.sealedAt == nil, new.late.isEmpty, new.fixedIDs == nil, new.fixedAt == nil,
-                      new.fixedLateAt == nil, new.removals.isEmpty, new.restored == nil else { throw JournalFailure.invalid }
+                      new.fixedLateAt == nil, new.unsealedLate == nil, new.removals.isEmpty,
+                      new.restored == nil else { throw JournalFailure.invalid }
                 draft = new
             }
             let originals = folder.appending(path: "Media")
@@ -115,8 +130,12 @@ struct WritingInbox: Sendable {
             let local = MediaVault(directory: originals, session: access)
             for item in try RecordingDraft.pending(in: folder) {
                 try db.checkAccess()
+                let recording = try DirectoryLease(item, exclusive: true)
+                defer { withExtendedLifetime(recording) {} }
                 guard let clip = try RecordingDraft.recover(item, to: local, keepingFragmentsIn: media,
-                                                             interrupted: &interrupted) else { continue }
+                                                            interrupted: &interrupted, canPublish: { file, _ in
+                    draft?.media.contains { $0.id == file.id } != true
+                }) else { continue }
                 var entry = draft ?? JournalEntry(day: clip.day)
                 try clip.append(to: &entry)
                 draft = entry
@@ -124,46 +143,37 @@ struct WritingInbox: Sendable {
             if let new = draft, !new.isEmpty {
                 var files = [UUID: OriginalReference]()
                 try OriginalReference.collect(new, in: &files)
-                var entry = try db.entry(new.day) ?? JournalEntry(day: new.day)
-                let prior = Set((entry.passages + entry.late).map(\.id)).union(entry.removals.keys)
-                guard prior.isDisjoint(with: new.passages.map(\.id)) else { throw JournalFailure.invalid }
-                if entry.sealedAt == nil {
-                    entry.passages += new.passages
-                    entry.passages.sort(by: Passage.chronological)
-                } else {
-                    // In particular, a clock change cannot insert into an already sealed page.
-                    entry.late += new.passages
-                    entry.late.sort(by: Passage.chronological)
-                }
-                try entry.validate()
-                var created: [URL] = []
-                var committed = false
-                defer {
-                    if !committed {
-                        for url in created { try? fm.removeItem(at: url) }
-                    }
-                }
+                let lease = try files.isEmpty ? nil : media.holdOriginals()
+                defer { withExtendedLifetime(lease) {} }
+                var proofs = [AttachmentProof]()
                 for file in files.values {
                     try Task.checkCancellation()
                     try db.checkAccess()
-                    let from = originals.appending(path: file.name)
                     let to = media.directory.appending(path: file.name)
                     // An interruption may leave one fully published but unreferenced original.
                     if fm.fileExists(atPath: to.path) {
-                        guard try media.digest(to) == source.digest(from) else { throw JournalFailure.invalid }
+                        let proof = try local.proof(file.name)
+                        guard try media.proof(file.name) == proof else { throw JournalFailure.invalid }
+                        proofs.append(proof)
                     } else {
-                        try source.withInput(from) { count, read in
-                            guard count > 0 else { throw JournalFailure.invalid }
+                        let proof = try local.withOriginal(file.name) { count, read in
                             try media.write(to, size: count, read: read)
-                            created.append(to)
                         }
+                        proofs.append(proof)
                     }
                 }
+                // Another connection can edit or seal the day during the copy.
+                // On failure the source and any fully published files are reusable.
                 try db.transaction {
-                    try db.put(entry)
+                    guard try db.metadata(receipt, as: Bool.self) != true else { return }
+                    var entry = try db.entry(new.day) ?? JournalEntry(day: new.day)
+                    let prior = Set((entry.passages + entry.late).map(\.id)).union(entry.removals.keys)
+                    guard prior.isDisjoint(with: new.passages.map(\.id)) else { throw JournalFailure.invalid }
+                    entry.appendUnsealed(new.passages)
+                    try entry.validate()
+                    try db.put(entry, originals: proofs)
                     try db.setMetadata(receipt, true)
                 }
-                committed = true
             }
         }
         // Never discard a source before the main transaction commits. The receipt
@@ -192,10 +202,23 @@ extension JournalStore {
             try Task.checkCancellation()
             try db.checkAccess()
             do {
+                let recording = try DirectoryLease(item, exclusive: true)
+                defer { withExtendedLifetime(recording) {} }
                 if let clip = try RecordingDraft.recover(item, to: media, keepingFragmentsIn: media,
-                                                          interrupted: &interrupted) {
-                    var entry = try db.entry(clip.day) ?? JournalEntry(day: clip.day)
-                    if try clip.append(to: &entry) { try db.put(entry) }
+                                                         interrupted: &interrupted, canPublish: { file, proof in
+                    if let expected = try db.originalProof(file.fileName) { return expected == proof }
+                    return try db.mediaReferences(readUnindexed: true)?.contains(file.fileName) == false &&
+                        db.stagedMediaIDs()?.contains(file.id.uuidString) == false
+                }) {
+                    let proofs = try db.transaction {
+                        var entry = try db.entry(clip.day) ?? JournalEntry(day: clip.day)
+                        let added = try clip.append(to: &entry)
+                        let originals = media.pendingProofs(for: entry)
+                        if added { try db.put(entry, originals: originals) }
+                        else { for proof in originals { try db.rememberOriginal(proof) } }
+                        return originals
+                    }
+                    media.committed(proofs)
                 }
                 try FileManager.default.removeItem(at: item)
             } catch is CancellationError { throw CancellationError() }
@@ -227,5 +250,6 @@ extension JournalStore {
         db.close()
         media.session.lock()
         if !media.hasActiveWrites { writing.discardIfEmpty() }
+        writing.retire()
     }
 }

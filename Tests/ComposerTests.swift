@@ -1,11 +1,31 @@
 import AVFAudio
 import CryptoKit
+import DiaryDomain
 import ImageIO
 import PencilKit
 import UIKit
 import UniformTypeIdentifiers
 import XCTest
 @testable import Diary
+
+extension Sample {
+    static func writeAAC(_ clip: MediaFile, to vault: MediaVault, bitRate: Int = 96_000,
+                         samples: (AVAudioFile, Int) throws -> Void) throws {
+        let temp = try TransferFile(name: clip.fileName)
+        defer { temp.discard() }
+        let rate = 44_100
+        let writer = try AVAudioFile(forWriting: temp.file, settings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate,
+            AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: bitRate
+        ])
+        try samples(writer, rate)
+        writer.close()
+        let plain = MediaVault(directory: temp.file.deletingLastPathComponent())
+        try plain.withInput(temp.file) { size, read in
+            try vault.writeOriginal(clip, size: size, read: read)
+        }
+    }
+}
 
 final class ComposerTests: XCTestCase {
     @MainActor func testSixInksKeepTheirStoredColourAcrossAppearances() throws {
@@ -85,9 +105,11 @@ final class ComposerTests: XCTestCase {
             delegate.update(editor, view: view)
             for index in [0, 3] {
                 let attrs = view.textStorage.attributes(at: index, effectiveRange: nil)
-                XCTAssertEqual(try XCTUnwrap(attrs[.font] as? UIFont).pointSize, limit, accuracy: 0.01)
+                let displayed = limit * (UIDevice.current.userInterfaceIdiom == .pad ? 20 / 16.5 : 1)
+                XCTAssertEqual(try XCTUnwrap(attrs[.font] as? UIFont).pointSize, displayed, accuracy: 0.01)
                 XCTAssertEqual(try XCTUnwrap(attrs[.paragraphStyle] as? NSParagraphStyle).firstLineHeadIndent,
-                               limit * 2, accuracy: 0.01)
+                               displayed * 2, accuracy: 0.01)
+                XCTAssertEqual(JournalTypography(attrs).size, limit)
             }
         }
     }
@@ -204,6 +226,38 @@ final class ComposerTests: XCTestCase {
         }
     }
 
+    @MainActor func testReadingBlankLinesAndPhotoPositionSurviveSwitchingToEditAndBack() throws {
+        let text = String(repeating: "过了桥，才想起那家小店。\n\n", count: 12) + "还是照旧开着。"
+        let block = DiaryBlock(text: text)
+        let image = DiaryBlock(kind: .photo, assets: [MediaFile(name: "桥.jpg", width: 900, height: 600)])
+        let part = Passage(blocks: [block, image])
+        let cursor = InkCursor(), view = UITextView()
+        func editor(_ editing: Bool) -> InkEditor {
+            InkEditor(block: block, passageID: part.id, editing: editing, requested: false, cursor: cursor) {
+                _, _ in XCTFail("切换阅读模式不应改写日记")
+            }
+        }
+        let coordinator = editor(false).makeCoordinator()
+        let cache = DiaryComposer.TextHeights()
+        var positions: [CGFloat] = []
+        for editing in [false, true, false] {
+            coordinator.update(editor(editing), view: view)
+            XCTAssertEqual(view.text, text)
+            let blank = (text as NSString).range(of: "\n\n").location + 1
+            let style = try XCTUnwrap(view.textStorage.attribute(.paragraphStyle, at: blank, effectiveRange: nil) as? NSParagraphStyle)
+            XCTAssertEqual(style.maximumLineHeight > 0, SkyPlatform.largeScreen && !editing)
+            func top(_ heights: DiaryComposer.TextHeights?) throws -> CGFloat {
+                let rows = DiaryComposer.mediaTargets(in: [part], width: 880, viewportHeight: 758, scale: 2,
+                                                      editing: editing, yRange: 0...10000, heights: heights)
+                return try XCTUnwrap(rows.first?.minY)
+            }
+            positions.append(try top(cache))
+            XCTAssertEqual(positions.last, try top(nil))
+        }
+        XCTAssertEqual(positions.first, positions.last)
+        if SkyPlatform.largeScreen { XCTAssertLessThan(positions[0], positions[1]) }
+    }
+
     @MainActor func testReadingSizeKeepsStoredEmphasisHeadingsAndManualSizes() throws {
         var body = JournalTypography()
         body.bold = true
@@ -227,7 +281,7 @@ final class ComposerTests: XCTestCase {
     }
 
     @MainActor func testLiningFiguresWhenTypingAndReopeningMixedText() throws {
-        let original = try XCTUnwrap(JournalTypography().attributes[.font] as? UIFont)
+        let original = try XCTUnwrap(JournalTypography().writingAttributes()[.font] as? UIFont)
         let editor = InkEditor(block: DiaryBlock(), passageID: UUID(), editing: true,
                                requested: false, cursor: InkCursor()) { _, _ in }
         let coordinator = editor.makeCoordinator()
@@ -450,6 +504,41 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(blank.beganAt, first)
     }
 
+    @MainActor func testPhotoImportRejectsCompletedWritesAfterCancellationOrRelock() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = SymmetricKey(size: .bits256)
+        let session = VaultSession(key)
+        let store = try JournalStore(folder: root, access: session)
+        let book = Notebook(store: store, locate: false)
+        try await book.start()
+        let ticket = try XCTUnwrap(book.session)
+        let grant = try XCTUnwrap(DiaryComposer.ImportGrant(book))
+        let bytes = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { _ in }
+        let kept = try await DiaryImages.store(bytes, in: store.media)
+        XCTAssertTrue(grant.accept(kept, in: book, slotAvailable: true))
+        book.replace([Passage(beganAt: .now, blocks: [DiaryBlock(kind: .photo, assets: [kept])])])
+        await book.flush()
+
+        // Only delivery on the main actor is outstanding. Both copies are already on disk.
+        let cancelled = try await DiaryImages.store(bytes, in: store.media)
+        let stale = try await DiaryImages.store(bytes, in: store.media)
+        let delivery = Task { grant.accept(cancelled, in: book, slotAvailable: true) }
+        delivery.cancel()
+        let accepted = await delivery.value
+        XCTAssertFalse(accepted)
+        XCTAssertTrue(try store.media.isMissing(cancelled.fileName))
+
+        session.lock()
+        XCTAssertFalse(grant.accept(kept, in: book, slotAvailable: true))
+        session.activate(key)
+        XCTAssertFalse(grant.accept(stale, in: book, slotAvailable: true))
+        XCTAssertTrue(try store.media.isMissing(stale.fileName))
+        XCTAssertEqual(try store.media.load(kept), bytes)
+        let draft = try await store.entry(ticket.day)
+        XCTAssertEqual(draft?.media, [kept])
+    }
+
     @MainActor func testRegroupAfterMovingAnotherPassageRepairsDeadCaret() throws {
         let a = DiaryBlock(kind: .photo, assets: [MediaFile(name: "a.jpg")])
         let b = DiaryBlock(kind: .photo, assets: [MediaFile(name: "b.jpg")])
@@ -623,6 +712,40 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(envelope.peaks.min(), 0)
     }
 
+    @MainActor func testInactiveEditorKeepsItsParagraphUntilTheKeyboardReturns() {
+        let cursor = InkCursor(), lookahead = ScrollLookahead()
+        let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 540, height: 340))
+        scroll.contentSize = CGSize(width: 540, height: 1800)
+        lookahead.scrollView = scroll
+        let ink = InkTextView(frame: CGRect(x: 0, y: 520, width: 540, height: 220))
+        ink.isScrollEnabled = false
+        ink.text = "雨停了，窗外有一小片蓝天。"
+        let selection = NSRange(location: 4, length: 2)
+        ink.selectedRange = selection
+        scroll.addSubview(ink)
+        scroll.contentOffset.y = 500
+        ink.layoutIfNeeded()
+        lookahead.rememberPosition(cursor)
+
+        // Earlier paragraphs gained 200 points of height in split view.
+        scroll.frame.size.width = 390
+        ink.frame.origin.y += 200
+        cursor.focus(passage: UUID(), block: UUID())
+        lookahead.restorePosition(cursor)
+        XCTAssertEqual(scroll.contentOffset.y, 500, accuracy: 1)
+        cursor.dismiss()
+        lookahead.restorePosition(cursor)
+        XCTAssertEqual(scroll.contentOffset.y, 700, accuracy: 1)
+        XCTAssertEqual(ink.selectedRange, selection)
+
+        cursor.keyboardOpen = true
+        lookahead.rememberPosition(cursor)
+        scroll.contentOffset.y = 820
+        cursor.keyboardOpen = false
+        lookahead.restorePosition(cursor)
+        XCTAssertEqual(scroll.contentOffset.y, 820, accuracy: 1)
+    }
+
     #if targetEnvironment(simulator)
     @MainActor func testBackgroundSketchPreservesInkAndTransparentMargin() async throws {
         let points: [PKStrokePoint] = (0..<6).map { i in
@@ -635,10 +758,19 @@ final class ComposerTests: XCTestCase {
         let traits = UITraitCollection(userInterfaceStyle: .light)
         for height in [160, 960] {
             let bounds = CGRect(x: 0, y: 0, width: 124, height: height)
+            let canvas = DrawingCanvas(frame: bounds)
+            canvas.drawing = drawing
+            XCTAssertEqual(canvas.exportBounds, bounds)
+            canvas.rememberPaper()
+            canvas.frame.size = CGSize(width: 42, height: 44)
+            canvas.layoutIfNeeded()
+            canvas.contentOffset = CGPoint(x: 10, y: 12)
+            XCTAssertEqual(canvas.contentSize, bounds.size)
+            XCTAssertEqual(canvas.exportBounds, bounds)
             let scale = min(3, 2400 / bounds.height)
             var reference: UIImage?
             traits.performAsCurrent { reference = drawing.image(from: bounds, scale: scale) }
-            let bytes = try await SketchSheet.png(drawing, bounds: bounds, traits: traits)
+            let bytes = try await SketchSheet.png(canvas.drawing, bounds: canvas.exportBounds, traits: traits)
             let saved = try XCTUnwrap(UIImage(data: bytes)?.cgImage)
             let previous = try XCTUnwrap(reference?.cgImage)
             XCTAssertEqual(saved.width, previous.width)
@@ -655,36 +787,32 @@ final class ComposerTests: XCTestCase {
             XCTAssertEqual(result[3], 0)
             XCTAssertEqual(result, try pixels(previous))
         }
+        // A stroke finishing across a resize can extend past the recorded page.
+        let canvas = DrawingCanvas(frame: CGRect(x: 0, y: 0, width: 40, height: 32))
+        canvas.rememberPaper()
+        canvas.drawing = drawing
+        XCTAssertTrue(canvas.exportBounds.contains(drawing.bounds))
     }
 
     // The signal is only decoded offline. Playback uses a separate all-zero recording.
     private func aacFixture(in vault: MediaVault, silent: Bool) throws -> MediaFile {
-        let temp = try vault.temporaryURL(extension: "m4a")
-        defer {
-            if FileManager.default.fileExists(atPath: temp.path) { vault.discardTemporary(temp) }
-        }
-        let rate = 44_100
-        let writer = try AVAudioFile(forWriting: temp, settings: [
-            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate,
-            AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 96_000
-        ])
-        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: writer.processingFormat, frameCapacity: AVAudioFrameCount(rate)))
-        pcm.frameLength = pcm.frameCapacity
-        let samples = try XCTUnwrap(pcm.floatChannelData?[0])
-        for second in 0..<4 {
-            for i in 0..<rate {
-                samples[i] = silent || second == 0 ? 0 : 0.5 * sin(2 * .pi * 440 * Float(i) / Float(rate))
-            }
-            try writer.write(from: pcm)
-        }
-        writer.close()
         var clip = MediaFile(name: "合成.m4a")
-        try vault.commitTemporary(temp, as: clip)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: temp.path))
+        try Sample.writeAAC(clip, to: vault) { writer, rate in
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: writer.processingFormat, frameCapacity: AVAudioFrameCount(rate)))
+            pcm.frameLength = pcm.frameCapacity
+            let samples = try XCTUnwrap(pcm.floatChannelData?[0])
+            for second in 0..<4 {
+                for i in 0..<rate {
+                    samples[i] = silent || second == 0 ? 0 : 0.5 * sin(2 * .pi * 440 * Float(i) / Float(rate))
+                }
+                try writer.write(from: pcm)
+            }
+        }
 
         let reader = try AVAudioFile(forReading: vault.url(for: clip))
         XCTAssertEqual(reader.fileFormat.streamDescription.pointee.mFormatID, kAudioFormatMPEG4AAC)
-        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: reader.processingFormat, frameCapacity: AVAudioFrameCount(rate / 10)))
+        let frames = AVAudioFrameCount(reader.processingFormat.sampleRate / 10)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: reader.processingFormat, frameCapacity: frames))
         var envelope = LevelEnvelope()
         while reader.framePosition < reader.length {
             try reader.read(into: buffer)
@@ -698,6 +826,50 @@ final class ComposerTests: XCTestCase {
         reader.close()
         clip.waveform = envelope.peaks
         return clip
+    }
+
+    func testLocalAACIntegrityPersistsAcrossRelaunchAndProtectsBackupAndOriginalExport() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let recording = try aacFixture(in: store.media, silent: true)
+        var note = Sample.note("录音旁的字")
+        note.blocks.append(DiaryBlock(kind: .audio, assets: [recording]))
+        let day = try await Sample.write(store, [note]).day
+        let url = store.media.url(for: recording)
+        let bytes = try Data(contentsOf: url)
+        let archive = try await store.backup(password: "录音")
+        defer { archive.discard() }
+        let reopened = try JournalStore(folder: root)
+        var replaced = bytes
+        replaced[replaced.count - 1] ^= 1
+        for broken in [Data(bytes.prefix(128)), replaced] {
+            try broken.write(to: url)
+            let check = try await reopened.checkLibrary()
+            XCTAssertEqual(check, LibraryCheck(days: 1, originals: 1, unreadable: 1, firstIssue: day))
+            do {
+                let invalid = try await reopened.backup(password: "录音")
+                invalid.discard()
+                XCTFail("不能把已损坏的原件写进新备份")
+            } catch let error as BackupSourceIssue { XCTAssertEqual(error, .original(day)) }
+            do {
+                let invalid = try await reopened.export(.originals, days: [day])
+                invalid.discard()
+                XCTFail("原件导出也要核对已有摘要")
+            } catch JournalFailure.invalid {}
+            let kept = try await reopened.restore(archive.file, password: "录音", repairOnly: true)
+            XCTAssertEqual(kept.repaired, 0)
+            XCTAssertEqual(try Data(contentsOf: url), broken)
+        }
+        let text = try await reopened.export(.text, days: [day])
+        defer { text.discard() }
+        XCTAssertTrue(try String(contentsOf: text.file, encoding: .utf8).contains("录音旁的字"))
+        try FileManager.default.removeItem(at: url)
+        let restored = try await reopened.restore(archive.file, password: "录音", repairOnly: true)
+        XCTAssertEqual(restored.repaired, 1)
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        let sound = try AVAudioFile(forReading: url)
+        XCTAssertEqual(Double(sound.length) / sound.fileFormat.sampleRate, recording.duration, accuracy: 0.1)
     }
 
     func testUnfinishedContainerDoesNotTrapWritingOrBlockMaintenance() async throws {
@@ -720,8 +892,10 @@ final class ComposerTests: XCTestCase {
             text.blocks.append(DiaryBlock(kind: .photo, assets: [photo]))
             try writer.media.save(Data([1, 2, 3]), as: photo)
             try await Sample.write(writer, [text])
-            let broken = try RecordingDraft(store: writer, day: day)
-            try fragment.write(to: broken.input)
+            do {
+                let broken = try RecordingDraft(store: writer, day: day)
+                try fragment.write(to: broken.input)
+            }
             if locked { await writer.retireWriting() }
             let notice = try await main.receiveWriting()
             XCTAssertEqual(notice, JournalStore.interruptedNotice)
@@ -731,7 +905,7 @@ final class ComposerTests: XCTestCase {
             XCTAssertEqual(saved?.passages, [text])
             XCTAssertEqual(try main.media.load(photo), Data([1, 2, 3]))
             let orphan = MediaFile(name: "删除.png")
-            try main.media.save(Data([3, 4]), as: orphan)
+            try MediaVault(directory: main.media.directory, session: main.media.session).save(Data([3, 4]), as: orphan)
             try await main.pruneMedia()
             XCTAssertTrue(try main.media.isMissing(orphan.fileName))
             let file = try XCTUnwrap(main.media.storedFiles().first { $0.lastPathComponent.hasPrefix("Interrupted-") })
@@ -785,6 +959,115 @@ final class ComposerTests: XCTestCase {
         XCTAssertTrue(clip.waveform.prefix(6).allSatisfy { $0 < 0.02 })
         XCTAssertGreaterThan(try XCTUnwrap(clip.waveform.dropFirst(15).max()), 0.85)
     }
+
+    #if DEBUG
+    @MainActor func testPendingPlaybackYieldsToStopAnotherWindowAndRelock() async throws {
+        let vault = MediaVault(directory: Sample.root())
+        defer { try? FileManager.default.removeItem(at: vault.directory) }
+        let clip = try aacFixture(in: vault, silent: true)
+        let left = DiaryPlayback(), right = DiaryPlayback()
+        left.decodeOnly = true
+        right.decodeOnly = true
+        defer { left.stop(); right.stop() }
+
+        // These taps all arrive before the pending opens run on the main actor.
+        let cancelled = try XCTUnwrap(left.request(clip, in: vault, fraction: 0))
+        XCTAssertTrue(left.canPause)
+        XCTAssertNil(left.request(clip, in: vault, fraction: 0))
+        XCTAssertTrue(cancelled.isCancelled)
+        let first = try XCTUnwrap(left.request(clip, in: vault, fraction: 0.2))
+        let last = try XCTUnwrap(right.request(clip, in: vault, fraction: 0.3))
+        XCTAssertTrue(first.isCancelled)
+        XCTAssertNil(left.fileID)
+        right.seek(to: 0.6)
+        left.stop()
+        await cancelled.value
+        await first.value
+        await last.value
+        XCTAssertEqual(right.fileID, clip.id)
+        XCTAssertEqual(right.progress, 0.6, accuracy: 0.001)
+        XCTAssertNil(right.currentEngine)
+
+        let expired = try XCTUnwrap(vault.session.openID)
+        let stale = try XCTUnwrap(right.request(clip, in: vault, fraction: 0.6))
+        vault.session.lock()
+        vault.session.activate(nil)
+        await stale.value
+        XCTAssertNil(right.fileID)
+        XCTAssertNil(right.failedFileID)
+        XCTAssertNil(left.failedFileID)
+
+        // A late permission result cannot stop a newer playback request.
+        let preparing = try XCTUnwrap(left.request(clip, in: vault, fraction: 0))
+        XCTAssertNil(DiaryPlayback.Recording(in: vault, access: expired))
+        XCTAssertFalse(preparing.isCancelled)
+        let access = try XCTUnwrap(vault.session.openID)
+        let recording = try XCTUnwrap(DiaryPlayback.Recording(in: vault, access: access))
+        XCTAssertTrue(preparing.isCancelled)
+        await preparing.value
+        XCTAssertNil(left.fileID)
+        XCTAssertNil(right.request(clip, in: vault, fraction: 0))
+        XCTAssertNil(right.fileID)
+        XCTAssertNil(right.failedFileID)
+        XCTAssertTrue(recording.end())
+        let resumed = try XCTUnwrap(right.request(clip, in: vault, fraction: 0))
+        await resumed.value
+        left.stop()
+        XCTAssertEqual(right.fileID, clip.id)
+
+        // A late pause from the first recording cannot release its successor.
+        var next = DiaryPlayback.Recording(in: vault, access: access)
+        XCTAssertNil(right.fileID)
+        XCTAssertNil(right.currentEngine)
+        XCTAssertFalse(recording.end())
+        XCTAssertNil(left.request(clip, in: vault, fraction: 0))
+        XCTAssertNotNil(next)
+
+        // The global selection must not retain a disappeared sheet's claim.
+        next = nil
+        let after = try XCTUnwrap(left.request(clip, in: vault, fraction: 0))
+        DiaryPlayback.stopCurrent()
+        XCTAssertTrue(after.isCancelled)
+        await after.value
+        XCTAssertNil(left.fileID)
+    }
+
+    @MainActor func testHiddenPlaybackReleasesBuffersOnLockOrRemovalFromPaper() async throws {
+        let root = Sample.root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = MediaVault(directory: root.appending(path: "Fixture"))
+        let clip = try aacFixture(in: fixture, silent: true)
+        let vault = MediaVault(directory: root.appending(path: "Journal"), session: VaultSession(SymmetricKey(size: .bits256)))
+        try vault.save(fixture.load(clip), as: clip)
+        let deck = DiaryPlayback()
+        deck.decodeOnly = true
+        defer { deck.stop() }
+        let text = Sample.note("仍在本页")
+        let audio = Passage(blocks: [DiaryBlock(kind: .audio, assets: [clip])])
+        let pending = try XCTUnwrap(deck.request(clip, in: vault, fraction: 0))
+        deck.pageAction([text], in: vault, hidden: false, phase: .active, covered: false).apply(to: deck)
+        XCTAssertTrue(pending.isCancelled)
+        await pending.value
+        XCTAssertNil(deck.fileID)
+
+        for covered in [true, false] {
+            let opening = try XCTUnwrap(deck.request(clip, in: vault, fraction: 0.25))
+            await opening.value
+            let hidden = deck.pageAction([text, audio], in: vault, hidden: true, phase: .active, covered: false)
+            XCTAssertEqual(hidden, .pause)
+            hidden.apply(to: deck)
+            XCTAssertGreaterThan(deck.cachedBufferBytes, 0)
+            let changed = deck.pageAction(covered ? [text, audio] : [text], in: vault, hidden: true,
+                                          phase: .active, covered: covered)
+            XCTAssertEqual(changed, .stop)
+            changed.apply(to: deck)
+            XCTAssertNil(deck.fileID)
+            XCTAssertNil(deck.currentEngine)
+            XCTAssertNil(deck.failedFileID)
+            XCTAssertEqual(deck.cachedBufferBytes, 0)
+        }
+    }
+    #endif
 
     @MainActor func testPlaybackInterruptionRouteLossAndEngineReplacement() async throws {
         try XCTSkipIf(AVAudioSession.sharedInstance().isOtherAudioPlaying, "避免打断其他音频。")
@@ -1126,6 +1409,16 @@ final class ComposerTests: XCTestCase {
             let paragraph = page.attribute(.paragraphStyle, at: index, effectiveRange: nil) as? NSParagraphStyle
             XCTAssertEqual(paragraph?.firstLineHeadIndent, InkParagraph.body.size * 2)
         }
+        if SkyPlatform.largeScreen {
+            // The margin palette stays usable with a candidate underlined.
+            view.setMarkedText("明", selectedRange: NSRange(location: 1, length: 0))
+            XCTAssertNotNil(view.markedTextRange)
+            delegate.apply(.bold)
+            XCTAssertNil(view.markedTextRange)
+            XCTAssertEqual(saved.last?.text, expected + "明")
+            XCTAssertTrue(saved.last?.styles?.last?.bold == true)
+            XCTAssertEqual(view.selectedRange, NSRange(location: (expected as NSString).length + 1, length: 0))
+        }
     }
 
     @MainActor func testOnlyCurrentEditorGetsTheNextFrameFocus() async throws {
@@ -1380,7 +1673,10 @@ final class ComposerTests: XCTestCase {
         XCTAssertTrue(presentation.tile?.image === prepared.image)
         try await presentation.prepare(in: vault, size: zoomView.bounds.size, scale: 3, zoom: 5, rect: area)
         NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
-        defer { DiaryImages.setConstrained(false) }
+        defer {
+            ResourceLimits.shared.refresh(memoryPressure: false)
+            DiaryImages.setConstrained(false)
+        }
         XCTAssertTrue(presentation.image === low)
         XCTAssertTrue(presentation.tile?.image === prepared.image)
         presentation.clear()
@@ -1549,6 +1845,7 @@ final class ComposerTests: XCTestCase {
     @MainActor func testColdPhotoHandoffCanFailBeRetargetedAndResize() async throws {
         let root = Sample.root()
         defer {
+            ResourceLimits.shared.refresh(memoryPressure: false)
             DiaryImages.setConstrained(false)
             DiaryImages.purgeAll()
             try? FileManager.default.removeItem(at: root)
@@ -1653,21 +1950,89 @@ final class ComposerTests: XCTestCase {
         try await leaveWhilePreparing(yesterday, expecting: "换日前刚写下的文字") { try await book.switchTo(day) }
         XCTAssertEqual(book.session?.id, previous)
         let duringSwitch: @Sendable (MediaFile) async throws -> Void = { _ in
-            await MainActor.run {
+            let changed = await MainActor.run {
                 XCTAssertEqual(book.session?.id, previous)
                 XCTAssertEqual(book.page?.day, yesterday)
+                guard book.displayScale == 2 else { return false }
+                book.updateViewport(size: book.availableSize, scale: 3)
+                return true
             }
+            if changed { throw JournalFailure.unavailableMedia }
         }
-        try await DiaryImages.$beforeDecode.withValue(duringSwitch) { try await book.switchTo(day) }
+        try await DraftProgress.$didCommit.withValue({
+            book.updateViewport(size: CGSize(width: 375, height: 640), scale: 3)
+        }) {
+            try await DiaryImages.$beforeDecode.withValue(duringSwitch) { try await book.switchTo(day) }
+        }
         XCTAssertEqual(book.session?.day, day)
-        let editorTargets = DiaryComposer.mediaTargets(in: book.visible, width: 320, viewportHeight: 640,
-                                                      scale: 2, editing: true)
+        let editorTargets = DiaryComposer.mediaTargets(in: book.visible, width: 375, viewportHeight: 640,
+                                                       scale: 3, editing: true)
         let editorPixels = try XCTUnwrap(editorTargets.first?.pixels)
         let editorImage = try XCTUnwrap(book.firstScreen?.image(file, in: store.media, pixels: editorPixels))
         XCTAssertEqual(editorImage.width, editorPixels, accuracy: 1)
         let saved = try await store.entry(yesterday)
         XCTAssertEqual(saved?.passages.first?.blocks.first?.text, "换日前刚写下的文字")
         try await book.finish()
+    }
+
+    @MainActor func testCommittedPageRefitsWithoutReopeningTheSavedDraft() async throws {
+        let root = Sample.root()
+        defer { DiaryImages.purgeAll(); try? FileManager.default.removeItem(at: root) }
+        let store = try JournalStore(folder: root)
+        let book = Notebook(store: store, locate: false)
+        book.pausePredictions(true)
+        let today = WritingWindow().today, yesterday = WritingWindow().yesterday
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 720, height: 480)).pngData { _ in }
+        let file = try await DiaryImages.store(png, in: store.media)
+        let intro = (1...5).map { DiaryBlock(text: "第 \($0) 行") }
+        let note = Passage(beganAt: .now, blocks: intro + [DiaryBlock(kind: .photo, assets: [file])])
+        let full = CGSize(width: 390, height: 850)
+        book.updateViewport(size: CGSize(width: 390, height: 180), scale: 2)
+        try await book.start(today)
+        book.replace([note])
+        // Before the keyboard retreats the reading preview has no visible image.
+        try await DraftProgress.$didCommit.withValue({ book.updateViewport(size: full, scale: 2) }) {
+            try await book.finish()
+        }
+        let row = try XCTUnwrap(DiaryComposer.mediaTargets(in: book.visible, width: full.width,
+                                                            viewportHeight: full.height, scale: 2).first)
+        XCTAssertNotNil(book.firstScreen?.image(file, in: store.media, pixels: row.pixels))
+
+        try await book.start(yesterday)
+        book.replace([Sample.note("换日前", at: .now)])
+        do {
+            try await DraftProgress.$didCommit.withValue({
+                store.media.session.lock()
+                store.media.session.activate(nil)
+            }) { try await book.switchTo(today) }
+            XCTFail("旧授权不能打开目标日")
+        } catch is CancellationError {}
+        let abandoned = await store.session
+        XCTAssertNil(abandoned)
+        XCTAssertNil(book.session)
+        XCTAssertNil(book.firstScreen)
+        let previous = try await store.entry(yesterday)
+        XCTAssertEqual(previous?.passages.first?.plainText, "换日前")
+
+        try await book.start(today)
+        var edited = book.passages
+        edited[0].blocks[0].text = "封存前"
+        book.replace(edited)
+        try await DraftProgress.$didCommit.withValue({ book.updateViewport(size: full, scale: 3) }) {
+            try await DiaryImages.$beforeDecode.withValue({ _ in
+                guard await book.displayScale == 3 else { return }
+                await book.flush()
+                throw JournalFailure.unavailableMedia
+            }) { try await book.finish(sealing: true) }
+        }
+        XCTAssertFalse(book.writing)
+        XCTAssertEqual(book.sealCount, 1)
+        XCTAssertNil(book.notice)
+        XCTAssertNil(book.firstScreen)
+        let saved = try await store.entry(today)
+        XCTAssertNotNil(saved?.sealedAt)
+        XCTAssertEqual(saved?.passages.first?.blocks.first?.text, "封存前")
+        XCTAssertEqual(book.page, saved)
     }
 
     @MainActor func testLargePortraitsSurviveFirstFrameUnderMemoryPressure() async throws {
@@ -1701,6 +2066,12 @@ final class ComposerTests: XCTestCase {
         let visible = DiaryComposer.mediaTargets(in: book.visible, width: 440, viewportHeight: 850,
                                                   scale: 3, yRange: 0...850)
         XCTAssertEqual(visible.count, 2)
+        XCTAssertLessThanOrEqual(DiaryImages.cachedBytes, 12 << 20)
+        // Smaller iPad picture rows can both fit in the LRU. A full-size
+        // preview from another page forces eviction on both platforms.
+        let next = try XCTUnwrap(passages.last?.blocks.first?.assets.first)
+        DiaryImages.trim(keeping: [next.id])
+        _ = try await DiaryImages.load(next, in: store.media, pixels: 1650)
         XCTAssertLessThanOrEqual(DiaryImages.cachedBytes, 12 << 20)
         // At least one portrait has left the LRU. Both must still be ready
         // before the first geometry callback, even after the cache is trimmed.
@@ -1878,7 +2249,10 @@ final class ComposerTests: XCTestCase {
     @MainActor func testEncryptedLongAudioStreamingSeekPauseAndTamperStop() async throws {
         try XCTSkipIf(AVAudioSession.sharedInstance().isOtherAudioPlaying, "避免打断其他音频。")
         let originalBudget = DiaryImages.constrained
-        defer { DiaryImages.setConstrained(originalBudget) }
+        defer {
+            ResourceLimits.shared.refresh(memoryPressure: false)
+            DiaryImages.setConstrained(originalBudget)
+        }
         let root = Sample.root()
         defer { try? FileManager.default.removeItem(at: root) }
         let session = VaultSession(SymmetricKey(size: .bits256))
@@ -1895,9 +2269,8 @@ final class ComposerTests: XCTestCase {
         XCTAssertLessThanOrEqual(deck.cachedBufferBytes, 3 * FileFrames.chunk)
         let observer = Task { await deck.followPlayback() }
         defer { observer.cancel() }
-        // Verify no plaintext playback copy exists in scratch directory.
-        let scratchFiles = (try? FileManager.default.contentsOfDirectory(atPath: MediaVault.scratch.path)) ?? []
-        XCTAssertFalse(scratchFiles.contains(clip.fileName))
+        let legacyCopy = URL.temporaryDirectory.appending(path: "DiaryAudio").appending(path: clip.fileName)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyCopy.path))
 
         // Cross-chunk seek to 78% and verify playback advances past 78%.
         for point in [0.32, 0.87, 0.06, 0.78] { deck.seek(to: point) }

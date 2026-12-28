@@ -1,6 +1,7 @@
 import Accelerate
 import Metal
-import UIKit
+import Foundation
+import QuartzCore
 
 /// Each crease mask uses coordinates relative to its cloud.
 struct CloudOpening {
@@ -54,11 +55,11 @@ struct CloudOpening {
     }
 }
 
-/// One shared atlas per sky. Each crease carries its own narrow and wide bloom.
+/// The phone study has a matching atlas. A wide sky carries its own edges.
 final class CloudLight: @unchecked Sendable {
     struct Opening {
         var center: SIMD4<Float>     // normalised screen position, tile, fade
-        var contour: SIMD4<Float>    // tangent, gradient centre, slow breathing
+        var contour: SIMD4<Float>    // phone tangent or wide fold offset, light drift, breathing
         var color: SIMD4<Float>      // first-line colour, touch
         var rim: SIMD4<Float>        // rim colour
         var scale: SIMD2<Float>      // signed world-to-material scales
@@ -68,14 +69,13 @@ final class CloudLight: @unchecked Sendable {
     private let queue: MTLCommandQueue
     private static let program = SkyProgram<MTLRenderPipelineState>()
     private let pipeline: MTLRenderPipelineState
-    private let openings: MTLTexture
+    private let openings: MTLTexture?
 
-    var cost: Int { openings.skyBytes }
+    var cost: Int { openings?.skyBytes ?? 0 }
 
-    init?() {
-        guard let gpu = MTLCreateSystemDefaultDevice(), let commands = gpu.makeCommandQueue(),
-              let masks = Daylight.image("CloudOpenings.jpg"), let pixels = Daylight.decode(masks),
-              let data = pixels.data, Self.spreadLight(pixels) else { return nil }
+    private static func atlas(on gpu: MTLDevice) -> MTLTexture? {
+        guard let masks = Daylight.image("CloudOpenings.jpg"), let pixels = Daylight.decode(masks),
+              let data = pixels.data, spreadLight(pixels) else { return nil }
         let atlas = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: pixels.width,
                                                             height: pixels.height, mipmapped: false)
         atlas.usage = .shaderRead
@@ -83,9 +83,19 @@ final class CloudLight: @unchecked Sendable {
         guard let texture = gpu.makeTexture(descriptor: atlas) else { return nil }
         texture.replace(region: MTLRegionMake2D(0, 0, pixels.width, pixels.height), mipmapLevel: 0,
                         withBytes: data, bytesPerRow: pixels.bytesPerRow)
+        return texture
+    }
+
+    init?(largeScreen: Bool) {
+        guard let gpu = MTLCreateSystemDefaultDevice(), let commands = gpu.makeCommandQueue() else { return nil }
+        if largeScreen {
+            openings = nil
+        } else {
+            guard let masks = Self.atlas(on: gpu) else { return nil }
+            openings = masks
+        }
         device = gpu
         queue = commands
-        openings = texture
         do {
             pipeline = try Self.program.load(on: gpu) {
                 let library = try gpu.makeLibrary(source: Self.source, options: nil)
@@ -137,19 +147,29 @@ final class CloudLight: @unchecked Sendable {
         let drift = 0.5 + 0.5 * cos(0.64 * t + seam.phase) * (1 - power)
         // During a pinch the day is still travelling to the crease. Its glow
         // must travel with it, including when the gesture reverses.
-        let fade = frame.projected(spot.index, theme: .cloudDream).fade
+        let projected = frame.projected(spot.index, theme: .cloudDream)
+        let contour: SIMD2<Float>
+        if frame.projection.expanded {
+            let canvas = frame.projection.canvas
+            contour = SIMD2(Float((projected.spot.center.x - spot.center.x) / (canvas.width * frame.scale)),
+                            Float((projected.spot.center.y - spot.center.y) / (canvas.height * frame.scale)))
+        } else {
+            contour = SIMD2(Float(cos(seam.angle)), Float(sin(seam.angle)))
+        }
         return Opening(center: SIMD4(Float(spot.center.x / frame.width), Float(spot.center.y / frame.height),
-                                     Float(slot), Float(fade)),
-                       contour: SIMD4(Float(cos(seam.angle)), Float(sin(seam.angle)), Float(travel), Float(drift)),
+                                     Float(slot), Float(projected.fade)),
+                       contour: SIMD4(contour.x, contour.y, Float(travel), Float(drift)),
                        color: SIMD4(tint / 255, Float(power)), rim: SIMD4(rim / 255, 0),
                        scale: SIMD2(Float(bank.sx), Float(bank.sy)))
     }
 
     func draw(_ frame: SkyFrame, field: SkyTexture, lights: [Opening], into output: MTLTexture) -> MTLCommandBuffer? {
-        let center = frame.point(0.5, 0.5)
+        let center = frame.worldPoint(0.5, 0.5)
         guard let sky = field.gpu?.texture else { return nil }
         let offset = frame.worldScroll.truncatingRemainder(dividingBy: DaylightMap.period)
-        var window = SIMD4(Float(1 / SkyArt.coverage), Float(1 / field.length), Float(field.start + frame.worldScroll), 0)
+        var window = SIMD4(Float(1 / SkyArt.coverage), Float(1 / field.length), Float(field.start + frame.worldScroll),
+                           openings == nil ? Float(SkyCanvas.wideAspect) : 0)
+        var basis = frame.projection.inverse
         var camera = SIMD4(Float(center.x / frame.width), Float(center.y / frame.height),
                            Float(frame.scale), Float(offset))
         let pass = MTLRenderPassDescriptor()
@@ -161,10 +181,11 @@ final class CloudLight: @unchecked Sendable {
         var count = UInt32(lights.count)
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(sky, index: 0)
-        encoder.setFragmentTexture(openings, index: 1)
+        encoder.setFragmentTexture(openings ?? sky, index: 1)
         encoder.setFragmentBytes(&camera, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
         encoder.setFragmentBytes(&count, length: MemoryLayout<UInt32>.stride, index: 1)
         encoder.setFragmentBytes(&window, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+        encoder.setFragmentBytes(&basis, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
         if lights.isEmpty {
             var empty = Opening(center: .zero, contour: .zero, color: .zero, rim: .zero, scale: .zero)
             encoder.setFragmentBytes(&empty, length: MemoryLayout<Opening>.stride, index: 2)
@@ -196,8 +217,7 @@ final class CloudSurface {
             layer.isHidden = true
             return frame.home == 0
         }
-        let width = min(frame.constrained ? 576 : 864, ceil(frame.width * 2))
-        let size = CGSize(width: width, height: ceil(width * frame.height / frame.width))
+        let size = frame.surfaceSize(phoneWidth: 864)
         if layer.drawableSize != size { layer.drawableSize = size }
         layer.frame = CGRect(origin: .zero, size: frame.size)
         layer.opacity = Float(frame.home * (1 - frame.lift * 0.86))
@@ -242,12 +262,34 @@ private extension CloudLight {
         return .08f*saturate((1-r)/.3f);
     }
 
+    // A thin rim, transmitted light and distant mist all follow one fold.
+    // A hold carries more light into the mist without widening the rim.
+    float3 lightFold(float3 color, float4 cloud, float along, Opening l) {
+        float q = l.color.w;
+        float x = (along-.035f*l.contour.z)/(.062f+.011f*q);
+        float w = l.center.w*(.86f+.14f*l.contour.w)*exp(-x*x)*(1.f-smoothstep(.105f,.16f,abs(along)));
+        float z = 1.f-cloud.a;
+        float3 spread = exp(-z*z*float3(349.f,28.f,4.7f))*smoothstep(0.f,.31f,cloud.a);
+        float edge = spread.x, air = spread.y, mist = spread.z;
+        float high = smoothstep(.76f,.97f,cloud.g);
+        float3 tint = mix(l.color.rgb,l.rim.rgb,.55f-.38f*high);
+        float3 pearl = mix(l.rim.rgb,float3(1),.39f);
+        float wash = (.44f+.09f*high+.065f*q)*air+(.18f+.10f*q)*mist;
+        float gain = w*(1.81f*edge+(.46f+.37f*q)*air+(.06f+.29f*q)*mist);
+        color = mix(mix(color,tint,w*wash),pearl,1.f-exp(-gain));
+        return color+w*(.018f+.015f*q)*(.63f*air+.41f*mist)*l.rim.rgb;
+    }
+
     fragment float4 illuminate(Pixel frag [[stage_in]], constant float4 &camera [[buffer(0)]],
                                constant uint &count [[buffer(1)]], constant Opening *lights [[buffer(2)]],
+                               constant float4 &basis [[buffer(4)]],
                                constant float4 &window [[buffer(3)]], texture2d<float> field [[texture(0)]], texture2d<float> seams [[texture(1)]]) {
         const float period = 2.555f, H = 13.f/6.f;
-        float2 uv = (frag.uv-camera.xy)/camera.z+.5f;
-        float3 color = field.sample(sheet,float2(.5+(uv.x-.5)*window.x,(uv.y-window.z)*window.y)).rgb;
+        float2 pixel = (frag.uv-camera.xy)/camera.z;
+        float2 uv = float2(dot(pixel,basis.xy), dot(pixel,basis.zw))+.5f;
+        float2 tex = float2(.5+(uv.x-.5)*window.x,(uv.y-window.z)*window.y);
+        float4 cloud = field.sample(sheet,tex);
+        float3 color = cloud.rgb;
 
         // The same moving curtain of cool sky, cream and peach as the canvas.
         float phase = .68f-6.2831853f*camera.w/period;
@@ -264,7 +306,19 @@ private extension CloudLight {
 
         for (uint i=0; i<count; ++i) {
             Opening l = lights[i];
-            float2 d = (frag.uv-l.center.xy)*l.scale*float2(1,H)/(.434f*camera.z);
+            float2 delta = frag.uv-l.center.xy;
+            float2 local = float2(dot(delta,basis.xy),dot(delta,basis.zw));
+            if (window.w>0) {
+                float2 offset = local*float2(1,window.w)/camera.z;
+                if (abs(offset.x)>.16f || abs(offset.y)>.085f) continue;
+                // During a pinch, carry this day's own fold to its moving date.
+                float4 fold = cloud;
+                if (any(l.contour.xy!=0.f))
+                    fold = field.sample(sheet,tex+l.contour.xy*window.xy,level(0.f));
+                color = lightFold(color,fold,offset.x,l);
+                continue;
+            }
+            float2 d = local*l.scale*float2(1,H)/(.434f*camera.z);
             if (dot(d,d)>.25f) continue;
             uint id = uint(l.center.z);
             float2 cell = float2(id%7,id/7);

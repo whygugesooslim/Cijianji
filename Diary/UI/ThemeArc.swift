@@ -1,27 +1,5 @@
 import SwiftUI
 
-/// One position per scene. Both river finishes occupy the same position.
-enum ThemeArc {
-    static let themes: [SkyTheme] = [.whiteNebula, .mist, .nebula, .fragments, .galaxy, .cloudDream]
-
-    static func index(_ theme: SkyTheme) -> Int {
-        themes.firstIndex(of: theme.isRiver ? .mist : theme) ?? 0
-    }
-
-    static func slot(_ n: Int) -> Int {
-        (n % themes.count + themes.count) % themes.count
-    }
-
-    static func delta(_ d: CGFloat) -> CGFloat {
-        let count = CGFloat(themes.count)
-        return d - count * floor((d + count / 2) / count)
-    }
-
-    static func destination(_ position: CGFloat, inertia: CGFloat) -> CGFloat {
-        (position + min(0.39, max(-0.39, inertia))).rounded()
-    }
-}
-
 // Blend in position space, including across the 5 ↔ 0 seam. The motion
 // curve is already eased. Only round the ends of each interval so the
 // colours travel with the cards through the middle of a slow drag.
@@ -54,27 +32,38 @@ struct SceneMix {
 }
 
 struct SceneArt {
-    private static let keys = ["Starlight", "Water", "Nebula", "Fragments", "Galaxy", "Cloud", "Crystal"]
     private let still: URL?
     let cut: UIImage
     let movie: URL?
     init(_ id: Int) {
-        let name = "Arc" + Self.keys[id]
+        let name = "Arc" + ThemeArc.keys[id]
         still = Bundle.main.url(forResource: name, withExtension: "jpg")
         let tile = Bundle.main.url(forResource: name + "Tile", withExtension: "jpg")
         cut = Self.decode(tile)
         movie = Bundle.main.url(forResource: name, withExtension: "mp4")
     }
-    static let all = keys.indices.map(SceneArt.init)
+    static let all = ThemeArc.keys.indices.map(SceneArt.init)
     private static func decode(_ url: URL?) -> UIImage {
         guard let url, let image = UIImage(contentsOfFile: url.path) else { return UIImage() }
         return image.preparingForDisplay() ?? image
     }
+    struct FirstLight: Sendable {
+        let seed: UInt64
+        let center, scroll: CGFloat
+        var offset: CGFloat { scroll - center }
+    }
+
     // A JPEG already in ImageIO cannot be interrupted. Queue only one decode
     // at a time, checking for a superseded target before allocating its pixels.
     static let decoder = Decoder()
     actor Decoder {
-        func portrait(_ index: Int) -> UIImage? {
+        func portrait(_ index: Int, firstLight: FirstLight?) -> UIImage? {
+            if index == 0, let firstLight {
+                guard !Task.isCancelled,
+                      let field = SkyTexture.window(.whiteNebula, seed: firstLight.seed, at: firstLight.center,
+                                                    replacing: nil, progress: nil) else { return nil }
+                return UIImage(cgImage: field.image)
+            }
             guard !Task.isCancelled, let url = SceneArt.all[index].still,
                   let image = UIImage(contentsOfFile: url.path), !Task.isCancelled else { return nil }
             let prepared = image.preparingForDisplay() ?? image
@@ -110,6 +99,7 @@ struct SceneArt {
 /// complete composition together, including title, status bar and glass.
 @MainActor @Observable
 final class ScenePortraits {
+    var painted: SkyTheme?
     struct Frame {
         let position: CGFloat
         let crystal: Bool
@@ -118,16 +108,30 @@ final class ScenePortraits {
     }
 
     private(set) var images: [Int: UIImage] = [:]
+    let firstLight: SceneArt.FirstLight?
     @ObservationIgnored private var last: Frame?
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var pending: (index: Int, task: Task<UIImage?, Never>)?
+
+    init(sky: SkyArt? = nil, at position: CGFloat = 0, timeline: SkyTimeline? = nil) {
+        painted = sky?.theme
+        guard let sky, sky.theme == .whiteNebula else { firstLight = nil; return }
+        let field = sky.field
+        let scroll = field.bounded(position - (timeline?.fieldOrigin ?? 0))
+        firstLight = SceneArt.FirstLight(seed: sky.seed, center: field.center, scroll: scroll)
+        // On iPad the actual sky remains on screen. Keep only its world
+        // position so a distant theme can release this entire texture.
+        if !sky.largeScreen { images[0] = UIImage(cgImage: field.image) }
+    }
 
     // A fast tap or an arc crossing can change the window before its first
     // portrait finishes. Hand that exact decode to the next request.
     private func load(_ index: Int) async -> UIImage? {
         if let pending, pending.index == index { return await pending.task.value }
         pending?.task.cancel()
-        let task = Task { await SceneArt.decoder.portrait(index) }
+        let task = Task { () -> UIImage? in
+            return await SceneArt.decoder.portrait(index, firstLight: firstLight)
+        }
         pending = (index, task)
         let image = await task.value
         if pending?.task == task { pending = nil }

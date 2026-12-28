@@ -1,3 +1,4 @@
+import DiaryDomain
 import Foundation
 import Observation
 
@@ -32,13 +33,21 @@ final class SkyHistory {
     }
 
     func visit(_ day: Day) {
-        guard day != visited, let store, let access, store.media.session.openID == access else { return }
+        // A window may still be turning pages for a previous local date.
+        guard day != visited, day == Day(.now), let store, let access, store.media.session.openID == access else { return }
         visited = day
-        Task { try? await store.remember(visit: day, access: access) }
+        Task {
+            guard day == Day(.now) else { return }
+            try? await store.remember(visit: day, access: access)
+        }
     }
 
     func retain(in days: [Day], pastYears: [Day], today: Day) {
         if !lights.isEmpty { lights.formIntersection(days) }
-        if visited != today || pastYears.isEmpty { visited = nil }
+        guard let visited else { return }
+        let current = Day(.now)
+        if visited != current || (today == current ? pastYears : current.pastYears(in: days)).isEmpty {
+            self.visited = nil
+        }
     }
 }

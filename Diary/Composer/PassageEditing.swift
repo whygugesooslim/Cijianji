@@ -1,3 +1,4 @@
+import DiaryDomain
 import Foundation
 
 struct InsertionPoint {

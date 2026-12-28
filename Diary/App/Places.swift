@@ -8,15 +8,31 @@ final class Places: NSObject, CLLocationManagerDelegate {
     private var requests: [UUID: (String) -> Void] = [:]
     private var last: CLLocation?
     private var lookups: [UUID: (request: MKReverseGeocodingRequest, recipients: [(String) -> Void])] = [:]
-    private struct NearbyRequest {
+    // UIKit may release a window from a run-loop callback outside a Swift
+    // task. The request owns its waiter and needs no actor hop to finish it.
+    private final class NearbyRequest {
         let id: UUID
-        let waiter: CheckedContinuation<[NearbyPlace]?, Never>
+        private var waiter: CheckedContinuation<[NearbyPlace]?, Never>?
         let timeout: Task<Void, Never>
         var search: MKLocalSearch?
+
+        init(id: UUID, waiter: CheckedContinuation<[NearbyPlace]?, Never>, timeout: Task<Void, Never>) {
+            self.id = id
+            self.waiter = waiter
+            self.timeout = timeout
+        }
+
+        func finish(_ places: [NearbyPlace]?) {
+            guard let waiter else { return }
+            self.waiter = nil
+            timeout.cancel()
+            if places == nil { search?.cancel() }
+            waiter.resume(returning: places)
+        }
+
+        deinit { finish(nil) }
     }
     private var nearbyRequest: NearbyRequest?
-
-    isolated deinit { cancelNearby() }
 
     override init() {
         super.init()
@@ -30,28 +46,33 @@ final class Places: NSObject, CLLocationManagerDelegate {
         }
     }
 
+    private var authorized: Bool {
+        #if os(macOS)
+        manager.authorizationStatus == .authorizedAlways
+        #else
+        manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse
+        #endif
+    }
+
     func capture(for id: UUID, completion: @escaping (String) -> Void) {
-        switch manager.authorizationStatus {
-        case .authorizedAlways, .authorizedWhenInUse:
+        if authorized {
             requests[id] = completion
             manager.requestLocation()
-        case .notDetermined:
+        } else if manager.authorizationStatus == .notDetermined {
             requests[id] = completion
             manager.requestWhenInUseAuthorization()
-        default: break
         }
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            switch self.manager.authorizationStatus {
-            case .authorizedAlways, .authorizedWhenInUse:
+            if authorized {
                 if !requests.isEmpty || (nearbyRequest != nil && nearbyRequest?.search == nil) {
                     self.manager.requestLocation()
                 }
-            case .restricted, .denied: forget()
-            default: break
+            } else if self.manager.authorizationStatus != .notDetermined {
+                forget()
             }
         }
     }
@@ -87,8 +108,7 @@ final class Places: NSObject, CLLocationManagerDelegate {
     // Cancellation is distinct from an empty result, so leaving the page never shows an error.
     func nearby() async -> [NearbyPlace]? {
         guard !Task.isCancelled else { return nil }
-        guard manager.authorizationStatus == .authorizedWhenInUse ||
-                          manager.authorizationStatus == .authorizedAlways else { return [] }
+        guard authorized else { return [] }
         cancelNearby()
         let id = UUID()
         return await withTaskCancellationHandler {
@@ -131,13 +151,9 @@ final class Places: NSObject, CLLocationManagerDelegate {
     private func finishNearby(_ places: [NearbyPlace]?) {
         guard let pending = nearbyRequest else { return }
         nearbyRequest = nil
-        pending.timeout.cancel()
-        if places == nil {
-            pending.search?.cancel()
-            // A first-stroke city request may still need the same one-shot fix.
-            if pending.search == nil && requests.isEmpty { manager.stopUpdatingLocation() }
-        }
-        pending.waiter.resume(returning: places)
+        // A first-stroke city request may still need the same one-shot fix.
+        if places == nil && pending.search == nil && requests.isEmpty { manager.stopUpdatingLocation() }
+        pending.finish(places)
     }
 
     func cancelNearby() { finishNearby(nil) }

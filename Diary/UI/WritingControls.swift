@@ -13,37 +13,6 @@ struct PaperTapStyle: PrimitiveButtonStyle {
     }
 }
 
-struct WritingGlass<S: InsettableShape>: ViewModifier {
-    let shape: S
-    var active = false
-    @Environment(\.accessibilityReduceTransparency) private var opaque
-    @Environment(\.colorScheme) private var scheme
-
-    func body(content: Content) -> some View {
-        let light = scheme == .light
-        let glass: Glass = light && !opaque ? .clear : .regular
-        let base = WritingInk.glass.opacity(opaque ? 1 : 0.10)
-        let sheen = Color.white.opacity(light ? 0.86 : 0.24)
-        let shade = Color(red: 0.46, green: 0.40, blue: 0.31)
-        content.background {
-            // Feather the glass independently. The label stays sharp.
-            shape.fill(base)
-                .glassEffect(glass.tint(WritingInk.glass.opacity(light ? 0.10 : 0.34)), in: shape)
-                .opacity(opaque || active ? 1 : 0.86)
-                .mask { shape.fill(.white).blur(radius: opaque ? 0 : 1.45) }
-                .overlay {
-                    shape.fill(RadialGradient(colors: [sheen, .clear],
-                        center: UnitPoint(x: 0.36, y: -0.12), startRadius: 1, endRadius: 25))
-                    shape.fill(LinearGradient(colors: [.white.opacity(light ? 0.14 : 0.035), .clear,
-                        shade.opacity(light ? 0.15 : 0.075)], startPoint: .top, endPoint: .bottom))
-                    shape.strokeBorder(sheen, lineWidth: 2.1).blur(radius: 1.95).clipShape(shape)
-                }
-                .shadow(color: shade.opacity(light ? 0.10 : 0), radius: 2.35, y: 1.8)
-                .allowsHitTesting(false)
-        }
-    }
-}
-
 private struct WritingFace<Label: View>: View {
     let label: Label
     let resting: Double
@@ -238,6 +207,7 @@ struct DiaryWritingTools: View {
     let dismissKeyboard: () -> Void
     var keyboardPresented = true
     var captioning = false
+    var inMargins = false
     @GestureState private var contact: CGPoint?
 
     var body: some View {
@@ -264,7 +234,14 @@ struct DiaryWritingTools: View {
                      "editor.keyboard", center: right, action: dismissKeyboard)
                     .modifier(WritingGlass(shape: Circle()))
             }
-            .contentShape(Rectangle())
+            // In the margins, leave the entire text column between the
+            // buttons available for caret placement, dragging and scrolling.
+            .contentShape(Path { hit in
+                if inMargins {
+                    if !captioning { hit.addRect(CGRect(x: 0, y: 0, width: 88, height: 44)) }
+                    hit.addRect(CGRect(x: right - 22, y: 0, width: 44, height: 44))
+                } else { hit.addRect(CGRect(origin: .zero, size: bounds.size)) }
+            })
             .simultaneousGesture(DragGesture(minimumDistance: 0)
                 .updating($contact) { drag, point, _ in point = drag.location })
         }
