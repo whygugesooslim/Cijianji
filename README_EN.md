@@ -9,7 +9,7 @@
 A few lines, a photo, a voice recording, a sketch. The days you write about appear among clouds, stars, and ripples on the water.<br>
 Cijianji is a personal journal for iPhone, iPad, and Mac. Entries stay on your device by default. There’s no account to create in the app.
 
-**2.0.3 (build 53)** · [Source on main](https://github.com/whygugesooslim/Cijianji/tree/main) · [Download source ZIP](https://github.com/whygugesooslim/Cijianji/archive/refs/heads/main.zip) · [Build from source](#build-from-source)
+**2.0.4 (build 54)** · [Source on main](https://github.com/whygugesooslim/Cijianji/tree/main) · [Download source ZIP](https://github.com/whygugesooslim/Cijianji/archive/refs/heads/main.zip) · [Build from source](#build-from-source)
 
 <p>
   <img src="https://img.shields.io/badge/Platforms-iOS%2026+%20%7C%20iPadOS%2026+%20%7C%20macOS%2026+-2E465E?style=flat-square" alt="iOS 26+ | iPadOS 26+ | macOS 26+">

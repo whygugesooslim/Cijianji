@@ -1090,6 +1090,45 @@ final class WindowTests: XCTestCase {
         return nil
     }
 
+    func testCaretFollowsTheTypeSizeWithoutMovingTheInputAnchor() throws {
+        final class EditingWindow: NSWindow { override var isKeyWindow: Bool { true } }
+        let window = EditingWindow(contentRect: .init(x: 0, y: 0, width: 360, height: 120),
+                                   styleMask: .borderless, backing: .buffered, defer: false)
+        let view = DesktopTextView(frame: .init(x: 0, y: 0, width: 360, height: 120))
+        window.contentView = view
+        defer { window.contentView = nil }
+        let layout = try XCTUnwrap(view.layoutManager), container = try XCTUnwrap(view.textContainer)
+        var heading = JournalTypography()
+        heading.apply(.paragraph(.title), reference: JournalTypography())
+        let caption = JournalTypography.captionAttributes(bodySize: InkParagraph.body.size)
+        for style in [JournalTypography().writingAttributes(), caption, heading.writingAttributes()] {
+            let font = try XCTUnwrap(style[.font] as? NSFont)
+            view.textStorage?.setAttributedString(NSAttributedString(string: "暮色", attributes: style))
+            view.setSelectedRange(.init(location: 2, length: 0))
+            view.typingAttributes = style
+            layout.ensureLayout(for: container)
+            XCTAssertTrue(window.makeFirstResponder(view))
+            func anchor() -> NSRect {
+                let screen = view.firstRect(forCharacterRange: view.selectedRange(), actualRange: nil)
+                return view.convert(window.convertFromScreen(screen), from: nil)
+            }
+            let end = anchor()
+            view.updateInsertionPointStateAndRestartTimer(true)
+            let indicator = try XCTUnwrap(view.caret)
+            let frame = indicator.frame
+            XCTAssertEqual(frame.height, font.pointSize + 2, accuracy: 0.1)
+            XCTAssertEqual(frame.midX - end.midX, 1.5, accuracy: 0.1)
+            XCTAssertLessThanOrEqual(frame.maxY, end.maxY + 0.1)
+            view.updateInsertionPointStateAndRestartTimer(false)
+            XCTAssertEqual(indicator.frame, frame)
+            XCTAssertEqual(anchor(), end)
+            view.setSelectedRange(.init(location: 1, length: 0))
+            XCTAssertEqual(indicator.frame.midX, anchor().midX, accuracy: 0.1)
+            view.setSelectedRange(.init(location: 0, length: 1))
+            XCTAssertEqual(indicator.displayMode, .hidden)
+        }
+    }
+
     func testReflowAndSelectionAcrossSpread() async throws {
         let book = DesktopBook()
         let part = UUID()
@@ -1576,6 +1615,269 @@ final class WindowTests: XCTestCase {
         XCTAssertEqual(part.city, "杭州")
         XCTAssertEqual(part.place, "湖边 长椅")
         try await book.finish()
+    }
+
+    func testParagraphIndentationPreservesStylesAndNativeUndo() async throws {
+        @MainActor final class UndoSource: NSObject, NSTextViewDelegate {
+            let manager = UndoManager()
+            func undoManager(for view: NSTextView) -> UndoManager? { manager }
+        }
+        let input = DesktopTextView(frame: .init(x: 0, y: 0, width: 440, height: 160))
+        let undo = UndoSource()
+        input.delegate = undo
+        input.textStorage?.delegate = input
+        input.isRichText = true
+        input.allowsUndo = true
+        undo.manager.groupsByEvent = false
+        func action(_ edit: () -> Void) {
+            undo.manager.beginUndoGrouping()
+            edit()
+            undo.manager.endUndoGrouping()
+        }
+        let library = DesktopLibrary(root: try isolatedRoot(), lock: PrivacyLock(storage: ClosedKeychain()))
+        let book = DesktopBook(), day = WritingWindow().today
+        library.attach(book)
+        defer { library.detach(book) }
+        await library.open()
+        input.passage = try await start(book, in: library, day: day)
+        input.book = book
+        input.source = try XCTUnwrap(book.passages.first?.blocks.first)
+        let store = try XCTUnwrap(book.store)
+        let layout = try XCTUnwrap(input.layoutManager), container = try XCTUnwrap(input.textContainer)
+        input.textContainerInset = .zero
+        container.lineFragmentPadding = 0
+        input.typingAttributes = JournalTypography().writingAttributes()
+        func origin() -> CGFloat {
+            layout.ensureLayout(for: container)
+            return layout.extraLineFragmentUsedRect.minX
+        }
+        let indent = origin()
+        XCTAssertGreaterThan(indent, 0)
+        action { input.deleteBackward(nil) }
+        XCTAssertTrue(input.string.isEmpty)
+        XCTAssertNil(book.passages.first?.beganAt)
+        XCTAssertFalse(book.typing)
+        XCTAssertEqual(origin(), 0, accuracy: 0.1)
+        undo.manager.undo()
+        XCTAssertEqual(origin(), indent, accuracy: 0.1)
+        undo.manager.redo()
+        XCTAssertEqual(origin(), 0, accuracy: 0.1)
+        let current = NSRange(location: NSNotFound, length: 0)
+        action { input.insertText(" 　乙", replacementRange: current) }
+        XCTAssertFalse(JournalTypography(input.typingAttributes).indented)
+        action { input.insertNewline(nil) }
+        XCTAssertEqual(input.string, " 　乙\n 　")
+        undo.manager.undo()
+        XCTAssertEqual(input.string, " 　乙")
+        undo.manager.redo()
+        XCTAssertEqual(input.string, " 　乙\n 　")
+        XCTAssertFalse(JournalTypography(input.typingAttributes).indented)
+
+        action { input.insertText("丙", replacementRange: current) }
+        XCTAssertEqual(book.passages.first?.plainText, " 　乙\n 　丙")
+        try await book.finish()
+        let entry = try await store.entry(day)
+        let saved = try XCTUnwrap(entry?.passages.first?.blocks.first)
+        XCTAssertEqual(saved.text, " 　乙\n 　丙")
+        XCTAssertEqual(saved.styles, [TextRun(start: 0, length: 7, flush: true)])
+
+        input.book = nil
+        undo.manager.removeAllActions()
+        let storage = try XCTUnwrap(input.textStorage)
+        let block = DiaryBlock(text: "甲\n乙🌊", styles: [TextRun(start: 3, length: 2, bold: true)])
+        storage.setAttributedString(JournalTypography.page(block, editing: true))
+        let start = NSRange(location: 2, length: 0)
+        input.setSelectedRange(start)
+        action { input.deleteBackward(nil) }
+        XCTAssertEqual(input.string, block.text)
+        XCTAssertEqual(input.selectedRange(), start)
+        let flush = [TextRun(start: 2, length: 1, flush: true), TextRun(start: 3, length: 2, bold: true, flush: true)]
+        XCTAssertEqual(JournalTypography.styles(storage), flush)
+        undo.manager.undo()
+        XCTAssertEqual(JournalTypography.styles(storage), block.styles)
+        undo.manager.redo()
+        XCTAssertEqual(JournalTypography.styles(storage), flush)
+        input.setSelectedRange(start)
+        action { input.deleteBackward(nil) }
+        XCTAssertEqual(input.string, "甲乙🌊")
+        undo.manager.undo()
+        XCTAssertEqual(input.string, block.text)
+        XCTAssertEqual(JournalTypography.styles(storage), flush)
+        let restored = try XCTUnwrap(storage.attribute(.paragraphStyle, at: 2, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertEqual(restored.firstLineHeadIndent, 0)
+        undo.manager.redo()
+        XCTAssertEqual(input.string, "甲乙🌊")
+
+        input.setSelectedRange(NSRange(location: 0, length: 1))
+        action { input.deleteBackward(nil) }
+        XCTAssertEqual(input.string, "乙🌊")
+        let heading = DiaryBlock(text: "甲\n题", styles: [TextRun(start: 2, length: 1, paragraph: .title)])
+        storage.setAttributedString(JournalTypography.page(heading, editing: true))
+        input.setSelectedRange(start)
+        action { input.deleteBackward(nil) }
+        XCTAssertEqual(input.string, "甲题")
+    }
+
+    func testEmptyPagePromptFollowsTheEditingBlockAndMarkedText() async throws {
+        let library = DesktopLibrary(root: try isolatedRoot(), lock: PrivacyLock(storage: ClosedKeychain()))
+        let book = DesktopBook()
+        library.attach(book)
+        defer { library.detach(book) }
+        await library.open()
+        _ = try await start(book, in: library, day: WritingWindow().today)
+        let store = try XCTUnwrap(book.store)
+        let view = NSHostingView(rootView: DesktopSpread(book: book, store: store,
+                                                        entry: try XCTUnwrap(book.page), active: true))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 620, height: 580),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        defer { window.contentView = nil }
+        view.layoutSubtreeIfNeeded()
+        try await waitForPage { book.editor != nil && book.focusBlock == nil }
+        let input = try XCTUnwrap(book.editor)
+        let current = NSRange(location: NSNotFound, length: 0)
+        let end = NSRange(location: 3, length: 0)
+        XCTAssertEqual(input.visiblePlaceholder, "此刻……")
+        input.setMarkedText("hen", selectedRange: end, replacementRange: current)
+        XCTAssertTrue(input.hasMarkedText())
+        XCTAssertNil(input.visiblePlaceholder)
+        XCTAssertEqual(book.passages.first?.plainText, "")
+        XCTAssertNil(book.passages.first?.beganAt)
+        input.setMarkedText("", selectedRange: .init(), replacementRange: current)
+        XCTAssertNotNil(input.visiblePlaceholder)
+        XCTAssertNil(book.passages.first?.beganAt)
+        input.setMarkedText("hen", selectedRange: end, replacementRange: current)
+        input.insertText("很", replacementRange: current)
+        XCTAssertNil(input.visiblePlaceholder)
+        XCTAssertEqual(book.passages.first?.plainText, "很")
+        XCTAssertNotNil(book.passages.first?.beganAt)
+        let original = input.source.id
+        try await book.finish()
+
+        // Resuming keeps the first passage and appends a second, empty one.
+        _ = try await start(book, in: library, day: WritingWindow().today)
+        view.rootView = DesktopSpread(book: book, store: store, entry: try XCTUnwrap(book.page), active: true)
+        view.layoutSubtreeIfNeeded()
+        try await waitForPage { book.editor != nil && book.focusBlock == nil }
+        let previous = try XCTUnwrap(text(in: view, block: original))
+        let fresh = try XCTUnwrap(book.editor)
+        XCTAssertNil(fresh.visiblePlaceholder)
+        XCTAssertTrue(window.makeFirstResponder(previous))
+        previous.selectAll(nil)
+        previous.deleteBackward(nil)
+        try await waitForPage { previous.visiblePlaceholder != nil }
+        XCTAssertNil(fresh.visiblePlaceholder)
+        XCTAssertTrue(window.makeFirstResponder(fresh))
+        try await waitForPage { fresh.visiblePlaceholder != nil }
+        XCTAssertNil(previous.visiblePlaceholder)
+        fresh.setMarkedText("hen", selectedRange: end, replacementRange: current)
+        XCTAssertNil(previous.visiblePlaceholder)
+        XCTAssertNil(fresh.visiblePlaceholder)
+        fresh.setMarkedText("", selectedRange: .init(), replacementRange: current)
+        XCTAssertNotNil(fresh.visiblePlaceholder)
+        XCTAssertEqual(book.passages.count, 2)
+
+        let file = try await DiaryImages.store(samplePNG(), in: store.media, drawing: true)
+        let drawing = DiaryBlock(kind: .drawing, assets: [file])
+        try await book.insert(drawing, began: .now)
+        view.layoutSubtreeIfNeeded()
+        try await waitForPage { book.focusBlock == nil }
+        let caption = try XCTUnwrap(text(in: view, block: drawing.id))
+        XCTAssertNil(caption.visiblePlaceholder)
+        let tail = try XCTUnwrap(book.editor)
+        XCTAssertTrue(tail.string.isEmpty)
+        XCTAssertNil(tail.visiblePlaceholder)
+        try await book.finish()
+    }
+
+    func testCancellingCompositionBetweenCharactersKeepsOriginalFormatting() async throws {
+        let library = DesktopLibrary(root: try isolatedRoot(), lock: PrivacyLock(storage: ClosedKeychain()))
+        let book = DesktopBook(), day = WritingWindow().today
+        library.attach(book)
+        defer { library.detach(book) }
+        await library.open()
+        let store = try XCTUnwrap(library.store)
+        let old = NSAttributedString(string: "晨光", attributes: [.font: NSFont.boldSystemFont(ofSize: 16)])
+        let bytes = try old.data(from: NSRange(location: 0, length: old.length),
+                                 documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+        let legacy = DiaryBlock(text: old.string, legacyRTF: bytes)
+        XCTAssertEqual(JournalTypography.legacyText(legacy)?.string, old.string)
+        let runs = [TextRun(start: 0, length: 1, bold: true), TextRun(start: 1, length: 1, bold: true)]
+        let blocks = [legacy, DiaryBlock(text: "暮色", styles: runs)]
+        let ticket = try await store.begin(day)
+        _ = try await store.save([Passage(beganAt: .now, blocks: blocks)], in: ticket, revision: 1, mode: .finish)
+        _ = try await start(book, in: library, day: day)
+        let view = NSHostingView(rootView: DesktopSpread(book: book, store: store, entry: try XCTUnwrap(book.page), active: true))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 620, height: 580),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        defer { window.contentView = nil }
+        view.layoutSubtreeIfNeeded()
+        try await waitForPage { book.editor != nil && book.focusBlock == nil }
+        let current = NSRange(location: NSNotFound, length: 0)
+        for block in blocks {
+            let input = try XCTUnwrap(text(in: view, block: block.id))
+            XCTAssertTrue(window.makeFirstResponder(input))
+            input.setSelectedRange(NSRange(location: 1, length: 0))
+            input.setMarkedText("hen", selectedRange: NSRange(location: 3, length: 0), replacementRange: current)
+            XCTAssertTrue(input.hasMarkedText())
+            input.setMarkedText("", selectedRange: .init(), replacementRange: current)
+            XCTAssertEqual(input.source, block)
+        }
+        XCTAssertFalse(book.typing)
+        try await book.finish()
+        let saved = try await store.entry(day)
+        XCTAssertEqual(saved?.passages.first?.blocks, blocks)
+    }
+
+    func testCancellingMarkedReplacementSavesTheTextLeftInTheEditor() async throws {
+        let library = DesktopLibrary(root: try isolatedRoot(), lock: PrivacyLock(storage: ClosedKeychain()))
+        let book = DesktopBook(), day = WritingWindow().today
+        library.attach(book)
+        defer { library.detach(book) }
+        await library.open()
+        let id = try await start(book, in: library, day: day)
+        let store = try XCTUnwrap(book.store)
+        let input = DesktopTextView(frame: .init(x: 0, y: 0, width: 440, height: 80))
+        input.book = book
+        input.passage = id
+        input.source = try XCTUnwrap(book.passages.first?.blocks.first)
+        let window = NSWindow(contentRect: input.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = input
+        defer { window.contentView = nil }
+        XCTAssertTrue(window.makeFirstResponder(input))
+        let current = NSRange(location: NSNotFound, length: 0)
+        func mark(_ value: String, replacing range: NSRange) {
+            input.setMarkedText(value, selectedRange: NSRange(location: value.utf16.count, length: 0),
+                                replacementRange: range)
+        }
+
+        mark("he", replacing: current)
+        library.deactivate()
+        library.activate()
+        try await waitForPage { !library.lock.concealed }
+        XCTAssertEqual(book.passages.first?.plainText, "he")
+        let began = try XCTUnwrap(book.passages.first?.beganAt)
+        input.selectAll(nil)
+        mark("h", replacing: input.selectedRange())
+        XCTAssertEqual(book.passages.first?.plainText, "he")
+        mark("", replacing: current)
+        XCTAssertFalse(input.hasMarkedText())
+        XCTAssertEqual(input.string, "")
+        XCTAssertEqual(book.passages.first?.plainText, "")
+        await book.flush()
+        let cleared = try await store.entry(day)
+        XCTAssertTrue(cleared?.isEmpty ?? true)
+
+        input.insertText("甲🌊乙", replacementRange: current)
+        mark("hen", replacing: NSRange(location: 1, length: 2))
+        XCTAssertEqual(book.passages.first?.plainText, "甲🌊乙")
+        mark("", replacing: current)
+        XCTAssertEqual(input.string, "甲乙")
+        XCTAssertEqual(book.passages.first?.beganAt, began)
+        try await book.finish()
+        let saved = try await store.entry(day)
+        XCTAssertEqual(saved?.passages.first?.plainText, "甲乙")
     }
 
     func testDelayedPhotoMapsLiveInputAndSelectionAcrossTheActualSplit() async throws {

@@ -91,11 +91,14 @@ struct DesktopPage: View {
         let paper = DesktopPaper(day: entry.day, page: writing ? .writing : secondary ? .additional : .original,
                                  size: size, scale: scale, face: JournalFace(rawValue: face) ?? .defaultFace)
         let measure = paper.measure(search: hit != nil)
+        let displayed = parts
+        let empty = writing && displayed.allSatisfy(\.isEmpty)
+        let prompt = empty ? (book.editor?.source.id ?? book.focusBlock ?? book.anchor?.blockID) : nil
         let prepared = right ? book.firstScreen : role == .reference ? book.referenceImages : nil
         let images = prepared?.paper == paper ? prepared : nil
         VStack(spacing: 0) {
             if hit == nil {
-                heading
+                heading(empty: empty)
                     .padding(.horizontal, side)
                     .padding(.top, size.height > 530 ? 24 : 16)
                     .frame(height: paper.header)
@@ -109,8 +112,8 @@ struct DesktopPage: View {
                             Text(entry.additionalTitle).font(.callout).foregroundStyle(WritingInk.gold)
                                 .padding(.bottom, DesktopPaper.subtitleGap)
                         }
-                        ForEach(parts) { part in
-                            passage(part, measure: measure, images: images)
+                        ForEach(displayed) { part in
+                            passage(part, measure: measure, images: images, prompt: prompt)
                         }
                         if right, book.desk == nil, !writing, let origin = book.anniversary {
                             ScrollView(.horizontal) {
@@ -172,7 +175,7 @@ struct DesktopPage: View {
         }.fixedSize().contentShape(Rectangle())
     }
 
-    private var heading: some View {
+    private func heading(empty: Bool) -> some View {
         HStack(spacing: 10) {
             if writing && book.desk == nil {
                 Menu {
@@ -180,7 +183,7 @@ struct DesktopPage: View {
                     if window.includes(entry.day) {
                         Button(entry.day == window.today ? "写昨天" : "写今天") { book.run { try await book.changeDay() } }
                     }
-                    if !entry.isEmpty || parts.contains(where: { !$0.isEmpty }) {
+                    if !entry.isEmpty || !empty {
                         Button("删除整篇", role: .destructive) { book.requestRemoval(discard: false) }
                     }
                 } label: { calendar.accessibilityElement(children: .combine) }
@@ -268,20 +271,14 @@ struct DesktopPage: View {
         .opacity(hovering || palette ? 0.96 : (book.typing ? 0 : 0.48))
     }
 
-    private func passage(_ part: Passage, measure: PaperMeasure, images: DesktopFirstScreen?) -> some View {
+    private func passage(_ part: Passage, measure: PaperMeasure, images: DesktopFirstScreen?, prompt: UUID?) -> some View {
         VStack(spacing: 0) {
             ForEach(part.blocks) { block in
                 if block.kind == .text {
                     if writing || !block.isEmpty {
-                        DesktopInk(book: book, passage: part.id, block: block, editing: writing, active: active, preview: hit)
+                        DesktopInk(book: book, passage: part.id, block: block, editing: writing, active: active, preview: hit,
+                                   placeholder: prompt == block.id ? "此刻……" : nil)
                             .frame(width: measure.text, alignment: .leading)
-                            .overlay(alignment: .topLeading) {
-                                if writing && part.isEmpty && parts.allSatisfy(\.isEmpty) {
-                                    let size = InkParagraph.body.size * JournalTypography.pageScale
-                                    Text("此刻……").font(Font(JournalFace.current.font(size)))
-                                        .opacity(0.44).padding(.leading, 2 * size).padding(.top, 6).allowsHitTesting(false)
-                                }
-                            }
                             .id(block.id)
                     }
                 } else {

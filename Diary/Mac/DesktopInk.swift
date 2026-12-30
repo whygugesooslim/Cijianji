@@ -2,7 +2,7 @@ import DiaryDomain
 import SwiftUI
 
 /// Keep the same native text view, undo stack and marked range across resizes.
-final class DesktopTextView: NSTextView {
+final class DesktopTextView: NSTextView, @preconcurrency NSTextStorageDelegate {
     weak var book: DesktopBook?
     var passage = UUID()
     var source = DiaryBlock()
@@ -12,6 +12,13 @@ final class DesktopTextView: NSTextView {
     var pageActive = true
     private var restingSelection: NSRange?
     private var returningToLine = false
+    var placeholder: String? {
+        didSet { if oldValue != placeholder { needsDisplay = true } }
+    }
+    var visiblePlaceholder: String? {
+        guard let placeholder, textStorage?.length == 0 else { return nil }
+        return placeholder
+    }
     var pendingHit: Int?
     var insertion: InsertionPoint? {
         guard isEditable, source.kind == .text else { return nil }
@@ -77,6 +84,86 @@ final class DesktopTextView: NSTextView {
         }
     }
 
+    // Overriding drawInsertionPoint would switch AppKit to its older drawing path.
+    // Keep the system indicator, its blink cycle and input-method geometry.
+    private(set) weak var caret: NSTextInsertionIndicator?
+
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        if let indicator = subview as? NSTextInsertionIndicator { caret = indicator }
+    }
+
+    override func updateInsertionPointStateAndRestartTimer(_ restartFlag: Bool) {
+        super.updateInsertionPointStateAndRestartTimer(restartFlag)
+        guard let caret, caret.superview === self, caret.displayMode != .hidden,
+              let storage = textStorage, let font = typingAttributes[.font] as? NSFont ?? self.font else { return }
+        let range = selectedRange(), native = caret.frame
+        let height = font.pointSize + 2
+        // AppKit can notify us again before supplying a fresh line rectangle.
+        guard range.length == 0, range.location <= storage.length, native.height > height else { return }
+
+        var frame = native
+        let index = range.location, adjacent = max(0, index - 1)
+        var center = native.maxY - (font.ascender - font.descender) / 2
+        // Use only a laid-out glyph on the same line. After a wrap, the preceding
+        // glyph may belong to a different line; use font metrics as for an empty line.
+        if adjacent < storage.length, let layout = layoutManager, adjacent < layout.firstUnlaidCharacterIndex() {
+            let glyph = layout.glyphIndexForCharacter(at: adjacent)
+            let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let top = textContainerOrigin.y + line.minY
+            if top <= native.midY, native.midY < top + line.height {
+                let baseline = top + layout.location(forGlyphAt: glyph).y
+                center = baseline - inkCenter(at: adjacent, in: storage, font: font)
+                frame.origin.x += caretShift(at: index, in: storage.mutableString, glyph: glyph, layout: layout, x: native.midX)
+            }
+        }
+        frame.origin.y = min(native.maxY - height, max(native.minY, center - height / 2))
+        frame.size.height = height
+        caret.frame = frame
+    }
+
+    private func inkCenter(at index: Int, in storage: NSTextStorage, font: NSFont) -> CGFloat {
+        let fallback = (font.ascender + font.descender) / 2
+        guard let run = storage.attribute(.font, at: index, effectiveRange: nil) as? NSFont,
+              abs(run.pointSize - font.pointSize) < 0.5 else { return fallback }
+        var code = storage.mutableString.character(at: index)
+        var glyph = CGGlyph()
+        guard CTFontGetGlyphsForCharacters(run, &code, &glyph, 1) else { return fallback }
+        let ink = CTFontGetBoundingRectsForGlyphs(run, .horizontal, &glyph, nil, 1)
+        // Ignore punctuation, combining marks and unusually tall glyphs, as on iOS.
+        guard ink.height >= font.pointSize * 0.55, ink.height <= font.pointSize * 1.1 else { return fallback }
+        return ink.midY
+    }
+
+    private func caretShift(at index: Int, in text: NSString, glyph: Int, layout: NSLayoutManager, x: CGFloat) -> CGFloat {
+        func blank(_ i: Int) -> Bool { UnicodeScalar(text.character(at: i))?.properties.isWhitespace == true }
+        guard index > 0, !blank(index - 1) else { return 0 }
+        // AppKit centers the two-point indicator on x. Leave half a point at the end.
+        let halfWidth: CGFloat = 1
+        let clearance = halfWidth + 0.5
+        if index < text.length, !blank(index) {
+            // Full-width stops leave room on the right. Keep other in-line positions unchanged.
+            guard let stop = UnicodeScalar(text.character(at: index - 1)),
+                  "，。、；：！？".unicodeScalars.contains(stop), x > bounds.minX + halfWidth else { return 0 }
+            return -min(clearance / 2, x - bounds.minX - halfWidth)
+        }
+        var level: UInt8 = 0
+        layout.getGlyphs(in: NSRange(location: glyph, length: 1), glyphs: nil, properties: nil,
+                         characterIndexes: nil, bidiLevels: &level)
+        let rtl = !level.isMultiple(of: 2)
+        let room = rtl ? x - bounds.minX : bounds.maxX - x
+        return (rtl ? -1 : 1) * min(clearance, max(0, room - halfWidth))
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let visiblePlaceholder else { return }
+        var attributes = typingAttributes
+        attributes[.foregroundColor] = NSColor(WritingInk.moon).withAlphaComponent(0.44)
+        (visiblePlaceholder as NSString).draw(with: NSRect(origin: textContainerOrigin, size: bounds.size),
+                                             options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes)
+    }
+
     override var acceptsFirstResponder: Bool { pageActive && super.acceptsFirstResponder }
 
     override func becomeFirstResponder() -> Bool {
@@ -86,6 +173,88 @@ final class DesktopTextView: NSTextView {
             if let insertion { book?.anchor = insertion }
         }
         return true
+    }
+
+    private var canEditBody: Bool {
+        isEditable && source.kind == .text && pageActive && book?.busy != true && !replacing && !hasMarkedText()
+    }
+
+    private var paragraphEdit: (NSTextStorage, NSRange, NSRange)? {
+        guard canEditBody, let storage = textStorage, selectedRanges.count == 1 else { return nil }
+        if let event = window?.currentEvent, event.type == .keyDown,
+           !event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift, .function]) { return nil }
+        let caret = selectedRange()
+        guard caret.length == 0, caret.location <= storage.length else { return nil }
+        return (storage, caret, storage.mutableString.paragraphRange(for: caret))
+    }
+
+    private func removingIndent(from attributes: JournalTypography.Attributes) -> NSParagraphStyle? {
+        guard let style = attributes[.paragraphStyle] as? NSParagraphStyle, style.firstLineHeadIndent > 0,
+              let copy = style.mutableCopy() as? NSMutableParagraphStyle else { return nil }
+        copy.firstLineHeadIndent = 0
+        return copy
+    }
+
+    override func deleteBackward(_ sender: Any?) {
+        guard let (storage, caret, range) = paragraphEdit, caret.location == range.location else {
+            super.deleteBackward(sender)
+            return
+        }
+        var attributes = range.length == 0 ? typingAttributes : storage.attributes(at: range.location, effectiveRange: nil)
+        guard let style = removingIndent(from: attributes) else {
+            super.deleteBackward(sender)
+            return
+        }
+        if range.length > 0, !shouldChangeText(in: range, replacementString: nil) { return }
+        JournalTypography.removeIndent(in: storage, range: range, typing: &attributes, paragraph: style)
+        if range.length == 0 {
+            breakUndoCoalescing()
+            setEmptyIndent(at: caret, from: typingAttributes, to: attributes)
+        } else {
+            setSelectedRange(caret)
+            typingAttributes = attributes
+            didChangeText()
+        }
+    }
+
+    // No character owns the last empty paragraph's indent. Undo just the
+    // typing style, without publishing a text edit or touching the previous line.
+    private func setEmptyIndent(at caret: NSRange, from old: JournalTypography.Attributes,
+                                to new: JournalTypography.Attributes) {
+        guard canEditBody, let storage = textStorage, caret.location == storage.length,
+              storage.mutableString.paragraphRange(for: caret).length == 0 else { return }
+        if allowsUndo {
+            undoManager?.registerUndo(withTarget: self) { $0.setEmptyIndent(at: caret, from: new, to: old) }
+        }
+        setSelectedRange(caret)
+        typingAttributes = new
+        if visiblePlaceholder != nil { needsDisplay = true }
+        updateInsertionPointStateAndRestartTimer(true)
+    }
+
+    override func insertNewline(_ sender: Any?) {
+        guard let (storage, caret, range) = paragraphEdit else {
+            super.insertNewline(sender)
+            return
+        }
+        let before = NSRange(location: range.location, length: caret.location - range.location)
+        let prefix = storage.mutableString.substring(with: before).prefix { $0.isWhitespace }
+        if prefix.isEmpty { super.insertNewline(sender) }
+        else { super.insertText("\n" + prefix, replacementRange: caret) }
+    }
+
+    // Undo can restore a newline while leaving the previous paragraph's indent
+    // on the text after it. Only repair the layout of that restored paragraph.
+    func textStorage(_ storage: NSTextStorage, didProcessEditing actions: NSTextStorageEditActions,
+                     range: NSRange, changeInLength delta: Int) {
+        guard delta > 0, actions.contains(.editedCharacters) else { return }
+        let start = NSMaxRange(range)
+        guard start > 0, start < storage.length, storage.mutableString.character(at: start - 1) == 10,
+              undoManager?.isUndoing == true, canEditBody else { return }
+        let attributes = storage.attributes(at: start, effectiveRange: nil)
+        guard !JournalTypography(attributes).indented, let style = removingIndent(from: attributes) else { return }
+        let paragraph = storage.mutableString.paragraphRange(for: NSRange(location: start, length: 0))
+        storage.addAttribute(.paragraphStyle, value: style, range: paragraph)
     }
 
     override func paste(_ sender: Any?) {
@@ -100,10 +269,23 @@ final class DesktopTextView: NSTextView {
         publishChange()
     }
 
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        // On cancellation didChangeText runs before AppKit clears the marked range.
+        publishChange(afterComposition: true)
+    }
+
+    override func unmarkText() {
+        guard hasMarkedText(), !replacing else { super.unmarkText(); return }
+        // AppKit can clear the marked range and reinsert the result in one operation.
+        replacing = true
+        super.unmarkText()
+        replacing = false
+        publishChange(afterComposition: true)
+    }
+
     func commitComposition() {
-        guard hasMarkedText() else { return }
-        unmarkText()
-        publishChange()
+        if hasMarkedText() { unmarkText() }
     }
 
     override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
@@ -111,10 +293,11 @@ final class DesktopTextView: NSTextView {
         return super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
     }
 
-    private func publishChange() {
+    private func publishChange(afterComposition: Bool = false) {
         guard !replacing, isEditable, !hasMarkedText(), let storage = textStorage, let book else { return }
         var next = source
         next.text = storage.string
+        if afterComposition, next.text.utf16.elementsEqual(source.text.utf16) { return }
         next.legacyRTF = nil
         next.styles = next.kind == .text ? JournalTypography.styles(storage) : nil
         guard next != source else { return }
@@ -190,6 +373,7 @@ struct DesktopInk: NSViewRepresentable {
     let editing: Bool
     var active = true
     var preview: DesktopSearchPreview?
+    var placeholder: String?
     var bodySize: CGFloat = InkParagraph.body.size
     @AppStorage(JournalFace.preference) private var face = JournalFace.defaultFace.rawValue
 
@@ -198,6 +382,7 @@ struct DesktopInk: NSViewRepresentable {
         view.textContainerInset = .zero
         view.textContainer?.lineFragmentPadding = 0
         view.isRichText = true
+        view.textStorage?.delegate = view
         view.importsGraphics = false
         view.drawsBackground = false
         view.focusRingType = .none
@@ -224,6 +409,7 @@ struct DesktopInk: NSViewRepresentable {
     func updateNSView(_ view: DesktopTextView, context: Context) {
         view.book = book
         view.passage = passage
+        view.placeholder = placeholder
         if view.pageActive != active {
             view.pageActive = active
             Task { [weak view] in view?.changePageFocus() }

@@ -97,7 +97,7 @@ final class DesktopBook {
     @ObservationIgnored private var progress = DraftProgress()
     @ObservationIgnored private var closeChecks = Set<UUID>()
     @ObservationIgnored private var recordings = [Int: RecordingDraft]()
-    @ObservationIgnored weak var editor: DesktopTextView?
+    weak var editor: DesktopTextView?
     @ObservationIgnored var anchor: InsertionPoint?
     @ObservationIgnored private(set) var focusRange: NSRange?
     var focusBlock: UUID? {

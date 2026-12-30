@@ -9,7 +9,7 @@
 写几句话，放一张照片，留一段声音或一幅手绘。写过的日子，散在云层、星河与水面里。<br>
 此间集是 iPhone、iPad 和 Mac 上的个人日记本。日记默认留在本机，无需注册账号。
 
-**2.0.3（53）** · [三端源码 · main](https://github.com/whygugesooslim/Cijianji/tree/main) · [下载源码 ZIP](https://github.com/whygugesooslim/Cijianji/archive/refs/heads/main.zip) · [从源码运行](#从源码运行)
+**2.0.4（54）** · [三端源码 · main](https://github.com/whygugesooslim/Cijianji/tree/main) · [下载源码 ZIP](https://github.com/whygugesooslim/Cijianji/archive/refs/heads/main.zip) · [从源码运行](#从源码运行)
 
 <p>
   <img src="https://img.shields.io/badge/平台-iOS%2026+%20%7C%20iPadOS%2026+%20%7C%20macOS%2026+-2E465E?style=flat-square" alt="iOS 26+ | iPadOS 26+ | macOS 26+">
