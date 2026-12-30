@@ -196,13 +196,22 @@ struct DesktopTransferPanel: View {
         return Set(days.filter { $0 >= start && $0 <= end })
     }
 
+    // Only editing a date should switch from individual choices to the whole range.
+    private func rangeDate(_ date: Binding<Date>) -> Binding<Date> {
+        Binding(get: { date.wrappedValue }, set: { value in
+            guard date.wrappedValue != value else { return }
+            date.wrappedValue = value
+            chosen = nil
+        })
+    }
+
     @ViewBuilder private var exportOptions: some View {
         Text("导出日记").font(.title3)
         if let earliest = days.last?.date(), let latest = days.first?.date() {
             let dates = selection
             HStack(spacing: 12) {
-                DatePicker("从", selection: $first, in: earliest...max(earliest, last), displayedComponents: .date)
-                DatePicker("至", selection: $last, in: min(first, latest)...latest, displayedComponents: .date)
+                DatePicker("从", selection: rangeDate($first), in: earliest...max(earliest, last), displayedComponents: .date)
+                DatePicker("至", selection: rangeDate($last), in: min(first, latest)...latest, displayedComponents: .date)
                 Spacer()
                 Button(chosen == nil ? "逐日选择…" : "已选 \(dates.count) 天…") { selecting = true }
                     .popover(isPresented: $selecting) { dayList }
@@ -211,8 +220,6 @@ struct DesktopTransferPanel: View {
             }
             .datePickerStyle(.field)
             .fixedSize(horizontal: false, vertical: true)
-            .onChange(of: first) { _, _ in chosen = nil }
-            .onChange(of: last) { _, _ in chosen = nil }
             HStack {
                 Picker("格式", selection: $kind) {
                     ForEach(ExportKind.allCases) { Text($0.rawValue).tag($0) }
@@ -222,7 +229,16 @@ struct DesktopTransferPanel: View {
                 Spacer()
                 Button("导出 \(dates.count) 天…") {
                     job.start(privacy) { progress in
-                        let file = try await store.export(kind, days: dates, progress: progress)
+                        let file: TransferFile
+                        do {
+                            file = try await store.export(kind, days: dates, progress: progress)
+                        } catch let change as ExportSelectionChanged {
+                            guard !Task.isCancelled, let ticket = job.accessID,
+                                  privacy.access.openID == ticket else { throw CancellationError() }
+                            showDates(change.availableDays)
+                            chosen = []
+                            return change.localizedDescription
+                        }
                         try await deliver(file)
                         return "已导出 \(dates.count) 天的日记。"
                     }
@@ -241,10 +257,14 @@ struct DesktopTransferPanel: View {
         do {
             let dates = try await store.days()
             guard !Task.isCancelled else { return }
-            if let start = dates.last, let end = dates.first { first = start.date(); last = end.date() }
-            days = dates
-            loaded = true
+            showDates(dates)
         } catch { if !Task.isCancelled { job.message = "暂时无法读取日记日期。" } }
+    }
+
+    private func showDates(_ dates: [Day]) {
+        if let start = dates.last, let end = dates.first { first = start.date(); last = end.date() }
+        days = dates
+        loaded = true
     }
 
     private var dayList: some View {

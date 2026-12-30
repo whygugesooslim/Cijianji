@@ -5,6 +5,7 @@ import XCTest
 @testable import Diary
 
 private actor SampleFaceKeys: FaceKeyStore {
+    let accessIssue: LockIssue? = nil
     private var keys: [UUID: SymmetricKey] = [:]
     private var onRemove: (@MainActor @Sendable () async -> Void)?
     private(set) var requests = 0

@@ -15,6 +15,15 @@ struct DesktopPaper: Equatable {
     var writingSpace: CGFloat { max(90, size.height * 0.21) }
     static let subtitleGap: CGFloat = 30
     static let footer: CGFloat = 78
+    static let pageSwitchHeight: CGFloat = 52
+
+    static func viewport(_ available: CGSize, paired: Bool) -> CGSize {
+        var size = PaperMeasure.viewport(available, paired: paired)
+        if paired && size.width == available.width {
+            size.height = max(0, size.height - pageSwitchHeight)
+        }
+        return size
+    }
 
     @MainActor func measure(search: Bool = false) -> PaperMeasure {
         // Search already accounts for the column gap and outer margins.
@@ -163,7 +172,7 @@ extension DesktopBook {
     func paper(for day: Day, page: DesktopPaper.Page, paired: Bool? = nil) -> DesktopPaper {
         let available = window?.contentView?.bounds.size ?? CGSize(width: 1120, height: 758)
         let paired = paired ?? (reference != nil && reference?.day != day && store?.writing == nil)
-        return DesktopPaper(day: day, page: page, size: PaperMeasure.viewport(available, paired: paired),
+        return DesktopPaper(day: day, page: page, size: DesktopPaper.viewport(available, paired: paired),
                             scale: window?.backingScaleFactor ?? 2, face: .current)
     }
 

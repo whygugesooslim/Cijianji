@@ -28,18 +28,29 @@ final class DesktopBook {
     var editing: Bool { session != nil }
     var comparing: Bool { desk == nil && reference != nil && page != nil && reference?.day != page?.day }
     var showingReference = false
+    // In a wide spread both pages are visible, even if the narrow window last showed the reference.
+    var spreadIsSplit = false
+    var writingVisible: Bool { editing && (!comparing || !showingReference || spreadIsSplit) }
+    var canInsertMedia: Bool {
+        writingVisible && !busy && !conflicted && sheet == nil && !choosingPhoto && photoSelection == nil
+            && importing == nil && store?.media.hasActiveWrites == false
+    }
     private(set) var late = false
     private(set) var referenceLate = false
-    var menu = false
+    var menu = false {
+        willSet { if newValue { cancelNavigation() } }
+    }
     var choosingTheme = false
     var typing = false
+    var searchFocus = 0
     var searching = false {
-        willSet { if !newValue { cancelSearchOpen() } }
+        willSet { if searching, !newValue { cancelOpening() } }
+        didSet { if searching, !oldValue { searchFocus += 1 } }
     }
     var search = ""
     var searchDates: ClosedRange<Day>?
     var selectedResult: Day? {
-        didSet { if oldValue != selectedResult { cancelSearchOpen() } }
+        didSet { if searching, oldValue != selectedResult { cancelOpening() } }
     }
     var conflictingDay: Day?
     let places = Places()
@@ -57,7 +68,9 @@ final class DesktopBook {
     private(set) var textReference = false
     var busy = false
     var conflicted = false
-    var level = SkyLevel.home
+    var level = SkyLevel.home {
+        willSet { if newValue != level { cancelNavigation() } }
+    }
     struct PhotoSelection: Equatable {
         let id = UUID()
         let session: UUID
@@ -65,14 +78,20 @@ final class DesktopBook {
     }
     private(set) var photoSelection: PhotoSelection?
     var choosingPhoto = false
-    var confirmRemove = false
-    var confirmDiscard = false
+    struct Removal: Equatable {
+        let id = UUID()
+        let session: UUID
+        let access: UUID
+        let discard: Bool
+    }
+    private(set) var removal: Removal?
     @ObservationIgnored private var readRequest = UUID()
     @ObservationIgnored private var opening: Task<Void, Never>?
     @ObservationIgnored private var pinning: Task<Void, Never>?
     @ObservationIgnored private var previewTask: Task<Void, Never>?
-    @ObservationIgnored private var closing: Task<Void, Error>?
-    @ObservationIgnored private var importing: Task<Void, Never>?
+    @ObservationIgnored private var ending: Task<Void, Error>?
+    private(set) var needsUnlockToClose = false
+    private var importing: Task<Void, Never>?
     @ObservationIgnored private var saving: Task<Void, Never>?
     @ObservationIgnored private var debounce: Task<Void, Never>?
     @ObservationIgnored private var progress = DraftProgress()
@@ -93,8 +112,17 @@ final class DesktopBook {
         if textOption != nil { notice = nil }
     }
 
-    func cancelSearchOpen() {
-        if searching, opening != nil { cancelRead() }
+    private func cancelNavigation() {
+        cancelRead()
+        pinning?.cancel()
+        previewTask?.cancel()
+        peek = nil
+    }
+
+    func cancelOpening() {
+        guard opening != nil || textOption != nil else { return }
+        cancelRead()
+        peek = nil
     }
 
     func searchHistory() {
@@ -106,6 +134,7 @@ final class DesktopBook {
 
     func showThemes() {
         guard !busy, sheet == nil, page == nil, desk == nil, peek == nil, !searching else { return }
+        cancelNavigation()
         menu = false
         level = .home
         choosingTheme = true
@@ -133,8 +162,9 @@ final class DesktopBook {
         guard !busy else { return }
         if target == .settings || target == .library || target == .privacy {
             guard desk == nil, !editing, library?.claim(self, writing: false) == true else { return }
+            cancelNavigation()
         } else {
-            guard editing, store?.media.hasActiveWrites == false else { return }
+            guard canInsertMedia else { return }
             rememberSelection()
         }
         menu = false
@@ -142,21 +172,26 @@ final class DesktopBook {
     }
 
     func conceal() {
+        needsUnlockToClose = false
         firstScreen = nil
         notice = nil
         conflictingDay = nil
         places.forget()
-        cancelRead()
-        pinning?.cancel()
+        cancelNavigation()
         referenceImages = nil
-        previewTask?.cancel()
         menu = false
         choosingTheme = false
         sheet = nil
-        peek = nil
         choosingPhoto = false
         photoSelection = nil
+        removal = nil
         editor?.commitComposition()
+        if desk == nil, editing, focusBlock == nil, let editor, let range = editor.selectionForLock,
+           passages.contains(where: { $0.id == editor.passage && $0.blocks.contains(editor.source) }) {
+            focusBlock = editor.source.id
+            focusRange = range
+            if let point = editor.insertion { anchor = point }
+        }
         editor = nil
         importing?.cancel()
         if desk != nil {
@@ -168,8 +203,9 @@ final class DesktopBook {
     func preview(_ day: Day?, in store: JournalStore) {
         previewTask?.cancel()
         if peek?.day != day { peek = nil }
-        guard let day, desk == nil, page == nil, !editing, !searching,
-              let access = store.media.session.openID else { peek = nil; return }
+        guard let day, desk == nil, page == nil, !editing, !searching, !busy, !choosingTheme, sheet == nil,
+              self.store === store, let access = store.media.session.openID else { peek = nil; return }
+        cancelRead()
         menu = false
         previewTask = Task {
             guard let entry = try? await store.entryForReading(day),
@@ -180,14 +216,21 @@ final class DesktopBook {
 
     func read(_ day: Day, in store: JournalStore, late showLate: Bool = false, anniversary origin: Day? = nil,
               textOnly: Bool = false) {
-        guard !editing, !busy, desk == nil else { return }
+        guard !editing, !busy, desk == nil, !choosingTheme, sheet == nil, let library, library.store === store,
+              let access = store.media.session.openID else { return }
         cancelRead()
         previewTask?.cancel()
+        if peek?.day != day { peek = nil }
         menu = false
-        guard let access = store.media.session.openID, let library, library.store === store else { return }
         let request = ReadingRequest(id: readRequest, access: access, revision: library.revision)
         // Keep the preview visible until the latest version is ready.
         opening = Task {
+            defer {
+                if request.id == readRequest {
+                    opening = nil
+                    peek = nil
+                }
+            }
             @MainActor func current() -> Bool {
                 guard !editing, self.library === library else { return false }
                 return searching ? request.isCurrent(readRequest, in: store, revision: library.revision)
@@ -197,7 +240,7 @@ final class DesktopBook {
             do {
                 let entry = try await store.entryForReading(day)
                 guard current() else { return }
-                guard let entry, !entry.isEmpty else { peek = nil; return }
+                guard let entry, !entry.isEmpty else { return }
                 let (late, parts) = entry.readingPage(late: showLate)
                 let target: DesktopPaper.Page = late ? .additional : .original
                 let retry = self.textOnly && page?.day == day && self.late == late
@@ -290,11 +333,8 @@ final class DesktopBook {
 
     func home() {
         guard desk == nil, !editing else { return }
-        cancelRead()
-        pinning?.cancel()
+        cancelNavigation()
         referenceImages = nil
-        previewTask?.cancel()
-        peek = nil
         firstScreen = nil
         textOnly = false
         page = nil
@@ -306,10 +346,9 @@ final class DesktopBook {
     }
 
     func pin(_ day: Day, in store: JournalStore, late showLate: Bool = false) {
-        guard desk == nil, !editing, !busy, self.store === store, let access = store.media.session.openID else { return }
-        cancelRead()
-        pinning?.cancel()
-        preview(nil, in: store)
+        guard desk == nil, !editing, !busy, !choosingTheme, sheet == nil, self.store === store,
+              let access = store.media.session.openID else { return }
+        cancelNavigation()
         menu = false
         if reference?.day == day { unpin(); return }
         if let page, day == page.day {
@@ -418,6 +457,10 @@ final class DesktopBook {
 
     func refresh(using store: JournalStore, access: UUID) async throws {
         guard desk == nil else { return }
+        if needsUnlockToClose, store.media.session.openID == access {
+            needsUnlockToClose = false
+            if conflicted { report(EditConflict()) }
+        }
         if let previous = reference {
             let changed = try await store.entry(previous.day)
             if store.media.session.openID == access, reference == previous, changed != previous {
@@ -456,9 +499,7 @@ final class DesktopBook {
               !library.lock.concealed, locked ? library.lock.status == .locked : !library.lock.covered,
               library.claim(self, writing: true) else { return }
         let cycle = library.lock.lockCycle
-        cancelRead()
-        pinning?.cancel()
-        previewTask?.cancel()
+        cancelNavigation()
         menu = false
         searching = false
         busy = true
@@ -514,6 +555,7 @@ final class DesktopBook {
     }
 
     private func enter(_ ticket: EditSession, images: DesktopFirstScreen?) {
+        removal = nil
         if session != nil { places.forget() }
         stamp = PassageStamp()
         if desk == nil { show(ticket.entry, images: images) }
@@ -522,6 +564,7 @@ final class DesktopBook {
             firstScreen = images
         }
         session = ticket
+        typing = false
         passages = ticket.entry.passages.map(\.groupingPhotos) + [Passage()]
         firstScreen?.unavailable.forEach(ticket.imageFailures.record)
         progress = DraftProgress()
@@ -626,32 +669,58 @@ final class DesktopBook {
         retireExpiredVisit()
     }
 
-    func finish(sealing: Bool = false, closing: Bool = false) async throws {
+    func finish(sealing: Bool = false) async throws {
+        guard writingVisible else { return }
+        guard ending == nil, !busy else { throw JournalFailure.busy }
+        try await endVisit(closing: false, sealing: sealing).value
+    }
+
+    private func checkOnClose(_ files: [MediaFile], recorded: [Passage]) {
+        let known = Dictionary(recorded.flatMap(\.media).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        closeChecks.formIntersection(files.map(\.id))
+        for file in files where known[file.id] != file { closeChecks.insert(file.id) }
+    }
+
+    private func finishPage(sealing: Bool, closing: Bool) async throws {
         guard let ticket = session, let store else { return }
         try await prepareToLeave(preparingPage: true)
         defer { resumeAfterTransition() }
+        if closing, desk == nil, library?.lock.status == .locked {
+            // A saved reference alone does not prove that a new original
+            // is readable. Retain that check for an authenticated retry.
+            checkOnClose(passages.flatMap(\.media), recorded: ticket.entry.passages)
+            guard progress.saved == progress.revision, closeChecks.isEmpty, recordings.isEmpty,
+                  !conflicted else { throw JournalFailure.busy }
+            try await store.releaseLockedEdit(ticket, revision: progress.saved)
+            await leave(with: nil)
+            return
+        }
         guard let access = store.media.session.openID else { throw CancellationError() }
         var layout = paper(for: ticket.day, page: .original)
         let (entry, prepared) = try await progress.finish(passages, in: ticket, store: store, sealing: sealing) {
-            if closing && !sealing {
-                // A debounce after a failed close may save the reference,
-                // but it cannot establish that the missing file came back.
-                let known = Dictionary($1.flatMap(\.media).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                for file in $0.media where known[file.id] != file { closeChecks.insert(file.id) }
-                if !closeChecks.isEmpty {
-                    do { try await DesktopMedia.checkOriginals($0, ids: closeChecks, in: store.media) }
-                    catch is CancellationError { throw CancellationError() }
-                    catch {
-                        throw JournalFailure.storage("新增附件暂时无法读取。可补回或移除附件，也可在存稿后点「完成」保留缺件。")
-                    }
-                    closeChecks.removeAll()
+            if !closing {
+                do {
+                    let images = try await prepareImages($0.passages.map(\.groupingPhotos), for: ticket.day,
+                                                         in: store.media, recorded: $1)
+                    layout = images?.paper ?? paper(for: ticket.day, page: .original)
+                    return images
+                } catch {
+                    guard !sealing, desk != nil, currentDesk == nil, progress.saved == progress.revision,
+                          !Task.isCancelled else { throw error }
+                    // This visit can no longer be displayed. Verify its originals
+                    // before handing it off, even those recorded by autosave.
                 }
-                return nil as DesktopFirstScreen?
             }
-            let images = try await prepareImages($0.passages.map(\.groupingPhotos), for: ticket.day, in: store.media,
-                                                 recorded: $1)
-            layout = images?.paper ?? paper(for: ticket.day, page: .original)
-            return images
+            checkOnClose($0.media, recorded: closing ? $1 : [])
+            if !closeChecks.isEmpty {
+                do { try await DesktopMedia.checkOriginals($0, ids: closeChecks, in: store.media) }
+                catch is CancellationError { throw CancellationError() }
+                catch {
+                    throw JournalFailure.storage("新增附件暂时无法读取。可补回或移除附件，也可在存稿后点「完成」保留缺件。")
+                }
+                closeChecks.removeAll()
+            }
+            return nil
         }
         if closing || (desk != nil && currentDesk == nil) {
             guard session?.id == ticket.id else { return }
@@ -722,12 +791,29 @@ final class DesktopBook {
         await library?.refresh()
     }
 
-    func remove(discard: Bool) async throws {
-        guard let ticket = session, let store, desk == nil else { return }
-        try await prepareToLeave()
-        defer { resumeAfterTransition() }
-        if discard { try await store.discardConflictedEdit(ticket) } else { try await store.remove(ticket) }
-        await leave(with: nil)
+    func requestRemoval(discard: Bool) {
+        guard !busy, desk == nil, let session, let lock = library?.lock, !lock.covered,
+              let access = lock.access.openID else { return }
+        guard discard == conflicted else {
+            if conflicted { report(EditConflict()) }
+            return
+        }
+        removal = Removal(session: session.id, access: access, discard: discard)
+    }
+
+    func finishRemoval(_ request: Removal, confirmed: Bool) {
+        guard request == removal else { return }
+        removal = nil
+        guard confirmed else { return }
+        run { [self] in
+            guard let ticket = session, ticket.id == request.session, let store, desk == nil,
+                  library?.lock.covered == false, store.media.session.openID == request.access else { return }
+            try await prepareToLeave()
+            defer { resumeAfterTransition() }
+            if request.discard { try await store.discardConflictedEdit(ticket, access: request.access) }
+            else { try await store.remove(ticket, access: request.access) }
+            await leave(with: nil)
+        }
     }
 
     private func leave(with entry: JournalEntry?, images: DesktopFirstScreen? = nil) async {
@@ -736,6 +822,7 @@ final class DesktopBook {
         progress.saved = progress.revision
         confirmRecordings()
         let isolated = desk
+        removal = nil
         session = nil
         passages = []
         focusBlock = nil
@@ -774,46 +861,54 @@ final class DesktopBook {
     // completion retries this handoff. An I/O failure keeps the writer intact
     // so that closing or authenticating can retry without reopening the page.
     private func retireExpiredVisit() {
-        guard desk != nil, currentDesk == nil, !busy, closing == nil else { return }
-        _ = closeVisit()
+        guard desk != nil, currentDesk == nil, !busy, ending == nil else { return }
+        _ = endVisit(closing: true)
     }
 
-    private func closeVisit() -> Task<Void, Error> {
-        if let closing { return closing }
+    private func endVisit(closing: Bool, sealing: Bool = false) -> Task<Void, Error> {
+        if let ending { return ending }
         let task = Task {
-            defer { closing = nil }
-            await DesktopAudio.finish(in: store)
+            defer { ending = nil }
+            if closing { await DesktopAudio.finish(in: store) }
             if editing {
-                try await finish(closing: true)
-            } else if desk != nil {
+                try await finishPage(sealing: sealing, closing: closing)
+            } else if closing, desk != nil {
                 try await prepareToLeave()
                 defer { resumeAfterTransition() }
                 await leave(with: nil)
             }
         }
-        closing = task
+        ending = task
         return task
     }
 
     func commitForClose(afterAuthentication: Bool = false) async throws {
+        if let ending {
+            let visit = desk
+            try await ending.value
+            // Done can leave a temporary visit open for reading.
+            guard let visit, desk === visit, !editing else { return }
+        }
         // An expired, already persisted visit has no visible editor. Once
         // authenticated, let the inbox verify its originals and retain any
         // incomplete visit for recovery instead of blocking the entire library.
         if afterAuthentication, desk != nil, currentDesk == nil, progress.saved == progress.revision {
             closeChecks.removeAll()
         }
-        try await closeVisit().value
+        try await endVisit(closing: true).value
     }
 
-    var canClose: Bool { !conflicted && (!busy || closing != nil) }
+    var canClose: Bool { !busy || ending != nil }
 
     func saveForClose() async -> Bool {
         guard canClose else { return false }
         do {
+            if conflicted { throw EditConflict() }
             try await commitForClose()
             return !editing && desk == nil
         } catch {
-            report(error)
+            if desk == nil, library?.lock.status == .locked { needsUnlockToClose = true }
+            else { report(error) }
             return false
         }
     }
@@ -844,7 +939,7 @@ final class DesktopBook {
     }
 
     func choosePhotos() {
-        guard !busy, let session, let access = store?.media.session.openID else { return }
+        guard canInsertMedia, let session, let access = store?.media.session.openID else { return }
         rememberSelection()
         photoSelection = PhotoSelection(session: session.id, access: access)
         choosingPhoto = true
@@ -857,8 +952,12 @@ final class DesktopBook {
         guard let result, let lock = library?.lock, !lock.concealed,
               desk == nil ? !lock.covered : currentDesk != nil,
               selection.session == session?.id, selection.access == store?.media.session.openID else { return }
-        do { importPhotos(try result.get()) }
-        catch { notice = error.localizedDescription }
+        do {
+            let urls = try result.get()
+            if !urls.isEmpty, importPhotos(urls) == nil {
+                notice = [notice, "未能加入这次选的照片，请稍后重新选择。"].compactMap { $0 }.joined(separator: "\n")
+            }
+        } catch { notice = error.localizedDescription }
     }
 
     func arrange(_ part: UUID, _ block: DiaryBlock, _ command: AttachmentEdit) {
@@ -883,7 +982,7 @@ final class DesktopBook {
                       copy: @escaping @MainActor (URL, MediaVault, UUID) async throws -> MediaFile = {
         try await DesktopMedia.importPhoto($0, into: $1, access: $2)
     }) -> Task<Void, Never>? {
-        guard !urls.isEmpty, let store, let ticket = session, !busy, !conflicted, !store.media.hasActiveWrites else { return nil }
+        guard !urls.isEmpty, canInsertMedia, let store, let ticket = session else { return nil }
         rememberSelection()
         let media = store.media
         guard let point = anchor, let access = media.session.openID,

@@ -2,10 +2,12 @@ import SwiftUI
 
 extension FocusedValues {
     @Entry var desktopBook: DesktopBook?
+    @Entry var audioFocused: Bool?
 }
 
 struct DesktopCommands: Commands {
     @FocusedValue(\.desktopBook) private var book
+    @FocusedValue(\.audioFocused) private var audioFocused
     @Environment(\.openWindow) private var openWindow
 
     private var available: Bool { book?.sheet == nil && book?.busy == false && book?.choosingPhoto == false }
@@ -21,7 +23,7 @@ struct DesktopCommands: Commands {
                 .keyboardShortcut("n", modifiers: [.command, .shift])
             if let book, book.editing {
                 Button("完成书写") { book.run { try await book.finish() } }
-                    .keyboardShortcut(.return).disabled(!available)
+                    .keyboardShortcut(.return).disabled(!available || !book.writingVisible)
             }
         }
         CommandGroup(replacing: .appSettings) {
@@ -38,9 +40,11 @@ struct DesktopCommands: Commands {
                     Button("回到星空") { book.choosingTheme = false }
                         .keyboardShortcut(.escape, modifiers: [])
                 } else if book.editing {
-                    Button("加入照片…") { book.choosePhotos() }.keyboardShortcut("i", modifiers: [.command, .shift])
-                    Button("录音…") { book.present(.audio) }
-                    Button("手绘…") { book.present(.drawing) }
+                    Group {
+                        Button("加入照片…") { book.choosePhotos() }.keyboardShortcut("i", modifiers: [.command, .shift])
+                        Button("录音…") { book.present(.audio) }
+                        Button("手绘…") { book.present(.drawing) }
+                    }.disabled(!book.canInsertMedia)
                 } else if book.desk != nil {
                     if let library = book.library, let day = book.deskPage?.day {
                         Button("继续书写") { book.compose(in: library, day: day, locked: true) }
@@ -55,8 +59,10 @@ struct DesktopCommands: Commands {
                         book.level = .month
                     }.keyboardShortcut("y")
                     if let day = book.page?.day {
-                        Button("读更早一篇") { book.step(1) }.keyboardShortcut(.leftArrow, modifiers: [])
-                        Button("读更近一篇") { book.step(-1) }.keyboardShortcut(.rightArrow, modifiers: [])
+                        Button("读更早一篇") { book.step(1) }
+                            .keyboardShortcut(audioFocused == true ? nil : KeyboardShortcut(.leftArrow, modifiers: []))
+                        Button("读更近一篇") { book.step(-1) }
+                            .keyboardShortcut(audioFocused == true ? nil : KeyboardShortcut(.rightArrow, modifiers: []))
                         Button("留作参照") {
                             if let store = book.store { book.pin(day, in: store) }
                         }.keyboardShortcut("p", modifiers: [.command, .shift])

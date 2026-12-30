@@ -8,12 +8,13 @@ enum FolderIntent: Sendable {
 
 enum FolderFailure: LocalizedError {
     case access, occupied, changedFolder, invalidObject, invalidSecret, exists, waiting, missingPage, localOriginal, unavailable
-    case alreadyConnected, notInitialized, wrongSelection
+    case alreadyConnected, notInitialized, wrongSelection, keychainPermissions
     case sealConflict(Day), writingConflict(Day), reviewChanged
 
     var errorDescription: String? {
         switch self {
         case .access: "暂时无法访问同步文件夹。请检查文件服务，或重新选择原文件夹。"
+        case .keychainPermissions: "无法确认当前版本的钥匙串权限，已暂停同步。请检查应用签名。"
         case .occupied: "这个文件夹已有其他内容。请选择专用的空文件夹。"
         case .alreadyConnected: "这里已有同步记录。请选择「加入已有同步」。"
         case .notInitialized: "这里还没有同步标记。请选首台设备用的文件夹，或等云盘更新后再试。"

@@ -192,22 +192,35 @@ protocol SyncSecrets: Actor {
 }
 
 actor SyncKeychain: SyncSecrets {
-    private func query(_ folderID: String? = nil) -> [String: Any] {
+    // Select one store before any item operation. A failed read never changes it.
+    private static var useDataProtection: Bool {
+        get throws {
+            #if os(macOS) && DIARY_MAC_LOCAL_KEYCHAIN
+            false
+            #elseif os(macOS)
+            switch MacKeychainAccess.current {
+            case .granted: true
+            case .missing: false
+            case .unknown: throw FolderFailure.keychainPermissions
+            }
+            #else
+            true
+            #endif
+        }
+    }
+
+    private func query(_ folderID: String? = nil) throws -> [String: Any] {
         var request: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "Diary") + ".folder-sync.v1"
         ]
-        // Mac builds without a provisioned access group select the login
-        // keychain at build time. Never switch stores on a read failure.
-        #if !os(macOS) || !DIARY_MAC_LOCAL_KEYCHAIN
-        request[kSecUseDataProtectionKeychain as String] = true
-        #endif
+        if try Self.useDataProtection { request[kSecUseDataProtectionKeychain as String] = true }
         request[kSecAttrAccount as String] = folderID
         return request
     }
 
     func savedFolders() throws -> Set<String> {
-        var request = query()
+        var request = try query()
         request[kSecReturnAttributes as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitAll
         var result: CFTypeRef?
@@ -218,12 +231,12 @@ actor SyncKeychain: SyncSecrets {
     }
 
     func remove(_ folderID: String) throws {
-        let status = SecItemDelete(query(folderID) as CFDictionary)
+        let status = SecItemDelete(try query(folderID) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw LockIssue.unavailable }
     }
 
     func load(_ folderID: String) throws -> SyncCipher? {
-        var request = query(folderID)
+        var request = try query(folderID)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -243,11 +256,11 @@ actor SyncKeychain: SyncSecrets {
     }
 
     private func save(_ bytes: Data, for folderID: String) throws {
-        let request = query(folderID)
+        let request = try query(folderID)
         var values: [String: Any] = [kSecValueData as String: bytes]
-        #if !os(macOS) || !DIARY_MAC_LOCAL_KEYCHAIN
-        values[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        #endif
+        if request[kSecUseDataProtectionKeychain as String] != nil {
+            values[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        }
         let result = SecItemUpdate(request as CFDictionary, values as CFDictionary)
         if result == errSecItemNotFound {
             let item = request.merging(values) { _, new in new }

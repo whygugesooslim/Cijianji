@@ -31,6 +31,11 @@ enum ExportKind: String, CaseIterable, Identifiable, Sendable {
     var id: Self { self }
 }
 
+struct ExportSelectionChanged: LocalizedError {
+    let availableDays: [Day]
+    var errorDescription: String? { "所选日记有缺失，请重新选择导出日期。" }
+}
+
 private extension LibraryIO {
     func readArchive<T: Sendable>(_ file: URL, restoring: Bool = false,
                                   _ body: @Sendable (URL) throws -> T) async throws -> T {
@@ -299,7 +304,9 @@ private extension TransferLibrary {
             try db.checkAccess()
         }
         try check()
-        let selected = try db.days().reversed().filter(days.contains)
+        let available = try db.days()
+        let selected = available.reversed().filter(days.contains)
+        guard selected.count == days.count else { throw ExportSelectionChanged(availableDays: available) }
         guard let first = selected.first, let last = selected.last else { throw JournalFailure.invalid }
         let title = selected.count == 1 ? first.description : "\(first) 至 \(last)"
         let suffix = kind == .pdf ? ".pdf" : kind == .text ? ".txt" : ""

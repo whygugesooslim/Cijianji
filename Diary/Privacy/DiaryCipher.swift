@@ -4,7 +4,7 @@ import Foundation
 
 enum LockIssue: Error, Equatable {
     case unavailable, faceUnavailable, faceLocked, faceFailed, invalidPassword, invalidKey, wrongGroup, expired
-    case waiting(Int), faceChanged, ownerFailed
+    case waiting(Int), faceChanged, ownerFailed, quickPermission, quickSaveFailed
 }
 
 private enum PasswordKey {

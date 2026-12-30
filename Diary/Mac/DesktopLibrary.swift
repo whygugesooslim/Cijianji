@@ -166,6 +166,7 @@ final class DesktopLibrary: LockPresentation {
 
     func claim(_ book: DesktopBook, writing: Bool) -> Bool {
         if let owner = writer ?? settings, owner !== book {
+            if writing, owner.editing, !owner.writingVisible { owner.showingReference = false }
             owner.window?.makeKeyAndOrderFront(nil)
             return false
         }
@@ -255,7 +256,7 @@ final class DesktopLibrary: LockPresentation {
         }
     }
 
-    func deactivate(protected: Bool = true) {
+    func deactivate(protected: Bool = true, at time: ContinuousClock.Instant = .now) {
         lock.deactivate()
         sync?.active = false
         watchFolder()
@@ -267,10 +268,9 @@ final class DesktopLibrary: LockPresentation {
             if !protected { departure?.protected = false }
             return
         }
-        // An authentication dialog can temporarily take key focus.
-        guard !lock.busy || !protected else { return }
-        guard let writer else { lock.leave(protectedData: protected); return }
-        let id = UUID(), left = ContinuousClock.now
+        if protected && lock.deferDepartureDuringPrompt(at: time) { return }
+        guard let writer else { lock.leave(at: time, protectedData: protected); return }
+        let id = UUID()
         departure = (id, protected, false)
         writer.editor?.commitComposition()
         Task { [weak self] in
@@ -279,7 +279,7 @@ final class DesktopLibrary: LockPresentation {
             await writer.flush()
             guard let pending = departure, pending.id == id else { return }
             departure = nil
-            lock.leave(at: left, protectedData: pending.protected)
+            lock.leave(at: time, protectedData: pending.protected)
             if pending.returning { activate() }
         }
     }

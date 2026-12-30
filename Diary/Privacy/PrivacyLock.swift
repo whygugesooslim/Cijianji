@@ -10,6 +10,8 @@ extension LockIssue: LocalizedError {
         switch self {
         case .unavailable: "暂时无法读取钥匙串，请解锁设备后重试。"
         case .faceUnavailable: "请先在系统设置中启用\(DiaryBiometry.name)，并允许「\(DiaryApp.displayName)」使用。"
+        case .quickPermission: "当前版本没有使用快捷解锁所需的钥匙串权限，请使用日记密码。"
+        case .quickSaveFailed: "未能保存快捷解锁凭据，请稍后重试。"
         case .faceChanged: "请先用日记密码解锁，再到应用锁设置中重新授权\(DiaryBiometry.name)。"
         case .ownerFailed: "请通过设备验证后再试。"
         case .faceLocked: "\(DiaryBiometry.name) 暂时锁定，请用设备密码解锁设备后重试。"
@@ -166,10 +168,9 @@ final class PrivacyLock {
     private var recovered = false
     var options: LockOptions { credential?.policy ?? LockOptions() }
     var writingKey: Data? { status == .locked ? credential?.writingKey : nil }
-    static var suggestedMethod: UnlockMethod {
-        let face = LAContext()
-        return face.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-            && face.hasDiaryBiometry ? .face : .password
+    var unlockMethods: UnlockMethods {
+        UnlockMethods(biometry: (try? LAContext().checkDiaryBiometry()) != nil,
+                      quickAccess: faceKeys.accessIssue == nil)
     }
     private(set) var concealed = false
     private(set) var busy = false
@@ -243,13 +244,10 @@ final class PrivacyLock {
         let face = LAContext()
         defer { face.invalidate() }
         face.localizedFallbackTitle = ""
-        let policy = LAPolicy.deviceOwnerAuthenticationWithBiometrics
-        var reason: NSError?
-        guard face.canEvaluatePolicy(policy, error: &reason), face.hasDiaryBiometry else {
-            throw faceError(reason, fallback: .faceUnavailable)
-        }
+        try face.checkDiaryBiometry()
         do {
-            return try await face.evaluatePolicy(policy, localizedReason: "验证\(DiaryBiometry.short)以保护日记")
+            return try await face.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
+                                                 localizedReason: "验证\(DiaryBiometry.short)以保护日记")
         } catch {
             throw faceError(error, fallback: .faceFailed)
         }
@@ -328,7 +326,39 @@ final class PrivacyLock {
 
     func deactivate() { concealed = true }
 
+    #if os(macOS)
+    @ObservationIgnored private var verifyingSystem = false
+    private var promptDeparture: ContinuousClock.Instant?
+
+    func showsUnlockPanel(submitting ticket: Int?) -> Bool {
+        status == .locked && (!concealed || (promptDeparture != nil && ticket == revision))
+    }
+
+    // A system challenge can take focus. Keep the first departure in case
+    // the user switches apps instead of returning from the prompt.
+    func deferDepartureDuringPrompt(at time: ContinuousClock.Instant) -> Bool {
+        guard verifyingSystem else { return false }
+        if promptDeparture == nil { promptDeparture = time }
+        return true
+    }
+    #endif
+
+    private func systemCheck<T>(_ check: @MainActor () async throws -> T) async throws -> T {
+        #if os(macOS)
+        guard !concealed, !Task.isCancelled else { throw LockIssue.expired }
+        verifyingSystem = true
+        defer {
+            verifyingSystem = false
+            if let promptDeparture { leave(at: promptDeparture) }
+        }
+        #endif
+        return try await check()
+    }
+
     func leave(at time: ContinuousClock.Instant = .now, protectedData: Bool = true) {
+        #if os(macOS)
+        promptDeparture = nil
+        #endif
         concealed = true
         if awaySince == nil {
             awaySince = time
@@ -353,6 +383,9 @@ final class PrivacyLock {
     }
 
     func activate(at time: ContinuousClock.Instant = .now, protectedData: Bool) {
+        #if os(macOS)
+        promptDeparture = nil
+        #endif
         checkReturn(at: time, protectedData: protectedData)
         awaySince = nil
         expiredWhileAway = false
@@ -507,11 +540,12 @@ final class PrivacyLock {
         if case .password = proof, waitSeconds > 0 { throw LockIssue.waiting(waitSeconds) }
         switch proof {
         case .recovery:
-            guard try await verifyOwner() else { throw LockIssue.ownerFailed }
+            guard try await systemCheck(verifyOwner) else { throw LockIssue.ownerFailed }
         case .firstSetup:
-            if setup != .password, try await !verifyFace() { throw LockIssue.faceFailed }
+            if setup == .face, let issue = faceKeys.accessIssue { throw issue }
+            if setup != .password, try await !systemCheck(verifyFace) { throw LockIssue.faceFailed }
         case .password:
-            if options.method == .both && !(status == .open && recovered), try await !verifyFace() {
+            if options.method == .both && !(status == .open && recovered), try await !systemCheck(verifyFace) {
                 throw LockIssue.faceFailed
             }
         }
@@ -563,7 +597,8 @@ final class PrivacyLock {
             master = try await require(proof)
         } else {
             guard current.policy.method == .face, let grant = current.faceGrant else { throw LockIssue.faceChanged }
-            master = try await grant.open(in: faceKeys)
+            if let issue = faceKeys.accessIssue { throw issue }
+            master = try await systemCheck { try await grant.open(in: faceKeys) }
         }
         try validate(ticket)
         guard var next = credential else { throw LockIssue.expired }
@@ -580,26 +615,28 @@ final class PrivacyLock {
 
     func configure(_ settings: LockOptions, password: String, renew: Bool = false) async throws {
         guard !busy, status == .open, enabled, settings.valid else { throw LockIssue.expired }
+        let authorizing = settings.method != options.method || renew
+        if authorizing, settings.method == .face, let issue = faceKeys.accessIssue { throw issue }
         busy = true
         defer { busy = false }
         let ticket = revision
         let master = try await require(.password(password))
         try validate(ticket)
         guard var next = credential, master == (try access.read()) else { throw LockIssue.expired }
-        if settings.method != .password, (settings.method != options.method || renew),
-           (options.method != .both || recovered), try await !verifyFace() { throw LockIssue.faceFailed }
+        if settings.method != .password, authorizing,
+           (options.method != .both || recovered), try await !systemCheck(verifyFace) { throw LockIssue.faceFailed }
         try validate(ticket)
         next.options = settings
-        if renew || settings.method != options.method { next.faceGrant = nil }
-        try await persist(next, master: master, ticket: ticket)
+        if settings.method != .face { next.faceGrant = nil }
+        try await persist(next, master: master, ticket: ticket, renew: renew)
         recovered = false
     }
 
-    private func persist(_ candidate: LockCredential, master: SymmetricKey, ticket: Int) async throws {
+    private func persist(_ candidate: LockCredential, master: SymmetricKey, ticket: Int, renew: Bool = false) async throws {
         var next = candidate
         next.writingKey = try WritingEnvelope.publicKey(master)
         let old = credential?.faceGrant?.id
-        if next.policy.method == .face && next.faceGrant == nil {
+        if next.policy.method == .face && (credential?.policy.method != .face || renew) {
             next.faceGrant = try await FaceGrant.create(master: master, in: faceKeys)
         }
         do {

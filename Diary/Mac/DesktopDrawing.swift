@@ -125,9 +125,17 @@ struct DesktopDrawing: View {
         .privacySensitive()
         .disabled(saving != nil || !active)
         .interactiveDismissDisabled(saving != nil)
-        .onChange(of: active) { _, enabled in if !enabled { clear(); dismiss() } }
+        .onChange(of: active) { _, visible in
+            // The canvas can disappear before DragGesture reports the end of a stroke.
+            // Keep completed strokes and the undo history until the sheet itself closes.
+            guard !visible, live != nil else { return }
+            live = nil
+            if strokes.isEmpty, redo.isEmpty, let start { ended(start); self.start = nil }
+        }
         .onDisappear { clear() }
-        .alert("手绘保存未完成，请重试", isPresented: $failed) { Button("好") {} }
+        .alert("手绘保存未完成，请重试", isPresented: Binding(
+            get: { active && failed }, set: { failed = $0 }
+        )) { Button("好") {} }
     }
 
     private var paper: some View {
@@ -207,7 +215,7 @@ struct DesktopDrawing: View {
     }
 
     private func save() {
-        guard active, let start, canInsert, saving == nil, let access = media.session.openID else { return }
+        guard active, let start, canInsert, saving == nil, prepared == nil, let access = media.session.openID else { return }
         media.beginWriteActivity()
         saving = Task { [strokes] in
             defer {
@@ -229,7 +237,7 @@ struct DesktopDrawing: View {
                     try? media.removeOriginal(at: media.url(for: file))
                     throw error
                 }
-                dismiss()
+                if !Task.isCancelled, media.session.openID == access { dismiss() }
             } catch {
                 if !Task.isCancelled && media.session.openID == access { failed = true }
             }

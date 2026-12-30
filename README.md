@@ -9,7 +9,7 @@
 写几句话，放一张照片，留一段声音或一幅手绘。写过的日子，散在云层、星河与水面里。<br>
 此间集是 iPhone、iPad 和 Mac 上的个人日记本。日记默认留在本机，无需注册账号。
 
-**2.0.0（50）** · [三端源码 · main](https://github.com/whygugesooslim/Cijianji/tree/main) · [下载源码 ZIP](https://github.com/whygugesooslim/Cijianji/archive/refs/heads/main.zip) · [从源码运行](#从源码运行)
+**2.0.3（53）** · [三端源码 · main](https://github.com/whygugesooslim/Cijianji/tree/main) · [下载源码 ZIP](https://github.com/whygugesooslim/Cijianji/archive/refs/heads/main.zip) · [从源码运行](#从源码运行)
 
 <p>
   <img src="https://img.shields.io/badge/平台-iOS%2026+%20%7C%20iPadOS%2026+%20%7C%20macOS%2026+-2E465E?style=flat-square" alt="iOS 26+ | iPadOS 26+ | macOS 26+">
@@ -42,14 +42,18 @@ open Diary.xcodeproj
 
 选好方案和运行目标后按 `⌘R`。两个应用都直接引用随仓库提供的本地 Swift 包 [DiaryDomain](DiaryDomain/Package.swift)，共用日期、落笔、封存和合并规则。保留它与工程的相对位置即可，无须单独安装。首次构建需联网获取 [SQLCipher.swift](https://github.com/sqlcipher/SQLCipher.swift/tree/4.22.0)。两个方案都会自动[准备选景图](Tools/Scenery/bake.sh)，Mac 方案还会[生成应用图标](Tools/mac_icon.py)。
 
-**更新已有安装时，保留原应用标识、签名团队和钥匙串设置。** 更新前，先在原应用中导出并验证加密备份，确认已妥善保存对应的恢复密钥。
+构建 Mac Release 版时，请在 Xcode 中选择开发团队，用同一团队的 Apple Development 证书签署应用和 SQLCipher（在 Xcode 26.3 下实测，本地临时签名可以运行默认的 Debug 版，Release 版启动时却无法加载 SQLCipher）。
+
+**更新已有安装时，保留原应用标识、签名团队、钥匙串访问权限和已有的编译条件（包括原先设置的 `DIARY_MAC_LOCAL_KEYCHAIN`）。** 更新前，先在原应用中导出并验证加密备份，确认已妥善保存对应的恢复密钥。
 
 <details>
 <summary>首次安装与 Mac 钥匙串设置</summary>
 
 iPhone 和 iPad 模拟器无需个人签名配置。用自己的团队签名时，在 Xcode 登录 Apple 账号，将 [Config/Local.xcconfig.example](Config/Local.xcconfig.example) 复制为 `Config/Local.xcconfig`，填入自己的 `DIARY_BUNDLE_ID` 和 `DEVELOPMENT_TEAM`。[工程配置](Config/Diary.xcconfig)会读取这个本地文件，Mac 目标自动为应用标识加上 `.mac`。
 
-首次构建 Mac 版时，若签名配置未提供钥匙串访问组，在 `DiaryMac` 目标的 `SWIFT_ACTIVE_COMPILATION_CONDITIONS` 中保留已有条件并追加 `DIARY_MAC_LOCAL_KEYCHAIN`，让同步密钥存入登录钥匙串。配置了访问组的 Mac 版默认使用数据保护钥匙串。读写失败时应用不会自动切换钥匙串。
+首次在 Mac 上本地运行，选 `DiaryMac` 和 My Mac，直接按 `⌘R` 即可使用文件夹同步。默认构建根据签名权限保存同步密钥，有钥匙串访问组或应用标识权限时使用数据保护钥匙串，两者都没有时使用登录钥匙串。已设置 `DIARY_MAC_LOCAL_KEYCHAIN` 的版本继续使用登录钥匙串。权限无法确认时会提示，读写失败时不会切换钥匙串。快捷解锁另需可用的生物识别和数据保护钥匙串权限。
+
+若首次连接中断，原文件夹里已有 `Cijian.sync`，请选择「加入已有同步」，选回原文件夹。需要输入密钥时，请填写原来的八组同步恢复密钥。备份恢复密钥不能代替它。
 
 </details>
 

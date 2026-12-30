@@ -15,6 +15,7 @@ struct DesktopSky: NSViewRepresentable {
     var limited = false
     var level: Binding<SkyLevel> = .constant(.home)
     let onRead: (Day) -> Void
+    var onCancelRead: () -> Void = {}
     let onPreview: (Day?) -> Void
     let onPin: (Day) -> Void
     let onCompose: () -> Void
@@ -217,14 +218,23 @@ final class DesktopSkyView: NSView {
                 content.level.wrappedValue = .home
             }
         }
-        if active && (previous != active || changedMode) { takeFocus() }
+        if active && (!previous || changedMode) {
+            if !previous, let editor = window?.firstResponder as? NSTextView,
+               editor is DesktopTextView || DesktopSearch.owns(editor) {
+                // The outgoing text view can outlive the transition back to the sky.
+                Task { @MainActor [weak self, weak editor] in self?.takeFocus(leaving: editor) }
+            } else { takeFocus() }
+        }
         if renderer?.art.theme != next.theme { prepare(at: scroll.position) }
         refreshClock()
         drawScene()
     }
 
-    private func takeFocus() {
-        guard interactive, let window, !(window.firstResponder is NSText), window.firstResponder !== self else { return }
+    private func takeFocus(leaving editor: NSTextView? = nil) {
+        guard interactive, let window, window.firstResponder !== self else { return }
+        if let text = window.firstResponder as? NSText {
+            guard let editor, text === editor, !editor.hasMarkedText() else { return }
+        }
         window.makeFirstResponder(self)
     }
 
@@ -537,6 +547,7 @@ final class DesktopSkyView: NSView {
             monthOrigin = scroll.position
             scroll.position = timeline.entries[focus].distance
         }
+        if preview != nil, target != level { clearInput(immediate: report) }
         selected = nil
         pointer = nil
         contact = nil
@@ -557,6 +568,7 @@ final class DesktopSkyView: NSView {
         if level == .home {
             let next = i + (older ? 1 : -1)
             guard timeline.entries.indices.contains(next) else { return }
+            content.onCancelRead()
             selected = next
             if !spots.contains(where: { $0.index == next }) {
                 scroll.position = timeline.entries[next].distance
@@ -566,6 +578,7 @@ final class DesktopSkyView: NSView {
                 content.onPreview(preview)
             }
         } else if let focus, let next = timeline.adjacent(to: focus, level: level, older: older) {
+            content.onCancelRead()
             self.focus = next
             if motion {
                 let fade = CATransition()
@@ -740,7 +753,7 @@ final class DesktopSkyView: NSView {
         case 53:
             if preview != nil { preview = nil; refreshClock(); content.onPreview(nil) }
             else if level != .home { go(level == .year ? .month : .home) }
-            else { selected = nil; drawScene() }
+            else { content.onCancelRead(); selected = nil; drawScene() }
         case 123, 126: step(older: true)
         case 124, 125: step(older: false)
         default:

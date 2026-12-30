@@ -299,7 +299,8 @@ actor JournalStore {
 
     // Retain the live editor and its media until the user has copied or
     // explicitly discarded the unsaved work. Never delete the other edit.
-    func discardConflictedEdit(_ ticket: EditSession) throws {
+    func discardConflictedEdit(_ ticket: EditSession, access: UUID? = nil) throws {
+        if let access, access != media.session.openID { throw CancellationError() }
         guard conflicted, session?.id == ticket.id else { throw JournalFailure.expired }
         session = nil
         closing = nil
@@ -332,6 +333,17 @@ actor JournalStore {
         guard session?.id == ticket.id, lastRevision == -1 else { return }
         session = nil
         try finishAbandonedOpening()
+    }
+
+    // Locking may already have closed the database. Only release the exact
+    // persisted draft (or an unchanged opening), without writing or sealing.
+    func releaseLockedEdit(_ ticket: EditSession, revision: Int) throws {
+        guard writing == nil, media.session.locked, !media.hasActiveWrites,
+              session?.id == ticket.id, !conflicted, closing == nil, WritingWindow().includes(ticket.day),
+              lastRevision == revision || (lastRevision == -1 && revision == 0) else {
+            throw JournalFailure.busy
+        }
+        session = nil
     }
 
     struct DraftChanged: LocalizedError {
@@ -454,7 +466,8 @@ actor JournalStore {
         return entry
     }
 
-    func remove(_ ticket: EditSession, at now: Date = .now, zone: TimeZone = .current) throws {
+    func remove(_ ticket: EditSession, at now: Date = .now, zone: TimeZone = .current, access: UUID? = nil) throws {
+        if let access, access != media.session.openID { throw CancellationError() }
         guard writing == nil else { throw JournalFailure.busy }
         guard let current = session, current.id == ticket.id else { throw JournalFailure.expired }
         var entry = current.entry
@@ -462,7 +475,10 @@ actor JournalStore {
         try noteExpiry(window, at: now)
         guard closing == nil, entry.editable(in: window) else { throw JournalFailure.sealed }
         try entry.setContent([], at: now)
-        try edit { try db.put(entry) }
+        try edit {
+            try db.put(entry)
+            if let access, access != media.session.openID { throw CancellationError() }
+        }
         session = nil
     }
 

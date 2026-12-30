@@ -1,6 +1,8 @@
 import AudioToolbox
 import AVFAudio
+import CryptoKit
 import DiaryDomain
+import Observation
 import SwiftUI
 import XCTest
 @testable import DiaryMac
@@ -12,17 +14,98 @@ private actor ClosedKeychain: CredentialStorage {
 
 private actor MemoryCredentials: CredentialStorage {
     private var value: LockCredential?
+    private var beforeRead: (@MainActor @Sendable () -> Void)?
     init(minutes: Int?, recovery: RecoveryCode = RecoveryCode()) throws {
         var record = try LockCredential(password: "654321", kind: .sixDigits, recovery: recovery)
         record.options = LockOptions(method: .password, minutes: minutes)
         value = record
     }
-    func load() -> LockCredential? { value }
+    func onNextRead(_ action: @escaping @MainActor @Sendable () -> Void) { beforeRead = action }
+    func load() -> LockCredential? {
+        if let beforeRead {
+            self.beforeRead = nil
+            DispatchQueue.main.sync { beforeRead() }
+        }
+        return value
+    }
     func set(_ credential: LockCredential?) { value = credential }
 }
 
 @MainActor
 final class WindowTests: XCTestCase {
+    func testMacKeychainAccessNeedsReadableSigningEntitlements() {
+        XCTAssertEqual(MacKeychainAccess(entitlements: nil), .unknown)
+        XCTAssertEqual(MacKeychainAccess(entitlements: ["keychain-access-groups": "invalid"]), .unknown)
+        XCTAssertEqual(MacKeychainAccess(entitlements: ["com.apple.application-identifier": ""]), .unknown)
+        XCTAssertEqual(MacKeychainAccess(entitlements: [:]), .missing)
+        XCTAssertEqual(MacKeychainAccess(entitlements: ["keychain-access-groups": ["sample.group"]]), .granted)
+        XCTAssertEqual(MacKeychainAccess(entitlements: ["com.apple.application-identifier": "sample.app"]), .granted)
+    }
+
+    func testQuickUnlockNeedsBothBiometryAndKeychainAccess() {
+        let noTouch = UnlockMethods(biometry: false, quickAccess: true)
+        XCTAssertEqual(noTouch.suggested, .password)
+        XCTAssertEqual(noTouch.choices(keeping: nil), [.password])
+        XCTAssertEqual(noTouch.choices(keeping: .both), [.password, .both])
+        let noGroup = UnlockMethods(biometry: true, quickAccess: false)
+        XCTAssertEqual(noGroup.suggested, .password)
+        XCTAssertEqual(noGroup.choices(keeping: nil), [.password, .both])
+        XCTAssertEqual(noGroup.choices(keeping: .face), UnlockMethod.allCases)
+        XCTAssertFalse(noGroup.allows(.face))
+        let ready = UnlockMethods(biometry: true, quickAccess: true)
+        XCTAssertEqual(ready.suggested, .face)
+        XCTAssertEqual(ready.choices(keeping: nil), UnlockMethod.allCases)
+    }
+
+    func testFailedQuickAuthorizationKeepsTheOriginalLock() async throws {
+        actor Keys: FaceKeyStore {
+            let accessIssue: LockIssue?
+            var saved: (UUID, SymmetricKey)?
+            init(_ issue: LockIssue? = nil) { accessIssue = issue }
+            func add(_ key: SymmetricKey, for id: UUID) throws {
+                guard saved == nil else { throw LockIssue.quickSaveFailed }
+                saved = (id, key)
+            }
+            func read(_ id: UUID) throws -> SymmetricKey {
+                guard let saved, saved.0 == id else { throw LockIssue.faceChanged }
+                return saved.1
+            }
+            func remove(_ id: UUID) { if saved?.0 == id { saved = nil } }
+        }
+        let code = RecoveryCode(), storage = try MemoryCredentials(minutes: 1, recovery: code)
+        let keys = Keys()
+        let lock = PrivacyLock(storage: storage, faceKeys: keys, verifyFace: { true })
+        await lock.start()
+        try await lock.unlock(password: "654321")
+        let master = try lock.access.read()
+        try await lock.configure(.init(method: .face), password: "654321")
+        let original = await storage.load()
+        do { try await lock.configure(lock.options, password: "654321", renew: true); XCTFail() }
+        catch LockIssue.quickSaveFailed {}
+        let retained = await storage.load()
+        XCTAssertEqual(retained, original)
+        lock.lockNow()
+        try await lock.unlockWithFace()
+        XCTAssertEqual(try lock.access.read(), master)
+
+        let limited = PrivacyLock(storage: storage, faceKeys: Keys(.quickPermission),
+                                  verifyFace: { XCTFail(); return false }, verifyOwner: { true })
+        await limited.start()
+        do { try await limited.unlockWithFace(); XCTFail() } catch LockIssue.quickPermission {}
+        try await limited.unlock(password: "654321")
+        try await limited.configure(.init(method: .face, minutes: 15), password: "654321")
+        let changed = await storage.load()
+        XCTAssertEqual(changed?.faceGrant, original?.faceGrant)
+        XCTAssertEqual(changed?.policy, .init(method: .face, minutes: 15))
+        do { try await limited.configure(limited.options, password: "654321", renew: true); XCTFail() }
+        catch LockIssue.quickPermission {}
+        limited.lockNow()
+        try await limited.unlock(recovery: code.compact)
+        XCTAssertEqual(try limited.access.read(), master)
+        try await limited.configure(.init(method: .password), password: "654321")
+        XCTAssertEqual(limited.options.method, .password)
+    }
+
     func testUnitHostStartsWithoutTheDesktopApp() {
         XCTAssertEqual(DiaryMain.launch, .unitTests)
         let args = ["-DiaryUI", "-DiaryLibrary", UUID().uuidString]
@@ -58,12 +141,18 @@ final class WindowTests: XCTestCase {
         let window = NSWindow(contentRect: CGRect(x: 130, y: 120, width: 720, height: 530),
                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         let book = DesktopBook()
-        let root = NSHostingView(rootView: Color.clear.overlay { DesktopHost(book: book).ignoresSafeArea() })
+        let page = Button("写下此刻") {}
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
+            .modifier(DesktopWindowFrame(book: book))
+            .environment(\.accessibilityEnabled, true)
+        let root = NSHostingView(rootView: page)
         window.contentView = root
         window.minSize = CGSize(width: 410, height: 460)
         window.setFrame(CGRect(x: 130, y: 120, width: 720, height: 530), display: true)
         root.layoutSubtreeIfNeeded()
-        let host = try XCTUnwrap(window.delegate as? DesktopHost.Host)
+        XCTAssertTrue(window.delegate is DesktopHost.Host)
+        XCTAssertTrue(book.window === window)
         let start = window.frame
         let w = start.width, h = start.height
         func event(_ type: NSEvent.EventType, _ p: CGPoint) throws -> NSEvent {
@@ -71,17 +160,21 @@ final class WindowTests: XCTestCase {
                                              windowNumber: window.windowNumber, context: nil, eventNumber: 0,
                                              clickCount: 1, pressure: 1))
         }
-        let parent = try XCTUnwrap(host.superview)
-        XCTAssertNil(host.hitTest(parent.convert(CGPoint(x: w/2, y: h/2), from: nil)))
+        let parent = try XCTUnwrap(root.superview)
+        let center = window.convertPoint(toScreen: CGPoint(x: w/2, y: h/2))
+        let button = root.accessibilityHitTest(center) as AnyObject?
+        XCTAssertEqual(button?.accessibilityRole?(), .button)
+        // Exercise the content layer. AppKit owns the system frame and the close button.
         for x in [6, w/2, w-6] {
             for y in [6, h/2, h-6] where x != w/2 || y != h/2 {
                 let p = CGPoint(x: x, y: y)
                 root.layoutSubtreeIfNeeded()
-                XCTAssertTrue(host.hitTest(parent.convert(p, from: nil)) === host, "\(p), \(host.bounds)")
-                host.mouseDown(with: try event(.leftMouseDown, p))
+                let hit = root.hitTest(parent.convert(p, from: nil))
+                let handle = try XCTUnwrap(hit as? DesktopWindowFrame.Handle)
+                handle.mouseDown(with: try event(.leftMouseDown, p))
                 let target = CGPoint(x: x + (x < w/2 ? 40 : -40), y: y + (y < h/2 ? 25 : -25))
-                host.mouseDragged(with: try event(.leftMouseDragged, target))
-                host.mouseUp(with: try event(.leftMouseUp, target))
+                handle.mouseDragged(with: try event(.leftMouseDragged, target))
+                handle.mouseUp(with: try event(.leftMouseUp, target))
                 XCTAssertEqual(window.frame.minX, start.minX + (x < w/2 ? 40 : 0))
                 XCTAssertEqual(window.frame.maxX, start.maxX - (x > w/2 ? 40 : 0))
                 XCTAssertEqual(window.frame.minY, start.minY + (y < h/2 ? 25 : 0))
@@ -510,6 +603,38 @@ final class WindowTests: XCTestCase {
         XCTAssertTrue(try WritingInbox.pending(library.root).isEmpty)
     }
 
+    func testSavedVisitRetiresWhenRelockingInterruptsItsPreview() async throws {
+        let lock = PrivacyLock(storage: try MemoryCredentials(minutes: 0))
+        let (library, book, main) = try await protectedWindow(lock)
+        defer { library.detach(book) }
+        lock.lockNow()
+        book.compose(in: library, locked: true)
+        try await waitForPage { !book.busy }
+        let desk = try XCTUnwrap(book.currentDesk)
+        let day = try XCTUnwrap(book.session?.day)
+        let file = MediaFile(name: "檐下.png", width: 7, height: 5)
+        let bytes = try samplePNG()
+        try desk.media.save(bytes, as: file)
+        book.edit(try XCTUnwrap(book.passages.first?.id)) { $0.blocks = [DiaryBlock(kind: .photo, assets: [file])] }
+        await book.flush()
+        let saved = await desk.session?.entry
+        XCTAssertEqual(saved?.media, [file])
+        try await DesktopFirstScreen.$beforeDecode.withValue({ _ in
+            lock.lockNow()
+            XCTAssertNil(book.currentDesk)
+            throw JournalFailure.unavailableMedia
+        }) {
+            try await book.finish()
+        }
+        XCTAssertNil(library.writer)
+        XCTAssertTrue(desk.media.session.locked)
+        try await lock.unlock(password: "654321")
+        await library.open()
+        let merged = try await main.entry(day)
+        XCTAssertEqual(merged?.media, [file])
+        XCTAssertEqual(try main.media.load(file), bytes)
+    }
+
     func testShortCoverKeepsTheDeskButFailedRetirementStaysHiddenUntilRetry() async throws {
         let lock = PrivacyLock(storage: try MemoryCredentials(minutes: nil))
         let library = DesktopLibrary(root: try isolatedRoot().appending(path: "Notebook"), lock: lock)
@@ -636,10 +761,26 @@ final class WindowTests: XCTestCase {
         XCTAssertNil(book.notice)
         XCTAssertEqual(book.photoSelection, current)
         book.choosingPhoto = false // SwiftUI can dismiss the picker before delivering its result.
+        XCTAssertFalse(book.canInsertMedia)
         book.finishSelection(current, with: .success([photo]))
-        try await waitForPage { !store.media.hasActiveWrites }
-        XCTAssertEqual(book.passages.flatMap(\.media).count, 1)
+        let refresh = expectation(description: "照片导入结束后刷新插入入口")
+        let enabled = withObservationTracking { book.canInsertMedia } onChange: { refresh.fulfill() }
+        XCTAssertFalse(enabled)
+        book.choosePhotos()
+        book.present(.audio)
+        book.present(.drawing)
         XCTAssertNil(book.photoSelection)
+        XCTAssertNil(book.sheet)
+        await fulfillment(of: [refresh], timeout: 2)
+        XCTAssertEqual(book.passages.flatMap(\.media).count, 1)
+        XCTAssertTrue(book.canInsertMedia)
+        book.choosePhotos()
+        let next = try XCTUnwrap(book.photoSelection)
+        store.media.beginWriteActivity()
+        book.finishSelection(next, with: .success([photo]))
+        store.media.endWriteActivity()
+        XCTAssertTrue(book.notice?.contains("重新选择") == true)
+        XCTAssertTrue(book.canInsertMedia)
         try await book.commitForClose()
     }
 
@@ -700,6 +841,85 @@ final class WindowTests: XCTestCase {
         XCTAssertFalse(lock.concealed)
     }
 
+    func testPasswordChangeCannotOutlastImmediateLock() async throws {
+        let storage = try MemoryCredentials(minutes: 0)
+        let lock = PrivacyLock(storage: storage)
+        let (library, book, store) = try await protectedWindow(lock)
+        defer { library.detach(book) }
+        let original = await storage.load()
+        let borrowed = try store.media.borrowing(XCTUnwrap(lock.access.openID))
+        book.present(.privacy)
+        await storage.onNextRead {
+            XCTAssertTrue(lock.busy)
+            library.deactivate()
+            library.activate()
+            XCTAssertEqual(lock.status, .locked)
+            XCTAssertTrue(borrowed.session.locked)
+        }
+        do {
+            _ = try await lock.prepare(.password("654321"), password: "987654", kind: .sixDigits)
+            XCTFail()
+        } catch LockIssue.expired {}
+        let retained = await storage.load()
+        XCTAssertTrue(retained == original)
+        XCTAssertNil(lock.access.openID)
+        try await lock.unlock(password: "654321")
+        XCTAssertTrue(borrowed.session.locked)
+    }
+
+    func testSystemPromptDistinguishesReturnFromSleepAndContinuedAbsence() async throws {
+        enum Outcome { case returned, cancelled, sleeping, stillAway }
+        for outcome in [Outcome.returned, .cancelled, .sleeping, .stillAway] {
+            let minutes = outcome == .stillAway ? 1 : 0
+            weak var owner: DesktopLibrary?
+            var checks = 0
+            let lock = PrivacyLock(storage: try MemoryCredentials(minutes: minutes), verifyFace: {
+                let library = try XCTUnwrap(owner)
+                checks += 1
+                let ticket = library.lock.revision
+                library.deactivate(at: .now - .seconds(70))
+                XCTAssertTrue(library.lock.covered)
+                XCTAssertEqual(library.lock.showsUnlockPanel(submitting: ticket), library.lock.status == .locked)
+                XCTAssertFalse(library.lock.showsUnlockPanel(submitting: nil))
+                XCTAssertFalse(library.lock.showsUnlockPanel(submitting: ticket - 1))
+                library.deactivate()
+                if outcome == .stillAway { return true }
+                if outcome == .sleeping { library.deactivate(protected: false) }
+                library.activate()
+                if outcome == .cancelled { throw CancellationError() }
+                return true
+            })
+            let (library, book, _) = try await protectedWindow(lock)
+            owner = library
+            defer { library.detach(book) }
+            let prior = try XCTUnwrap(lock.access.openID)
+            do {
+                try await lock.configure(.init(method: .both, minutes: minutes), password: "654321")
+                XCTAssertEqual(outcome, .returned)
+                XCTAssertEqual(lock.access.openID, prior)
+                lock.lockNow()
+                lock.deactivate()
+                do { try await lock.unlock(password: "654321"); XCTFail() } catch LockIssue.expired {}
+                XCTAssertEqual(checks, 1)
+                library.activate()
+                try await lock.unlock(password: "654321")
+                XCTAssertEqual(checks, 2)
+            } catch is CancellationError {
+                XCTAssertEqual(outcome, .cancelled)
+                XCTAssertEqual(lock.access.openID, prior)
+            } catch LockIssue.expired {
+                XCTAssertTrue(outcome == .sleeping || outcome == .stillAway)
+                if outcome == .stillAway {
+                    XCTAssertTrue(lock.inBackground)
+                    library.activate()
+                }
+                XCTAssertNil(lock.access.openID)
+                XCTAssertEqual(lock.status, .locked)
+            }
+            XCTAssertEqual(lock.options.method, outcome == .returned ? .both : .password)
+        }
+    }
+
     func testSleepDuringSaveRevokesAccessBeforeReturningAndPreservesDraft() async throws {
         let lock = PrivacyLock(storage: try MemoryCredentials(minutes: nil))
         let root = try isolatedRoot().appending(path: "Notebook")
@@ -743,6 +963,38 @@ final class WindowTests: XCTestCase {
         try await writer.finish()
         library.detach(writer)
         await store.closeIfLocked()
+    }
+
+    func testExportRejectsDaysRemovedBeforeGeneration() async throws {
+        let root = try isolatedRoot()
+        let store = try JournalStore(folder: root), writer = try JournalStore(folder: root)
+        let now = try XCTUnwrap(Day("2026-12-26")).date(in: .gmt)
+        let window = WritingWindow(now: now, zone: .gmt)
+        for day in [window.yesterday, window.today] {
+            let ticket = try await store.begin(day, at: now, zone: .gmt)
+            let part = Passage(beganAt: now, blocks: [DiaryBlock(text: day.description)])
+            _ = try await store.save([part], in: ticket, revision: 1, mode: .finish, at: now, zone: .gmt)
+        }
+        let selected = Set(try await store.days())
+        XCTAssertEqual(selected.count, 2)
+        let ticket = try await writer.begin(window.today, at: now, zone: .gmt)
+        try await writer.remove(ticket, at: now, zone: .gmt)
+
+        for kind in ExportKind.allCases {
+            let progress = Progress(totalUnitCount: -1)
+            do {
+                let partial = try await store.export(kind, days: selected, progress: progress)
+                partial.discard()
+                XCTFail("\(kind) 漏了一天仍然导出成功")
+            } catch let change as ExportSelectionChanged {
+                XCTAssertEqual(change.availableDays, [window.yesterday])
+                XCTAssertEqual(progress.completedUnitCount, 0)
+                XCTAssertEqual(progress.totalUnitCount, -1)
+            }
+        }
+        let retry = try await store.export(.text, days: [window.yesterday])
+        defer { retry.discard() }
+        XCTAssertTrue(try String(contentsOf: retry.file, encoding: .utf8).contains(window.yesterday.description))
     }
 
     func testReopenCleansOnlyAbandonedOwnedTransfers() throws {
@@ -910,6 +1162,16 @@ final class WindowTests: XCTestCase {
         return try XCTUnwrap(book.passages.last?.id, book.notice ?? "落笔失败")
     }
 
+    private func protectedWindow(_ lock: PrivacyLock) async throws -> (DesktopLibrary, DesktopBook, JournalStore) {
+        let library = DesktopLibrary(root: try isolatedRoot().appending(path: "Notebook"), lock: lock)
+        let book = DesktopBook()
+        library.attach(book)
+        await lock.start()
+        try await lock.unlock(password: "654321")
+        await library.open()
+        return (library, book, try XCTUnwrap(library.store))
+    }
+
     func testWritingDateMatchesBothLinesOfTheReadingPage() async throws {
         let library = DesktopLibrary(root: try isolatedRoot(), lock: PrivacyLock(storage: ClosedKeychain()))
         let book = DesktopBook()
@@ -941,6 +1203,11 @@ final class WindowTests: XCTestCase {
                     let area = window.convertToScreen(view.convert(rect, to: nil))
                     let elements = try XCTUnwrap(view.accessibilityChildrenInNavigationOrder())
                     XCTAssertEqual(elements.filter { area.contains($0.accessibilityFrame()) }.count, 1)
+                    let tools = area.offsetBy(dx: area.width, dy: 0)
+                    let frames = elements.map { $0.accessibilityFrame() }.filter { tools.contains($0) }
+                    let insert = try XCTUnwrap(frames.min { $0.minX < $1.minX })
+                    XCTAssertGreaterThanOrEqual(insert.width, 32)
+                    XCTAssertGreaterThanOrEqual(insert.height, 36)
                 }
                 let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: rect))
                 view.cacheDisplay(in: rect, to: image)
@@ -1042,12 +1309,14 @@ final class WindowTests: XCTestCase {
         _ = try await store.save([part], in: ticket, revision: 1, mode: .finish)
         let id = try await start(book, in: library, day: today)
         book.edit(id) { $0.blocks[0].text = "傍晚下了雨。" }
+        book.typing = true
         var commits = 0
         try await DraftProgress.$didCommit.withValue({
             commits += 1
             window.setContentSize(.init(width: commits == 1 ? 640 : 920, height: 680))
         }) {
             try await book.changeDay()
+            XCTAssertFalse(book.typing)
             XCTAssertEqual(book.firstScreen?.paper, book.paper(for: yesterday, page: .writing))
             XCTAssertEqual(book.firstScreen?.paper.size.width, 640)
             try await book.finish(sealing: true)
@@ -1074,11 +1343,17 @@ final class WindowTests: XCTestCase {
         try store.media.save(samplePNG(), as: file)
         let id = try await start(book, in: library, day: day)
         book.edit(id) { $0.blocks = [DiaryBlock(kind: .photo, text: "刚写的图注", assets: [file])] }
+        var close: Task<Bool, Never>?
+        @MainActor func requestClose() {
+            XCTAssertTrue(book.busy && book.canClose)
+            close = Task.immediate {
+                let accepted = await book.saveForClose()
+                XCTAssertFalse(book.busy)
+                return accepted
+            }
+        }
         try await DesktopFirstScreen.$beforeDecode.withValue({ _ in
-            XCTAssertTrue(book.busy)
-            XCTAssertFalse(book.canClose)
-            let accepted = await book.saveForClose()
-            XCTAssertFalse(accepted)
+            requestClose()
             library.deactivate()
             let end = ContinuousClock.now + .seconds(2)
             while try await store.entry(day) == nil, ContinuousClock.now < end {
@@ -1092,10 +1367,24 @@ final class WindowTests: XCTestCase {
         }) {
             do { try await book.finish(sealing: true); XCTFail() } catch JournalFailure.unavailableMedia {}
         }
+        let failed = await close?.value
+        XCTAssertEqual(failed, false)
         XCTAssertTrue(book.editing && !book.busy)
         book.edit(id) { $0.blocks[0].text = "改过的图注" }
-        try await book.finish()
-        XCTAssertEqual(book.page?.passages.first?.plainText, "改过的图注")
+        for sealing in [false, true] {
+            if sealing { _ = try await start(book, in: library, day: day) }
+            var commits = 0
+            try await DraftProgress.$didCommit.withValue({ commits += 1 }) {
+                try await DesktopFirstScreen.$beforeDecode.withValue({ _ in requestClose() }) {
+                    try await book.finish(sealing: sealing)
+                }
+            }
+            let accepted = await close?.value
+            XCTAssertEqual(accepted, true)
+            XCTAssertEqual(commits, 1)
+            XCTAssertEqual(book.page?.passages.first?.plainText, "改过的图注")
+            XCTAssertEqual(book.page?.manualSeal != nil, sealing)
+        }
     }
 
     func testScrolledImageBlocksOnlyASealThatStillReferencesIt() async throws {
@@ -1210,11 +1499,13 @@ final class WindowTests: XCTestCase {
     }
 
     func testTypingContinuesBeforeTextAfterMedia() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let library = DesktopLibrary(root: root, lock: PrivacyLock(storage: ClosedKeychain()))
+        let lock = PrivacyLock(storage: try MemoryCredentials(minutes: nil))
+        let library = DesktopLibrary(root: try isolatedRoot().appending(path: "Notebook"), lock: lock)
         let book = DesktopBook()
         library.attach(book)
+        defer { library.detach(book) }
+        await lock.start()
+        try await lock.unlock(password: "654321")
         await library.open()
         let id = try await start(book, in: library, day: WritingWindow().today)
         let media = try XCTUnwrap(book.store?.media)
@@ -1235,7 +1526,14 @@ final class WindowTests: XCTestCase {
 
         book.edit(id) { $0.blocks[0].text = "甲🌊乙" }
         let first = field(try XCTUnwrap(book.passages.first?.blocks.first))
-        first.setSelectedRange(NSRange(location: 1, length: 2))
+        let selection = NSRange(location: 1, length: 2)
+        first.setSelectedRange(selection)
+        await library.lockNow()
+        window.contentView = nil
+        try await lock.unlock(password: "654321")
+        let restored = field(try XCTUnwrap(book.passages.first?.blocks.first))
+        XCTAssertEqual(restored.selectedRange(), selection)
+        XCTAssertFalse(window.firstResponder === restored)
         book.rememberSelection()
         XCTAssertEqual(book.anchor?.offset, 3)
         let file = try await DiaryImages.store(samplePNG(), in: media, drawing: true)
@@ -1434,13 +1732,44 @@ final class WindowTests: XCTestCase {
         }
     }
 
-    func testCloseChecksNewOriginalsWithoutPreparingAReader() async throws {
-        let library = DesktopLibrary(root: try isolatedRoot(), lock: PrivacyLock(storage: ClosedKeychain()))
-        let book = DesktopBook()
-        library.attach(book)
+    func testLockedCloseReleasesOnlyThePersistedDraft() async throws {
+        let lock = PrivacyLock(storage: try MemoryCredentials(minutes: 0))
+        let (library, book, store) = try await protectedWindow(lock)
         defer { library.detach(book) }
-        await library.open()
-        let store = try XCTUnwrap(library.store), day = WritingWindow().today
+        let day = WritingWindow().today
+        let id = try await start(book, in: library, day: day)
+        book.edit(id) { $0.blocks[0].text = "已存的字" }
+        await library.lockNow()
+        let saved = await book.saveForClose()
+        XCTAssertTrue(saved)
+        XCTAssertNil(library.writer)
+        XCTAssertNil(lock.access.openID)
+        try await lock.unlock(password: "654321")
+        let next = try await start(book, in: library, day: day)
+        XCTAssertEqual(book.passages.first?.plainText, "已存的字")
+        let other = try JournalDatabase(folder: library.root, key: lock.access.read(), role: .maintenance)
+        try other.execute("BEGIN IMMEDIATE")
+        book.edit(next) { $0.blocks[0].text = "未能存下的字" }
+        await library.lockNow()
+        try other.execute("ROLLBACK")
+        other.close()
+        let held = await book.saveForClose()
+        XCTAssertFalse(held)
+        XCTAssertTrue(book.needsUnlockToClose && book.editing && library.writer === book)
+        XCTAssertEqual(book.passages.last?.plainText, "未能存下的字")
+        try await lock.unlock(password: "654321")
+        XCTAssertFalse(book.needsUnlockToClose)
+        let retried = await book.saveForClose()
+        XCTAssertTrue(retried)
+        let kept = try await store.entry(day)
+        XCTAssertEqual(kept?.passages.map(\.plainText), ["已存的字", "未能存下的字"])
+    }
+
+    func testCloseChecksNewOriginalsWithoutPreparingAReader() async throws {
+        let lock = PrivacyLock(storage: try MemoryCredentials(minutes: 0))
+        let (library, book, store) = try await protectedWindow(lock)
+        defer { library.detach(book) }
+        let day = WritingWindow().today
         let old = MediaFile(name: "旧图.png", width: 7, height: 5)
         let added = MediaFile(name: "新图.png", width: 7, height: 5)
         let ticket = try await store.begin(day)
@@ -1455,6 +1784,11 @@ final class WindowTests: XCTestCase {
             await book.flush()
             let stored = try await store.entry(day)
             XCTAssertEqual(stored?.media, [old, added])
+            await library.lockNow()
+            let held = await book.saveForClose()
+            XCTAssertFalse(held)
+            XCTAssertTrue(book.needsUnlockToClose)
+            try await lock.unlock(password: "654321")
             let retried = await book.saveForClose()
             XCTAssertFalse(retried)
             XCTAssertTrue(book.notice?.contains("完成") == true)
@@ -1478,6 +1812,52 @@ final class WindowTests: XCTestCase {
         try await book.finish()
         XCTAssertEqual(book.page?.media, [old, added, missing])
         XCTAssertNil(library.writer)
+    }
+
+    func testWritingRequestRestoresHiddenEditorAndSelection() async throws {
+        let library = DesktopLibrary(root: try isolatedRoot(), lock: PrivacyLock(storage: ClosedKeychain()))
+        let writer = DesktopBook(), reader = DesktopBook()
+        library.attach(writer)
+        library.attach(reader)
+        defer { library.detach(reader); library.detach(writer) }
+        await library.open()
+        let store = try XCTUnwrap(library.store), days = WritingWindow()
+        let prior = try await store.begin(days.yesterday)
+        _ = try await store.save([Passage(blocks: [DiaryBlock(text: "参照")])], in: prior, revision: 1, mode: .finish)
+        writer.pin(days.yesterday, in: store)
+        try await waitForPage { writer.reference != nil }
+        _ = try await start(writer, in: library, day: days.today)
+        let view = NSHostingView(rootView: DesktopSpread(book: writer, store: store, entry: try XCTUnwrap(writer.page), active: true))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 853, height: 620),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        defer { window.contentView = nil }
+        view.layoutSubtreeIfNeeded()
+        try await waitForPage { writer.editor != nil && writer.focusBlock == nil }
+        let input = try XCTUnwrap(writer.editor), range = NSRange(location: 1, length: 1)
+        input.insertText("甲乙丙", replacementRange: input.selectedRange())
+        input.setSelectedRange(range)
+        writer.showingReference = true
+        try await waitForPage { !input.pageActive && window.firstResponder !== input }
+        XCTAssertFalse(writer.writingVisible)
+        XCTAssertFalse(writer.canInsertMedia)
+        writer.choosePhotos()
+        XCTAssertNil(writer.photoSelection)
+        XCTAssertNil(writer.importPhotos([library.root.appending(path: "隐藏时拖放.png")]))
+        try await writer.finish()
+        XCTAssertTrue(writer.editing)
+        window.setContentSize(.init(width: 854, height: 620))
+        try await waitForPage { writer.canInsertMedia && window.firstResponder === input }
+        XCTAssertEqual(input.selectedRange(), range)
+        window.setContentSize(.init(width: 853, height: 620))
+        try await waitForPage { !writer.writingVisible && window.firstResponder !== input }
+        reader.compose(in: library)
+        try await waitForPage { writer.writingVisible && window.firstResponder === input }
+        XCTAssertEqual(input.selectedRange(), range)
+        XCTAssertTrue(writer.comparing && writer.canInsertMedia)
+        input.insertText("丁", replacementRange: input.selectedRange())
+        XCTAssertEqual(writer.passages.last?.plainText, "甲丁丙")
+        try await writer.finish()
     }
 
     func testWindowClaimAndImmediateCloseBeforeDebounce() async throws {
@@ -1558,16 +1938,42 @@ final class WindowTests: XCTestCase {
         XCTAssertNil(other.page)
     }
 
-    func testCloseCannotOverwriteANewerSavedPage() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let library = DesktopLibrary(root: root, lock: PrivacyLock(storage: ClosedKeychain()))
-        let book = DesktopBook()
-        library.attach(book)
-        await library.open()
+    func testDeleteNeedsCurrentConfirmationAfterUnlockOrCancellation() async throws {
+        let lock = PrivacyLock(storage: try MemoryCredentials(minutes: 0))
+        let (library, book, store) = try await protectedWindow(lock)
+        defer { library.detach(book) }
         let day = WritingWindow().today
         let id = try await start(book, in: library, day: day)
-        let other = try JournalStore(folder: root)
+        book.edit(id) { $0.blocks[0].text = "只删这一天" }
+        await book.flush()
+        book.requestRemoval(discard: false)
+        let before = try XCTUnwrap(book.removal)
+        await library.lockNow()
+        XCTAssertNil(book.removal)
+        try await lock.unlock(password: "654321")
+        book.requestRemoval(discard: false)
+        let cancelled = try XCTUnwrap(book.removal)
+        book.finishRemoval(cancelled, confirmed: false)
+        book.requestRemoval(discard: false)
+        let current = try XCTUnwrap(book.removal)
+        book.finishRemoval(before, confirmed: true)
+        book.finishRemoval(cancelled, confirmed: true)
+        XCTAssertEqual(book.removal, current)
+        let kept = try await store.entry(day)
+        XCTAssertEqual(kept?.passages.first?.plainText, "只删这一天")
+        book.finishRemoval(current, confirmed: true)
+        try await waitForPage { !book.editing && !book.busy }
+        let removed = try await store.entry(day)
+        XCTAssertTrue(removed?.isEmpty ?? true)
+    }
+
+    func testCloseCannotOverwriteANewerSavedPage() async throws {
+        let lock = PrivacyLock(storage: try MemoryCredentials(minutes: 0))
+        let (library, book, _) = try await protectedWindow(lock)
+        defer { library.detach(book) }
+        let day = WritingWindow().today
+        let id = try await start(book, in: library, day: day)
+        let other = try JournalStore(folder: library.root, access: VaultSession(lock.access.read()))
         let ticket = try await other.begin(day)
         let remote = Passage(beganAt: .now, blocks: [DiaryBlock(text: "稍后落下的新稿")])
         _ = try await other.save([remote], in: ticket, revision: 1, mode: .finish)
@@ -1577,7 +1983,19 @@ final class WindowTests: XCTestCase {
         XCTAssertTrue(book.conflicted)
         XCTAssertTrue(book.editing)
         XCTAssertEqual(book.passages.last?.plainText, "旧窗未存的那一行")
-        try await book.remove(discard: true)
+        book.requestRemoval(discard: true)
+        let before = try XCTUnwrap(book.removal)
+        await library.lockNow()
+        XCTAssertNil(book.removal)
+        book.finishRemoval(before, confirmed: true)
+        let locked = await book.saveForClose()
+        XCTAssertFalse(locked)
+        XCTAssertTrue(book.needsUnlockToClose)
+        try await lock.unlock(password: "654321")
+        XCTAssertEqual(book.passages.last?.plainText, "旧窗未存的那一行")
+        book.requestRemoval(discard: true)
+        book.finishRemoval(try XCTUnwrap(book.removal), confirmed: true)
+        try await waitForPage { !book.editing && !book.busy }
         let kept = try await other.entry(day)
         XCTAssertEqual(kept?.passages.map(\.plainText), ["稍后落下的新稿"])
         XCTAssertNil(library.writer)
@@ -1667,6 +2085,23 @@ final class WindowTests: XCTestCase {
         defer { library.detach(book) }
         await library.open()
         let store = try XCTUnwrap(library.store)
+        book.preview(other, in: store)
+        try await waitForPage { book.peek?.day == other }
+        DesktopFirstScreen.$beforeDecode.withValue({ _ in
+            throw JournalFailure.storage("暂读后打开失败")
+        }) { book.read(other, in: store) }
+        try await waitForPage { book.notice != nil }
+        book.notice = nil
+        XCTAssertNil(book.peek)
+        DesktopFirstScreen.$beforeDecode.withValue({ _ in
+            book.showThemes()
+            throw JournalFailure.storage("已离开阅读")
+        }) { book.read(other, in: store) }
+        try await waitForPage { book.choosingTheme }
+        XCTAssertNil(book.notice)
+        XCTAssertNil(book.page)
+        book.choosingTheme = false
+
         book.read(day, in: store)
         try await waitForPage { book.page?.day == day }
         DesktopFirstScreen.$beforeDecode.withValue({ _ in
@@ -1777,6 +2212,38 @@ final class WindowTests: XCTestCase {
         XCTAssertEqual(book.readingDays, [recent, held, early])
     }
 
+    func testReopeningSearchFocusesTheRetainedFieldOnlyWhileSearching() async throws {
+        let library = DesktopLibrary(root: try isolatedRoot(), lock: PrivacyLock(storage: ClosedKeychain()))
+        let book = DesktopBook()
+        library.attach(book)
+        defer { library.detach(book) }
+        await library.open()
+        book.searchHistory()
+        let search = DesktopSearch(book: book, store: try XCTUnwrap(library.store), revision: library.revision)
+        let view = NSHostingView(rootView: search)
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 920, height: 570),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        defer { window.contentView = nil }
+        func focused() -> Bool {
+            view.layoutSubtreeIfNeeded()
+            guard let editor = window.firstResponder as? NSTextView else { return false }
+            return DesktopSearch.owns(editor)
+        }
+        try await waitForPage { focused() }
+
+        // Keep the field mounted as it would be during the transition back to the sky.
+        book.searching = false
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        book.searchHistory()
+        view.layoutSubtreeIfNeeded()
+        book.searching = false
+        await Task.yield()
+        XCTAssertFalse(focused())
+        book.searchHistory()
+        try await waitForPage { focused() }
+    }
+
     func testSearchPreviewRejectsStaleDraftAfterFirstHitMoves() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1878,8 +2345,12 @@ final class WindowTests: XCTestCase {
         let access = try XCTUnwrap(store.media.session.openID)
         let bytes = try samplePNG()
         for file in [first, second] { try store.media.save(bytes, as: file) }
+        XCTAssertEqual(book.paper(for: day, page: .original).size.height, 540)
         book.pin(held, in: store)
         try await waitForPage { book.reference?.day == held }
+        let narrow = CGSize(width: 853, height: 540 - DesktopPaper.pageSwitchHeight)
+        XCTAssertEqual(book.paper(for: day, page: .writing).size, narrow)
+        XCTAssertEqual(book.paper(for: held, page: .original, paired: true).size, narrow)
         XCTAssertNil(book.referenceImages)
         DesktopFirstScreen.$beforeDecode.withValue({ file in
             XCTAssertNil(book.page)
@@ -1887,7 +2358,7 @@ final class WindowTests: XCTestCase {
             window.setContentSize(.init(width: 854, height: 540))
         }) { book.read(day, in: store) }
         try await waitForPage { book.comparing }
-        XCTAssertEqual(book.referenceImages?.paper.size.width, 427)
+        XCTAssertEqual(book.referenceImages?.paper.size, CGSize(width: 427, height: 540))
         let initial = try XCTUnwrap(book.referenceImages)
         XCTAssertNotNil(initial.image(first, access: access))
         DesktopFirstScreen.$beforeDecode.withValue({ file in

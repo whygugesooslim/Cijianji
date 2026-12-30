@@ -160,7 +160,7 @@ final class SkyInputTests: XCTestCase {
         var read: Day?, preview: Day?
         var scene = DesktopSky(days: days, focus: nil, theme: .nebula,
                                level: Binding(get: { level }, set: { level = $0 }),
-                               onRead: { read = $0 }, onPreview: { preview = $0 },
+                               onRead: { read = $0 }, onCancelRead: { read = nil }, onPreview: { preview = $0 },
                                onPin: { _ in }, onCompose: {}, onBlank: {})
         let window = KeyWindow(contentRect: CGRect(x: 0, y: 0, width: 660, height: 490),
                                styleMask: .borderless, backing: .buffered, defer: false)
@@ -211,6 +211,7 @@ final class SkyInputTests: XCTestCase {
         // AppKit measures accessibility frames from the bottom of the screen.
         XCTAssertGreaterThan(light.accessibilityFrame().midY, newer.accessibilityFrame().midY)
         view.keyDown(with: try key(125, "\u{F701}"))
+        XCTAssertNil(read)
         view.keyDown(with: enter)
         XCTAssertEqual(read, days[december.count])
         view.keyDown(with: try key(126, "\u{F700}"))
@@ -240,5 +241,7 @@ final class SkyInputTests: XCTestCase {
             view.keyDown(with: enter)
             XCTAssertEqual(read, day)
         }
+        view.keyDown(with: try key(53, "\u{1B}"))
+        XCTAssertNil(read)
     }
 }

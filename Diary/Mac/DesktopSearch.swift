@@ -2,14 +2,13 @@ import DiaryDomain
 import SwiftUI
 
 struct DesktopSearch: View {
-    @Bindable var book: DesktopBook
+    let book: DesktopBook
     let store: JournalStore
     let revision: Int
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.scenePhase) private var phase
     @State private var composing = false
     @State private var calendar = false
-    @State private var refocus = 0
     @State private var matches: [Match] = []
     @State private var resolved: SearchRequest?
     @State private var failure: String?
@@ -20,6 +19,10 @@ struct DesktopSearch: View {
     private struct Selection: Hashable {
         let query: SearchRequest
         let hit: Match
+    }
+
+    static func owns(_ editor: NSTextView) -> Bool {
+        (editor.delegate as? NSTextField)?.delegate is SearchEntry.Coordinator
     }
 
     private var request: SearchRequest? {
@@ -76,7 +79,7 @@ struct DesktopSearch: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .task(id: hover) {
-                    guard split, let request, request == resolved, let hover, hover != book.selectedResult else { return }
+                    guard let request, request == resolved, let hover, hover != book.selectedResult else { return }
                     try? await Task.sleep(for: .milliseconds(135))
                     if !Task.isCancelled, request == self.request, current, self.hover == hover { book.selectedResult = hover }
                 }
@@ -90,7 +93,10 @@ struct DesktopSearch: View {
         .onChange(of: book.search.trimmingCharacters(in: .whitespacesAndNewlines)) { book.selectedResult = nil }
         .onChange(of: book.filter) { book.selectedResult = nil }
         .onChange(of: book.searchDates) { book.selectedResult = nil }
-        .onChange(of: request) { book.cancelSearchOpen() }
+        .onChange(of: request) {
+            hover = nil
+            if book.searching { book.cancelOpening() }
+        }
         .task(id: request) { await search() }
         .onKeyPress(keys: [.escape, .upArrow, .downArrow, .return]) { press in
             let responder = book.window?.firstResponder
@@ -105,10 +111,10 @@ struct DesktopSearch: View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").font(.system(size: 16, weight: .light))
                 .foregroundStyle(WritingInk.moon.opacity(0.65))
-            SearchEntry(text: $book.search, composing: $composing, focus: refocus, key: key)
+            SearchEntry(book: book, composing: $composing, key: key)
                 .frame(maxWidth: .infinity)
             if !book.search.isEmpty && !composing {
-                Button { book.search = ""; refocus += 1 } label: {
+                Button { book.search = ""; book.searchFocus += 1 } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(WritingInk.moon.opacity(0.44))
                         .frame(width: 28, height: 36).contentShape(Rectangle())
                 }.accessibilityLabel("清空检索词")
@@ -134,7 +140,7 @@ struct DesktopSearch: View {
     private func apply(_ dates: ClosedRange<Day>?) {
         book.searchDates = dates
         calendar = false
-        refocus += 1
+        book.searchFocus += 1
     }
 
     private func close() {
@@ -143,6 +149,7 @@ struct DesktopSearch: View {
 
     private func open(_ match: Match) {
         guard current, matches.contains(match) else { return }
+        hover = nil
         book.selectedResult = match.id
         if (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.shift) {
             book.pin(match.id, in: store, late: match.late)
@@ -280,7 +287,7 @@ struct DesktopSearch: View {
             book.selectedResult = first.id
         }
         failure = nil
-        hover = nil
+        if let hover, !rows.contains(where: { $0.id == hover }) { self.hover = nil }
     }
 
     private func search() async {
@@ -409,15 +416,14 @@ private struct SearchDates: View {
 
 /// Leave marked text and the candidate window entirely in the field editor.
 private struct SearchEntry: NSViewRepresentable {
-    @Binding var text: String
+    let book: DesktopBook
     @Binding var composing: Bool
-    let focus: Int
     let key: (KeyEquivalent) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSTextField {
-        let field = NSTextField()
+        let field = Field()
         field.delegate = context.coordinator
         field.isBordered = false
         field.drawsBackground = false
@@ -437,21 +443,37 @@ private struct SearchEntry: NSViewRepresentable {
     func updateNSView(_ field: NSTextField, context: Context) {
         let delegate = context.coordinator
         delegate.entry = self
-        if (field.currentEditor() as? NSTextView)?.hasMarkedText() != true, field.stringValue != text { field.stringValue = text }
-        if delegate.focus != focus {
-            delegate.focus = focus
-            Task { @MainActor [weak field] in
-                guard let field else { return }
-                if field.currentEditor() == nil { field.window?.makeFirstResponder(field) }
-                delegate.styleEditor(of: field)
-            }
+        if (field.currentEditor() as? NSTextView)?.hasMarkedText() != true, field.stringValue != book.search {
+            field.stringValue = book.search
+        }
+        delegate.requestFocus(in: field)
+    }
+
+    final class Field: NSTextField {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            (delegate as? Coordinator)?.requestFocus(in: self)
         }
     }
 
     @MainActor final class Coordinator: NSObject, NSTextFieldDelegate {
         var entry: SearchEntry
-        var focus: Int?
+        private var focus: Int?
         init(_ entry: SearchEntry) { self.entry = entry }
+
+        // A field can survive the fade back to the sky, or be updated before it has a window.
+        func requestFocus(in field: NSTextField) {
+            let book = entry.book, request = book.searchFocus
+            guard focus != request, let window = field.window else { return }
+            focus = request
+            Task { @MainActor [weak field, weak window] in
+                guard let field, let window, field.window === window, book.searching, book.searchFocus == request,
+                      book.peek == nil, book.sheet == nil, book.library?.lock.covered == false,
+                      (window.firstResponder as? NSTextView)?.hasMarkedText() != true else { return }
+                if field.currentEditor() == nil { window.makeFirstResponder(field) }
+                self.styleEditor(of: field)
+            }
+        }
 
         func controlTextDidBeginEditing(_ note: Notification) {
             if let field = note.object as? NSTextField { styleEditor(of: field) }
@@ -466,12 +488,12 @@ private struct SearchEntry: NSViewRepresentable {
         func controlTextDidChange(_ note: Notification) {
             guard let field = note.object as? NSTextField else { return }
             entry.composing = (field.currentEditor() as? NSTextView)?.hasMarkedText() == true
-            if !entry.composing { entry.text = field.stringValue }
+            if !entry.composing { entry.book.search = field.stringValue }
         }
 
         func controlTextDidEndEditing(_ note: Notification) {
             entry.composing = false
-            if let field = note.object as? NSTextField { entry.text = field.stringValue }
+            if let field = note.object as? NSTextField { entry.book.search = field.stringValue }
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {

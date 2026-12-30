@@ -9,7 +9,7 @@
 A few lines, a photo, a voice recording, a sketch. The days you write about appear among clouds, stars, and ripples on the water.<br>
 Cijianji is a personal journal for iPhone, iPad, and Mac. Entries stay on your device by default. There’s no account to create in the app.
 
-**2.0.0 (build 50)** · [Source on main](https://github.com/whygugesooslim/Cijianji/tree/main) · [Download source ZIP](https://github.com/whygugesooslim/Cijianji/archive/refs/heads/main.zip) · [Build from source](#build-from-source)
+**2.0.3 (build 53)** · [Source on main](https://github.com/whygugesooslim/Cijianji/tree/main) · [Download source ZIP](https://github.com/whygugesooslim/Cijianji/archive/refs/heads/main.zip) · [Build from source](#build-from-source)
 
 <p>
   <img src="https://img.shields.io/badge/Platforms-iOS%2026+%20%7C%20iPadOS%2026+%20%7C%20macOS%2026+-2E465E?style=flat-square" alt="iOS 26+ | iPadOS 26+ | macOS 26+">
@@ -42,14 +42,18 @@ open Diary.xcodeproj
 
 Choose the scheme and destination, then press `⌘R`. Both apps depend on [DiaryDomain](DiaryDomain/Package.swift), a local Swift package in this repository. It handles dates, individual passages, sealing, and merging. Keep the package next to the Xcode project. Xcode resolves it locally and downloads [SQLCipher.swift](https://github.com/sqlcipher/SQLCipher.swift/tree/4.22.0) on the first build. Both schemes [generate theme previews](Tools/Scenery/bake.sh) automatically. The Mac scheme also [generates the app icon](Tools/mac_icon.py).
 
-**When updating an existing installation, keep its bundle identifier, signing team, and keychain settings.** Before updating, export and verify an encrypted backup in the installed app and make sure you have the matching recovery key.
+For Mac Release builds, select your development team in Xcode and use Apple Development signing from that team for both the app and SQLCipher (in tests with Xcode 26.3, ad hoc signing worked for the default Debug build but prevented Release from loading SQLCipher at launch).
+
+**When updating, keep the original bundle identifier, signing team, keychain entitlements, and compilation conditions, including `DIARY_MAC_LOCAL_KEYCHAIN` if previously set.** Before updating, export and verify an encrypted backup in the installed app and make sure you have the matching recovery key.
 
 <details>
 <summary>First install and Mac keychain settings</summary>
 
 The iPhone and iPad simulators need no personal signing configuration. To sign with your own team, sign in to your Apple Account in Xcode, copy [Config/Local.xcconfig.example](Config/Local.xcconfig.example) to `Config/Local.xcconfig`, and set `DIARY_BUNDLE_ID` and `DEVELOPMENT_TEAM`. The [project configuration](Config/Diary.xcconfig) loads this local file. The Mac target appends `.mac` to the bundle identifier.
 
-For a first Mac build without a provisioned keychain access group, append `DIARY_MAC_LOCAL_KEYCHAIN` to `SWIFT_ACTIVE_COMPILATION_CONDITIONS` on the `DiaryMac` target, keeping the existing conditions. This stores the folder sync key in the login keychain. Builds with an access group use the data protection keychain by default. The app does not switch keychains when a read or write fails.
+For a first local Mac build, select `DiaryMac` and My Mac, then press `⌘R`. Folder sync needs no extra build settings. By default, the app stores the sync key in the data protection keychain if the signed app has a keychain access group or application identifier entitlement. With neither, it uses the login keychain. Builds with `DIARY_MAC_LOCAL_KEYCHAIN` set continue to use the login keychain. The app reports unreadable entitlements and never switches keychains after a read or write failure. Quick unlock requires both available biometrics and access to the data protection keychain.
+
+If initial setup was interrupted and the folder already contains `Cijian.sync`, choose “Join Existing Sync” (加入已有同步) and select the same folder. If prompted, enter all eight groups of the original sync recovery key. The backup recovery key is separate.
 
 </details>
 

@@ -14,7 +14,7 @@ struct DesktopSpread: View {
     var body: some View {
         GeometryReader { geometry in
             let paired = !preview && book.comparing && book.desk == nil
-            let size = PaperMeasure.viewport(geometry.size, paired: paired)
+            let size = DesktopPaper.viewport(geometry.size, paired: paired)
             let split = paired && size.width < geometry.size.width
             let other = paired && book.showingReference && !split
             ZStack(alignment: .leading) {
@@ -34,7 +34,8 @@ struct DesktopSpread: View {
                     .allowsHitTesting(!other && !preview)
                     .offset(x: split ? size.width : 0)
             }
-            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+            .onChange(of: split, initial: true) { _, value in book.spreadIsSplit = value }
             .overlay(alignment: .bottom) {
                 if paired && !split, let reference = book.reference {
                     Button {
@@ -44,7 +45,7 @@ struct DesktopSpread: View {
                             .font(.custom("Georgia", size: 13)).padding(.horizontal, 18).padding(.vertical, 10)
                             .modifier(WritingGlass(shape: Capsule()))
                     }
-                    .buttonStyle(.plain).padding(.bottom, 16).help("切换两页")
+                    .buttonStyle(.plain).frame(height: DesktopPaper.pageSwitchHeight, alignment: .top).help("切换两页")
                 }
             }
             .animation(quiet ? nil : .easeInOut(duration: 0.24), value: other)
@@ -99,7 +100,7 @@ struct DesktopPage: View {
                     .padding(.top, size.height > 530 ? 24 : 16)
                     .frame(height: paper.header)
                     .onHover { hovering = $0 }
-                    .disabled(book.busy)
+                    .disabled(book.busy || (writing && !active))
             }
             ScrollViewReader { reader in
                 ScrollView {
@@ -180,7 +181,7 @@ struct DesktopPage: View {
                         Button(entry.day == window.today ? "写昨天" : "写今天") { book.run { try await book.changeDay() } }
                     }
                     if !entry.isEmpty || parts.contains(where: { !$0.isEmpty }) {
-                        Button("删除整篇", role: .destructive) { book.confirmRemove = true }
+                        Button("删除整篇", role: .destructive) { book.requestRemoval(discard: false) }
                     }
                 } label: { calendar.accessibilityElement(children: .combine) }
                 // The borderless pop-up extracts only the first Text of the date.
@@ -249,9 +250,13 @@ struct DesktopPage: View {
                 Button("加入照片", systemImage: "photo") { book.choosePhotos() }
                 Button("录音", systemImage: "mic") { book.present(.audio) }
                 Button("手绘", systemImage: "scribble") { book.present(.drawing) }
-            } label: { JournalGlyph.add.frame(width: 19, height: 19).frame(width: 32, height: 36) }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("插入照片、声音或手绘")
-            .accessibilityLabel("插入")
+            } label: {
+                JournalGlyph.add.frame(width: 19, height: 19)
+                    .frame(width: 32, height: 36).contentShape(Rectangle())
+            }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("插入照片、录音或手绘").help("插入照片、录音或手绘")
+            .disabled(!book.canInsertMedia)
             Button { palette.toggle() } label: { JournalGlyph.type.frame(width: 21, height: 21).frame(width: 32, height: 36) }
                 .buttonStyle(.plain).accessibilityLabel("文字格式").help("文字格式")
                 .popover(isPresented: $palette) {
@@ -283,7 +288,8 @@ struct DesktopPage: View {
                     let caption = block.supportsCaption && (writing || !block.text.isEmpty)
                     let audio = block.kind == .audio
                     DesktopAttachment(block: block, measure: measure, media: store.media, editing: writing,
-                                      firstScreen: images, active: active, keepPhotos: keepPhotos)
+                                      firstScreen: images, active: active, keepPhotos: keepPhotos,
+                                      prefetchPhotos: role != .preview && book.library?.limited == false)
                         .environment(\.writingImageFailures, writing ? book.session?.imageFailures : nil)
                         .frame(width: audio ? measure.single : measure.text)
                         .padding(.top, audio ? 7 : 16)

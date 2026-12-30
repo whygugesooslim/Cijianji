@@ -76,7 +76,8 @@ struct CredentialPanel: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var action: LockAction
     @State private var kind = PasswordKind.sixDigits
-    @State private var preferences = LockOptions()
+    @State private var preferences = LockOptions(method: .password)
+    @State private var methods = UnlockMethods(biometry: false, quickAccess: false)
     @State private var custom = false
     @State private var customMinutes = ""
     @State private var triedFace = false
@@ -89,6 +90,7 @@ struct CredentialPanel: View {
     @State private var card: RecoveryCard?
     @State private var challenge: Int?
     @State private var operationTask: Task<Void, Never>?
+    @Binding private var submitting: Int?
     @FocusState private var focus: Field?
     private let initial: LockAction
     private var moon: Color {
@@ -101,8 +103,9 @@ struct CredentialPanel: View {
     }
     private enum Field { case proof, password, repeated, answer }
 
-    init(initial: LockAction, notice: String? = nil, retryIn: Int = 0) {
+    init(initial: LockAction, notice: String? = nil, retryIn: Int = 0, submitting: Binding<Int?> = .constant(nil)) {
         self.initial = initial
+        _submitting = submitting
         _action = State(initialValue: initial)
         _errorText = State(initialValue: notice ?? "")
         _waitSeconds = State(initialValue: retryIn)
@@ -115,7 +118,10 @@ struct CredentialPanel: View {
     private var compact: Bool { inDrawer && drawerHasKeyboard && changesKey && card == nil && challenge == nil }
     private var spacing: CGFloat { compact ? 9 : (inDrawer ? 19 : 23) }
 
-    private var quick: Bool { action == .unlock && lock.options.method == .face }
+    private var quick: Bool { action == .unlock && lock.options.method == .face && methods.allows(.face) }
+    private var renew: Bool {
+        preferences == lock.options && preferences.method == .face && methods.allows(.face)
+    }
     private var symbol: String {
         if asksForCard || card != nil || challenge != nil { return "key" }
         return (action == .enable || action == .configure || !lock.enabled
@@ -242,7 +248,8 @@ struct CredentialPanel: View {
     }
 
     private func loadPreferences() {
-        preferences = lock.enabled ? lock.options : LockOptions(method: PrivacyLock.suggestedMethod)
+        methods = lock.unlockMethods
+        preferences = lock.enabled ? lock.options : LockOptions(method: methods.suggested)
         if let minutes = preferences.minutes {
             custom = ![0, 1, 5, 15].contains(minutes)
             customMinutes = custom ? String(minutes) : ""
@@ -251,10 +258,22 @@ struct CredentialPanel: View {
 
     private func authenticateFace() {
         guard !lock.busy else { return }
+        submit { try await lock.unlockWithFace() }
+    }
+
+    private func submit(_ operation: @escaping @MainActor () async throws -> Void) {
         focus = nil
         errorText = ""
+        #if os(macOS)
+        let ticket = lock.revision
+        #endif
         operationTask = Task {
-            do { try await lock.unlockWithFace() }
+            #if os(macOS)
+            guard !lock.busy, !lock.concealed, !Task.isCancelled, lock.revision == ticket else { return }
+            submitting = ticket
+            defer { submitting = nil }
+            #endif
+            do { try await operation() }
             catch is CancellationError {}
             catch { errorText = error.localizedDescription }
         }
@@ -265,9 +284,13 @@ struct CredentialPanel: View {
     }
 
     @ViewBuilder private var policy: some View {
-        GlassSegments(name: "回看方式", options: UnlockMethod.allCases, selected: preferences.method,
+        GlassSegments(name: "回看方式", options: methods.choices(keeping: lock.enabled ? lock.options.method : nil),
+                      selected: preferences.method,
                       title: \.title) { preferences.method = $0 }
-        Text(preferences.method.detail).font(.footnote).foregroundStyle(.secondary)
+        Text(methods.allows(preferences.method) ? preferences.method.detail :
+                (preferences.method == .face ? "快捷解锁暂不可用，仍可用日记密码回看。" :
+                 "生物识别暂不可用。双重验证仍然生效，可用恢复密钥应急进入。"))
+            .font(.footnote).foregroundStyle(.secondary)
         HStack {
             Text("自动锁定")
             Spacer()
@@ -341,7 +364,7 @@ struct CredentialPanel: View {
         case .unlock: return lock.options.method == .both ? "验证\(DiaryBiometry.short)并解锁" : "用日记密码解锁"
         case .emergency: return "验证设备并解锁"
         case .recover: return "验证设备并重设"
-        case .configure: return preferences == lock.options && preferences.method == .face ? "重新授权\(DiaryBiometry.name)" : "保存"
+        case .configure: return renew ? "重新授权\(DiaryBiometry.name)" : "保存"
         case .enable: return preferences.method == .password ? "继续" : "验证\(DiaryBiometry.short)并继续"
         default: return "继续"
         }
@@ -399,7 +422,7 @@ struct CredentialPanel: View {
             case .emergency:
                 try await lock.unlock(recovery: proof)
             case .configure:
-                try await lock.configure(preferences, password: proof, renew: preferences == lock.options && preferences.method == .face)
+                try await lock.configure(preferences, password: proof, renew: renew)
                 reset(to: initial)
             case .disable:
                 try await lock.disable(password: proof)
@@ -432,6 +455,7 @@ struct CredentialPanel: View {
 
     private var canProceed: Bool {
         if (action == .configure || action == .enable) && !timeValid { return false }
+        if action == .configure && preferences == lock.options && !methods.allows(preferences.method) { return false }
         if usesPassword, waitSeconds > 0 { return false }
         if asksForCard {
             guard RecoveryCode(parsing: proof) != nil else { return false }
@@ -473,13 +497,7 @@ struct CredentialPanel: View {
     private func primary(_ title: String, allowed: Bool,
                          operation: @escaping @MainActor () async throws -> Void) -> some View {
         Button {
-            focus = nil
-            errorText = ""
-            operationTask = Task {
-                do { try await operation() }
-                catch is CancellationError {}
-                catch { errorText = error.localizedDescription }
-            }
+            submit(operation)
         } label: {
             if lock.busy { ProgressView() } else { Text(title) }
         }

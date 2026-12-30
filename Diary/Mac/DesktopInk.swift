@@ -15,7 +15,7 @@ final class DesktopTextView: NSTextView {
     var pendingHit: Int?
     var insertion: InsertionPoint? {
         guard isEditable, source.kind == .text else { return nil }
-        return InsertionPoint(passageID: passage, blockID: source.id, offset: NSMaxRange(selectedRange()))
+        return InsertionPoint(passageID: passage, blockID: source.id, offset: NSMaxRange(restingSelection ?? selectedRange()))
     }
 
     var ink: JournalTypography {
@@ -125,6 +125,11 @@ final class DesktopTextView: NSTextView {
         if let insertion { book.anchor = insertion }
     }
 
+    var selectionForLock: NSRange? {
+        guard isEditable, let window else { return nil }
+        return window.firstResponder === self ? selectedRange() : restingSelection
+    }
+
     func changePageFocus() {
         guard let window else { return }
         if !pageActive, window.firstResponder === self {
@@ -155,14 +160,18 @@ final class DesktopTextView: NSTextView {
 
     func requestFocus() {
         guard isEditable, let window, let book, book.focusBlock == source.id,
-              pageActive, !book.busy, book.sheet == nil else { return }
+              pageActive, !book.busy, book.sheet == nil, !book.choosingPhoto else { return }
+        if book.desk == nil, book.library?.lock.covered == true { return }
         if window.firstResponder !== self || book.focusRange != nil {
-            guard window.makeFirstResponder(self) else { return }
+            // A rebuilt, inactive editor can restore its selection without taking focus.
+            let restoreOnly = book.focusRange != nil && book.editor == nil &&
+                (!window.isKeyWindow || window.attachedSheet != nil)
+            guard restoreOnly || window.makeFirstResponder(self) else { return }
             let length = (string as NSString).length
             let range = book.focusRange ?? NSRange(location: length, length: 0)
             let start = min(length, range.location)
             setSelectedRange(NSRange(location: start, length: min(length - start, range.length)))
-            book.anchor = insertion
+            if let insertion { book.anchor = insertion }
         }
         book.focusBlock = nil
         scrollRangeToVisible(selectedRange())
@@ -246,7 +255,7 @@ struct DesktopInk: NSViewRepresentable {
             view.replacing = false
             view.invalidateIntrinsicContentSize()
         }
-        if editing, book.focusBlock == block.id, !book.busy, book.sheet == nil {
+        if editing, book.focusBlock == block.id, !book.busy, book.sheet == nil, !book.choosingPhoto {
             Task { [weak view] in view?.requestFocus() }
         }
     }

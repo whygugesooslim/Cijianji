@@ -46,6 +46,7 @@ struct DesktopAudioClip: View {
             .frame(height: 36)
             .focusable()
             .focused($focused)
+            .focusedValue(\.audioFocused, true)
             .background { if focused { Capsule().fill(WritingInk.gold.opacity(0.08)) } }
             .onKeyPress(.leftArrow) { seek(position - 5 / max(1, file.duration)); return .handled }
             .onKeyPress(.rightArrow) { seek(position + 5 / max(1, file.duration)); return .handled }
@@ -83,6 +84,7 @@ struct DesktopAudioClip: View {
     }
 
     private func stop() {
+        focused = false
         deck?.stop()
         deck = nil
         dragging = nil

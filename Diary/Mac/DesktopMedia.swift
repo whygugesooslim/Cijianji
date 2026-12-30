@@ -90,6 +90,7 @@ struct DesktopAttachment: View {
     var firstScreen: DesktopFirstScreen?
     var active = true
     var keepPhotos = false
+    var prefetchPhotos = false
     @State private var presentation: DesktopPhoto?
     @State private var opening: Task<Void, Never>?
     @State private var pending: UUID?
@@ -108,6 +109,7 @@ struct DesktopAttachment: View {
                     DesktopPhotoLayout(rows: measure.rows(for: block)) {
                         ForEach(block.assets.enumerated(), id: \.element.id) { index, file in
                             DesktopThumbnail(file: file, media: media, firstScreen: firstScreen, drawing: block.kind == .drawing,
+                                             prefetch: prefetchPhotos && active && !editing && block.kind == .photo,
                                              pending: pending == file.id, index: index, total: block.assets.count) {
                                 show(file)
                             }
@@ -209,6 +211,7 @@ private struct DesktopThumbnail: View {
     let media: MediaVault
     let firstScreen: DesktopFirstScreen?
     let drawing: Bool
+    let prefetch: Bool
     let pending: Bool
     let index, total: Int
     let open: () -> Void
@@ -271,7 +274,8 @@ private struct DesktopThumbnail: View {
         }
         .onGeometryChange(for: Bool.self) { geometry in
             guard let viewport = geometry.bounds(of: .scrollView) else { return true }
-            return viewport.insetBy(dx: -48, dy: -96).intersects(CGRect(origin: .zero, size: geometry.size))
+            let margin = prefetch ? min(600, viewport.height) : 96
+            return viewport.insetBy(dx: -48, dy: -margin).intersects(CGRect(origin: .zero, size: geometry.size))
         } action: { visible = $0 }
         .onDisappear { image = nil }
     }

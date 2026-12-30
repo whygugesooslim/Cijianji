@@ -31,6 +31,7 @@ struct DiaryApp: App {
 private struct DesktopWindow: View {
     let library: DesktopLibrary
     @State private var book = DesktopBook()
+    @State private var unlockingRevision: Int?
     @Environment(\.colorScheme) private var system
     private var lock: PrivacyLock { library.lock }
     private var visible: Bool { book.desk == nil ? !lock.covered : book.currentDesk != nil && !lock.concealed }
@@ -43,15 +44,22 @@ private struct DesktopWindow: View {
                 DesktopSpread(book: book, store: desk, entry: entry, active: visible)
                     .opacity(visible ? 1 : 0).allowsHitTesting(visible).accessibilityHidden(!visible)
                     .privacySensitive()
-            } else if lock.status == .locked && !lock.concealed {
-                CredentialPanel(initial: .unlock, notice: lock.unlockNotice, retryIn: lock.waitSeconds)
+            } else if lock.showsUnlockPanel(submitting: unlockingRevision) {
+                CredentialPanel(initial: .unlock, notice: lock.unlockNotice, retryIn: lock.waitSeconds,
+                                submitting: $unlockingRevision)
                     .id(lock.revision)
+                    .safeAreaInset(edge: .bottom) {
+                        if book.needsUnlockToClose {
+                            Text("暂时无法关闭此窗口。解锁后可重试。").font(.callout).padding()
+                        }
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         if lock.writingKey != nil, library.writer == nil {
                             Button { book.compose(in: library, locked: true) } label: { SkySymbol.quill }
                                 .buttonStyle(.plain).accessibilityLabel("只写此刻").padding(34)
                         }
                     }
+                    .opacity(lock.concealed ? 0 : 1).allowsHitTesting(!lock.concealed).accessibilityHidden(lock.concealed)
             } else if library.interrupted && lock.status != .unavailable {
                 VStack(spacing: 20) {
                     Text("上次加密中断，原件仍在本机。")
@@ -66,6 +74,7 @@ private struct DesktopWindow: View {
                 }.padding(36)
             } else if let store = library.store, lock.status == .open {
                 DesktopSurface(book: book, library: library, store: store)
+                    .accessibilityElement(children: .contain)
                     .opacity(visible ? 1 : 0).allowsHitTesting(visible).accessibilityHidden(!visible)
                     .privacySensitive()
                     .environment(\.colorScheme, (library.themes.current ?? .whiteNebula).isDaylight ? .light : .dark)
@@ -73,7 +82,7 @@ private struct DesktopWindow: View {
         }
         .foregroundStyle(WritingInk.moon)
         .focusEffectDisabled()
-        .overlay { DesktopHost(book: book).ignoresSafeArea() }
+        .modifier(DesktopWindowFrame(book: book))
         .focusedSceneValue(\.desktopBook, visible ? book : nil)
         .onAppear { library.attach(book) }
         .onDisappear { library.detach(book) }
@@ -114,6 +123,7 @@ private struct DesktopSurface: View {
                           history: readable ? library.history : nil,
                           active: atSky && !book.menu && book.sheet == nil && readable, limited: library.limited,
                           level: $book.level, onRead: { book.read($0, in: store) },
+                          onCancelRead: book.cancelOpening,
                           onPreview: { book.preview($0, in: store) },
                           onPin: { book.pin($0, in: store) },
                           onCompose: { book.compose(in: library) },
